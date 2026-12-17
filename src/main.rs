@@ -1,0 +1,165 @@
+mod db;
+mod models;
+mod seed;
+mod util;
+
+use anyhow::{Context, Result};
+use axum::{extract::State, routing::get, Json, Router};
+use clap::Parser;
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, RwLock};
+use tracing::info;
+
+#[derive(Parser, Clone, Debug)]
+#[command(name = "tokenswitch-validator", about = "Provider x Agent client compatibility validator")]
+pub struct Config {
+    /// HTTP listen address
+    #[arg(long, env = "TSV_LISTEN", default_value = "127.0.0.1:8790")]
+    pub listen: String,
+    /// Data directory
+    #[arg(long, env = "TSV_DATA_DIR", default_value = "./data")]
+    pub data_dir: PathBuf,
+    /// Public base URL of this service, e.g. https://validator.tokenswitch.org
+    #[arg(long, env = "TSV_PUBLIC_BASE_URL")]
+    pub public_base_url: String,
+    /// Trusted proxy IPs or CIDRs, comma separated
+    #[arg(long, env = "TSV_TRUSTED_PROXIES", default_value = "")]
+    pub trusted_proxies: String,
+    /// Header carrying the client IP when the peer is a trusted proxy
+    #[arg(long, env = "TSV_CLIENT_IP_HEADER", default_value = "")]
+    pub client_ip_header: String,
+}
+
+impl Config {
+    pub fn trusted_nets(&self) -> Vec<ipnet::IpNet> {
+        self.trusted_proxies
+            .split(',')
+            .filter_map(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else if t.contains('/') {
+                    t.parse().ok()
+                } else if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+                    Some(ipnet::IpNet::from(ip))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// In-memory admin session, per §12: 32 random bytes id, 7 day expiry, lost on restart.
+pub struct SessionInfo {
+    pub created_at: i64,
+    pub must_change_password: bool,
+    pub totp_pending: bool,
+}
+
+pub struct AppState {
+    pub db: Arc<db::Db>,
+    pub config: Config,
+    pub sessions: RwLock<HashMap<String, SessionInfo>>,
+    pub events: broadcast::Sender<String>,
+    pub started_at: i64,
+    pub last_run_finished_at: RwLock<Option<i64>>,
+    pub active_runs: RwLock<i64>,
+}
+
+impl AppState {
+    pub fn new(db: db::Db, config: Config) -> Arc<Self> {
+        let (tx, _rx) = broadcast::channel(256);
+        Arc::new(AppState {
+            db: Arc::new(db),
+            config,
+            sessions: RwLock::new(HashMap::new()),
+            events: tx,
+            started_at: util::now_millis(),
+            last_run_finished_at: RwLock::new(None),
+            active_runs: RwLock::new(0),
+        })
+    }
+
+    /// Run a blocking db closure on the blocking thread pool.
+    pub async fn db<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.with(f))
+            .await
+            .context("db task join")?
+    }
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let active = *state.active_runs.read().await;
+    let last = *state.last_run_finished_at.read().await;
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "active_runs": active,
+        "last_run_finished_at": last,
+    }))
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let config = Config::parse();
+    if config.public_base_url.trim().is_empty() {
+        anyhow::bail!("--public-base-url / TSV_PUBLIC_BASE_URL is required");
+    }
+    std::fs::create_dir_all(&config.data_dir)?;
+    let db = db::Db::open(&config.data_dir.join("validator.db"))?;
+    db.with(|c| seed::seed_if_empty(c, util::now_millis()))?;
+    let state = AppState::new(db, config.clone());
+
+    let app = build_router(state);
+    let addr: SocketAddr = config.listen.parse().context("listen address")?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!(%addr, "tokenswitch-validator listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    use tokio::signal;
+    let ctrl_c = async {
+        let _ = signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received");
+}
