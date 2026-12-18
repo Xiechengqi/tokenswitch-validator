@@ -116,7 +116,8 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(web::router(state))
 }
 
 #[tokio::main]

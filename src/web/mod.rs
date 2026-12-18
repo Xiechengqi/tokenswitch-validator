@@ -759,7 +759,41 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{} renders", path);
         }
 
-        // 11. Static assets serve with the right content type.
+        // 11. The cell drawer fragment and run detail render too.
+        let (agent_key, provider_key) = h
+            .state
+            .db
+            .with(|conn| {
+                let agent = crate::store::list_agents(conn)?.into_iter().next().expect("seeded agent");
+                let provider = crate::store::list_providers(conn)?.into_iter().next().expect("seeded provider");
+                Ok((agent.key, provider.key))
+            })
+            .expect("keys");
+        let drawer_path = format!("/admin/cells/test/{}/{}", agent_key, provider_key);
+        let response = get(&h.router, &drawer_path, Some(&cookie)).await;
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, StatusCode::OK, "cell drawer renders: {}", &body[..200.min(body.len())]);
+        assert!(body.contains("drawer"), "drawer fragment markup present");
+
+        let now = util::now_millis();
+        h.state
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "INSERT INTO runs (environment_id, scope, scenarios, trigger, status, total, completed, router_version, note, created_at)
+                     VALUES (1, 'all', 'basic', 'manual', 'done', 0, 0, '', '', ?1)",
+                    rusqlite::params![now],
+                )?;
+                Ok(())
+            })
+            .expect("insert run");
+        let response = get(&h.router, "/admin/runs/1", Some(&cookie)).await;
+        let status = response.status();
+        let body = body_string(response).await;
+        assert_eq!(status, StatusCode::OK, "run detail renders: {}", &body[..200.min(body.len())]);
+
+        // 12. Static assets serve with the right content type.
         let response = get(&h.router, "/assets/style.css", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let ct = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -810,14 +844,39 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn crud_roundtrip_smoke() {
-        let h = harness();
-        let data_dir = h.state.config.data_dir.clone();
-        let password = initial_password(&data_dir);
+    /// Login plus the two forced flows, returning a cookie that reaches the
+    /// whole admin panel.
+    async fn fully_authenticated_cookie(h: &Harness) -> String {
+        let password = initial_password(&h.state.config.data_dir);
         let form = format!("password={}", urlencoding(&password));
         let response = post_form(&h.router, "/login", &form, None).await;
         let cookie = cookie_from(&response);
+        post_form(
+            &h.router,
+            "/admin/password",
+            "new_password=correct-horse-battery&confirm_password=correct-horse-battery",
+            Some(&cookie),
+        )
+        .await;
+        // The pending secret is minted lazily on the first render of the
+        // binding page, so visit it before reading the setting back.
+        get(&h.router, "/admin/totp", Some(&cookie)).await;
+        let secret = h
+            .state
+            .db
+            .with(|conn| crate::store::get_setting(conn, "admin_totp_secret_pending"))
+            .expect("setting")
+            .expect("pending secret");
+        let now_secs = util::now_millis() / 1000;
+        let code = auth::totp_now(&secret, now_secs as u64);
+        post_form(&h.router, "/admin/totp", &format!("code={}", code), Some(&cookie)).await;
+        cookie
+    }
+
+    #[tokio::test]
+    async fn crud_roundtrip_smoke() {
+        let h = harness();
+        let cookie = fully_authenticated_cookie(&h).await;
 
         // Environment creation validates slugs and lands back on the edit page.
         let response = post_form(

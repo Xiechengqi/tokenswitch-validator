@@ -375,27 +375,14 @@ pub fn cell_availability(
         return CellAvailability::NotConfigured;
     }
 
-    let own_base = target.base_url.trim();
-    let raw_base = if own_base.is_empty() {
-        environment.default_base_url.trim()
-    } else {
-        own_base
-    }
-    .trim_end_matches('/');
-
-    match resolve_base_url(raw_base, agent.router_agent_key.trim()) {
+    let raw_base = target.effective_base_url(environment);
+    match resolve_base_url(&raw_base, agent.router_agent_key.trim()) {
         BaseUrlResolution::Resolved => {}
         BaseUrlResolution::MissingAgentKey => return CellAvailability::NotApplicable,
         BaseUrlResolution::Unresolvable => return CellAvailability::NotConfigured,
     }
 
-    let own_key = target.api_key.trim();
-    let key = if own_key.is_empty() {
-        environment.default_api_key.trim()
-    } else {
-        own_key
-    };
-    if key.is_empty() {
+    if target.effective_api_key(environment).is_empty() {
         return CellAvailability::NotConfigured;
     }
 
