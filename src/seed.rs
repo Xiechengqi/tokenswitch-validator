@@ -65,6 +65,7 @@ const CODEX_ARGS: &str = r#"exec
 --json
 --skip-git-repo-check
 --sandbox read-only
+--config approval_policy="never"
 --model {{model}}
 {{prompt}}
 "#;
@@ -73,6 +74,7 @@ const CODEX_CONTINUE: &str = r#"exec
 --json
 --skip-git-repo-check
 --sandbox read-only
+--config approval_policy="never"
 --model {{model}}
 resume
 --last
