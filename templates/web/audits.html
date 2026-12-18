@@ -1,0 +1,31 @@
+{% extends "web/layout.html" %}
+{% block title %}审计日志{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">审计日志</h1>
+  <span class="page-sub">Audit · 最近 {{ entries.len() }} 条（上限 200）</span>
+</div>
+
+{% if entries.is_empty() %}
+<div class="empty mt18">
+  还没有审计记录
+  <span class="empty-hint">登录成功与失败、配置修改、发起与取消运行、公开与取消公开都会记录在这里。</span>
+</div>
+{% else %}
+<div class="card table-wrap mt18" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>时间</th><th>来源 IP</th><th>操作</th><th>详情</th></tr></thead>
+    <tbody>
+      {% for e in entries %}
+      <tr>
+        <td class="small mono nowrap muted">{{ e.time_text }}</td>
+        <td class="small mono">{{ e.actor_ip }}</td>
+        <td><span class="badge {{ e.action_class }}">{{ e.action }}</span></td>
+        <td class="small" style="overflow-wrap:anywhere;max-width:520px;">{{ e.detail }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

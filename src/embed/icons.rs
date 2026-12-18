@@ -111,13 +111,15 @@ pub(crate) fn push_icon(out: &mut String, key: &str, x: f64, y: f64, size: f64) 
     out.push_str("</g>");
 }
 
-/// Format a coordinate with at most one decimal, dropping a trailing `.0`.
+/// Format a coordinate with at most two decimals, dropping trailing zeros
+/// (10.0 -> "10", 2.5 -> "2.5", 0.75 -> "0.75").
 pub(crate) fn fmt_num(v: f64) -> String {
-    let rounded = (v * 10.0).round() / 10.0;
+    let rounded = (v * 100.0).round() / 100.0;
     if rounded == rounded.trunc() {
         format!("{}", rounded as i64)
     } else {
-        format!("{:.1}", rounded)
+        let s = format!("{:.2}", rounded);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
@@ -170,6 +172,7 @@ mod unit_tests {
     fn num_formatting_trims_point_zero() {
         assert_eq!(fmt_num(10.0), "10");
         assert_eq!(fmt_num(2.5), "2.5");
-        assert_eq!(fmt_num(0.75), "0.8"); // one decimal, rounded
+        assert_eq!(fmt_num(0.75), "0.75"); // icon scale must survive intact
+        assert_eq!(fmt_num(29.55), "29.55");
     }
 }

@@ -1,0 +1,48 @@
+{% extends "web/layout.html" %}
+{% block title %}运行记录{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">运行记录</h1>
+  <span class="page-sub">Runs · 批量执行的 history</span>
+</div>
+
+{% if runs.is_empty() %}
+<div class="empty mt18">
+  还没有运行记录
+  <span class="empty-hint">运行调度在执行引擎（M2）接入后开放；这里会列出运行号、范围、进度和四种结论的计数。</span>
+</div>
+{% else %}
+<div class="card table-wrap mt18" style="padding:6px 0;">
+  <table class="table">
+    <thead>
+      <tr>
+        <th>运行</th><th>环境</th><th>范围</th><th>场景</th><th>触发</th><th>状态</th><th>进度</th><th>结论</th><th>开始时间</th><th>耗时</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in runs %}
+      <tr>
+        <td><a class="mono" href="/admin/runs/{{ r.id }}">#{{ r.id }}</a></td>
+        <td>{{ r.env_name }}</td>
+        <td class="small">{{ r.scope }}</td>
+        <td class="small mono">{{ r.scenarios }}</td>
+        <td class="small">{{ r.trigger_label }}</td>
+        <td><span class="badge {{ r.status_class }}">{{ r.status_label }}</span></td>
+        <td class="mono small nowrap">{{ r.progress }}</td>
+        <td>
+          <span class="flex" style="gap:4px;">
+            {% if r.pass_count > 0 %}<span class="badge st-pass">✓{{ r.pass_count }}</span>{% endif %}
+            {% if r.partial_count > 0 %}<span class="badge st-partial">◐{{ r.partial_count }}</span>{% endif %}
+            {% if r.fail_count > 0 %}<span class="badge st-fail">✕{{ r.fail_count }}</span>{% endif %}
+            {% if r.error_count > 0 %}<span class="badge st-error">?{{ r.error_count }}</span>{% endif %}
+          </span>
+        </td>
+        <td class="small nowrap muted">{{ r.created_text }}</td>
+        <td class="small nowrap muted">{{ r.duration_text }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,74 @@
+{% extends "web/layout.html" %}
+{% block title %}{% if is_new %}新建供应商{% else %}编辑供应商{% endif %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{% if is_new %}新建供应商{% else %}编辑供应商 · {{ name }}{% endif %}</h1>
+  <span class="page-sub"><a href="/admin/providers">← 供应商</a></span>
+</div>
+
+{% if !error.is_empty() %}
+<div class="alert alert-err mt10" role="alert">{{ error }}</div>
+{% endif %}
+
+<form method="post" action="{{ form_action }}" class="mt18">
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">基本 <span class="count">Identity</span></div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="name">名称<span class="en">Name (zh)</span></label>
+        <input class="input" id="name" name="name" value="{{ name }}" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="name_en">英文名<span class="en">Name (en)</span></label>
+        <input class="input" id="name_en" name="name_en" value="{{ name_en }}">
+      </div>
+      <div class="field">
+        <label class="field-label" for="key">标识<span class="en">Key</span></label>
+        <input class="input mono" id="key" name="key" value="{{ key }}"{% if key_locked %} disabled{% endif %} required>
+        {% if key_locked %}<div class="field-hint">🔒 已公开，标识锁定。</div>{% endif %}
+      </div>
+      <div class="field">
+        <label class="field-label" for="icon">图标<span class="en">Icon</span></label>
+        <input class="input mono" id="icon" name="icon" value="{{ icon }}" placeholder="devin">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="provider_type">providerType<span class="en">Contract</span></label>
+        <input class="input mono" id="provider_type" name="provider_type" value="{{ provider_type }}" placeholder="devin_oauth" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="family_id">familyId<span class="en">Contract</span></label>
+        <input class="input mono" id="family_id" name="family_id" value="{{ family_id }}" placeholder="family.devin_oauth" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="sort_order">排序<span class="en">Sort</span></label>
+        <input class="input" id="sort_order" name="sort_order" type="number" value="{{ sort_order }}">
+      </div>
+    </div>
+    <div class="flex flex-wrap" style="gap:18px;">
+      <label class="check"><input type="checkbox" name="enabled" {% if enabled %}checked{% endif %}> 启用</label>
+      <label class="check"><input type="checkbox" name="public" {% if public %}checked{% endif %}> 公开</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label class="field-label" for="notes">备注<span class="en">Notes</span></label>
+      <textarea class="input" id="notes" name="notes" rows="2">{{ notes }}</textarea>
+      <div class="field-hint">备注不公开。</div>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary-outline">保存</button>
+      <a class="btn btn-ghost" href="/admin/providers">取消</a>
+    </div>
+  </div>
+</form>
+
+{% if !is_new %}
+<div class="card">
+  <div class="section-label" style="margin-top:0;">接入目标 <span class="count">Targets</span></div>
+  <p class="small muted">每个环境一张目标卡片的目标编辑在<a href="/admin/targets?provider={{ key }}">目标页</a>进行；测试连接在协议探测（M3）接入后开放。</p>
+</div>
+{% endif %}
+{% endblock %}

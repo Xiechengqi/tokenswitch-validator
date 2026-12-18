@@ -1,0 +1,49 @@
+<div class="drawer-head">
+  <div class="drawer-title">{{ title }}</div>
+  <button type="button" class="icon-btn" data-drawer-close aria-label="关闭 / Close">✕</button>
+</div>
+<div class="flex flex-wrap mb14" style="gap:6px;">
+  <span class="badge {{ state_class }}">{{ state_label }}</span>
+  {% if !rel_time.is_empty() %}<span class="badge st-muted">{{ rel_time }}</span>{% endif %}
+  {% if !run_text.is_empty() %}<span class="badge st-muted mono">{{ run_text }}</span>{% endif %}
+</div>
+
+{% if !summary.is_empty() %}
+<p class="small mono mb14">{{ summary }}</p>
+{% endif %}
+
+<dl class="kv mb14">
+  <dt>Agent</dt><dd>{{ agent_text }}</dd>
+  <dt>供应商</dt><dd>{{ provider_text }}</dd>
+  {% if !model_text.is_empty() %}<dt>模型</dt><dd class="mono small">{{ model_text }}</dd>{% endif %}
+  {% if !reconcile_text.is_empty() %}<dt>对账</dt><dd>{{ reconcile_text }}</dd>{% endif %}
+</dl>
+
+<div class="section-label">场景 <span class="count">Scenarios</span></div>
+{% if scenarios.is_empty() %}
+<div class="empty">还没有场景结果<span class="empty-hint">运行执行后这里会列出每个场景的判定、耗时和原因说明。</span></div>
+{% else %}
+{% for s in scenarios %}
+<div class="card mb8" style="padding:12px 14px;">
+  <div class="flex flex-wrap">
+    <span class="badge {{ s.state_class }}">{{ s.icon }} {{ s.label }}</span>
+    <span class="grow"></span>
+    {% if !s.duration_text.is_empty() %}<span class="small mono muted">{{ s.duration_text }}</span>{% endif %}
+  </div>
+  {% if !s.detail_text.is_empty() %}<p class="small muted mt6">{{ s.detail_text }}</p>{% endif %}
+</div>
+{% endfor %}
+{% endif %}
+
+<div class="section-label">历史 <span class="count">History</span></div>
+{% if history.is_empty() %}
+<p class="small faint">没有更早的记录。最近 20 次的状态会显示在这里。</p>
+{% else %}
+<div class="flex" aria-label="最近结果历史">
+  {% for h in history %}<span class="hist-dot {{ h }}" title=""></span>{% endfor %}
+</div>
+{% endif %}
+
+<div class="form-actions mt18">
+  <span class="small faint">重新运行、复制诊断信息和回执导出在 M2 里程碑接入。</span>
+</div>

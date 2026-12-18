@@ -1,0 +1,51 @@
+{% extends "web/layout.html" %}
+{% block title %}Agents{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Agents</h1>
+  <span class="page-sub">Agent CLI 接入配置 · 同一 CLI 走不同协议算不同的行</span>
+</div>
+
+<div class="toolbar">
+  <a class="btn" href="/admin/agents/new">新建 Agent</a>
+</div>
+
+{% if agents.is_empty() %}
+<div class="empty">
+  还没有 Agent
+  <span class="empty-hint">正常安装时种子数据会写入六个预设；如果这里是空的，可以从<a href="/admin/agents/new">新建</a>开始。</span>
+</div>
+{% else %}
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>名称</th><th>行标识</th><th>协议</th><th>版本</th><th>启用</th><th>公开</th><th>经 tap</th><th></th></tr></thead>
+    <tbody>
+      {% for a in agents %}
+      <tr>
+        <td><a href="/admin/agents/{{ a.id }}"><strong>{{ a.name }}</strong></a></td>
+        <td class="mono small">{{ a.key }}</td>
+        <td class="small">{{ a.protocol_label }}</td>
+        <td class="small mono muted">{% if a.version.is_empty() %}<span class="faint">未检测</span>{% else %}{{ a.version }}{% endif %}</td>
+        <td>
+          <form method="post" action="/admin/agents/{{ a.id }}/toggle-enabled" class="nav-form">
+            <label class="switch" aria-label="启用开关">
+              <input type="checkbox" {% if a.enabled %}checked{% endif %} data-autosubmit>
+              <span class="track"></span>
+            </label>
+          </form>
+        </td>
+        <td>{% if a.public %}<span class="badge st-pass">公开</span>{% else %}<span class="badge st-muted">隐藏</span>{% endif %}</td>
+        <td>{% if a.use_tap %}<span class="small muted">是</span>{% else %}<span class="small faint">否</span>{% endif %}</td>
+        <td class="nowrap">
+          <a class="btn btn-sm" href="/admin/agents/{{ a.id }}">编辑</a>
+          <form method="post" action="/admin/agents/{{ a.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除 Agent「{{ a.name }}」会级联删掉它的全部结果，且已发布的嵌入地址里的行会消失。确定删除？">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

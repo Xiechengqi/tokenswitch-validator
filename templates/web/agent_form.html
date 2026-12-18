@@ -1,0 +1,123 @@
+{% extends "web/layout.html" %}
+{% block title %}{% if is_new %}新建 Agent{% else %}编辑 Agent{% endif %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{% if is_new %}新建 Agent{% else %}编辑 Agent · {{ name }}{% endif %}</h1>
+  <span class="page-sub"><a href="/admin/agents">← Agents</a></span>
+</div>
+
+{% if !error.is_empty() %}
+<div class="alert alert-err mt10" role="alert">{{ error }}</div>
+{% endif %}
+
+<form method="post" action="{{ form_action }}" class="mt18">
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">基本 <span class="count">Identity</span></div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="name">名称<span class="en">Name</span></label>
+        <input class="input" id="name" name="name" value="{{ name }}" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="key">行标识<span class="en">Key</span></label>
+        <input class="input mono" id="key" name="key" value="{{ key }}"{% if key_locked %} disabled{% endif %} required>
+        {% if key_locked %}<div class="field-hint">🔒 已公开，标识锁定——它已经出现在别人的嵌入地址里。</div>{% endif %}
+      </div>
+      <div class="field">
+        <label class="field-label" for="client_family">客户端族<span class="en">client_family</span></label>
+        <input class="input mono" id="client_family" name="client_family" value="{{ client_family }}" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="router_agent_key">Router Agent<span class="en">agent_key</span></label>
+        <input class="input mono" id="router_agent_key" name="router_agent_key" value="{{ router_agent_key }}">
+        <div class="field-hint">claude-code / codex / grok / agy / opencode / pi / codebuddy / workbuddy</div>
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="protocol">协议<span class="en">Protocol</span></label>
+        <select class="input" id="protocol" name="protocol">
+          <option value="messages"{% if protocol == "messages" %} selected{% endif %}>Anthropic Messages</option>
+          <option value="responses"{% if protocol == "responses" %} selected{% endif %}>OpenAI Responses</option>
+          <option value="chat"{% if protocol == "chat" %} selected{% endif %}>Chat Completions</option>
+          <option value="generate_content"{% if protocol == "generate_content" %} selected{% endif %}>Gemini generateContent</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="output_format">输出格式<span class="en">Output</span></label>
+        <select class="input" id="output_format" name="output_format">
+          <option value="claude_stream_json"{% if output_format == "claude_stream_json" %} selected{% endif %}>Claude stream-json（Claude Code、CodeBuddy）</option>
+          <option value="codex_jsonl"{% if output_format == "codex_jsonl" %} selected{% endif %}>Codex JSONL（codex exec --json）</option>
+          <option value="generic_json"{% if output_format == "generic_json" %} selected{% endif %}>通用 JSON 事件流</option>
+          <option value="plain_text"{% if output_format == "plain_text" %} selected{% endif %}>纯文本</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="timeout_secs">超时（秒）<span class="en">Timeout</span></label>
+        <input class="input" id="timeout_secs" name="timeout_secs" type="number" min="10" max="3600" value="{{ timeout_secs }}" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="sort_order">排序<span class="en">Sort</span></label>
+        <input class="input" id="sort_order" name="sort_order" type="number" value="{{ sort_order }}">
+      </div>
+    </div>
+    <div class="flex flex-wrap" style="gap:18px;">
+      <label class="check"><input type="checkbox" name="enabled" {% if enabled %}checked{% endif %}> 启用</label>
+      <label class="check"><input type="checkbox" name="use_tap" {% if use_tap %}checked{% endif %}> 经 tap</label>
+      <label class="check"><input type="checkbox" name="public" {% if public %}checked{% endif %}> 公开</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">二进制 <span class="count">Binary</span></div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="binary_path">二进制路径<span class="en">Path</span></label>
+        <input class="input mono" id="binary_path" name="binary_path" value="{{ binary_path }}" placeholder="/usr/local/bin/claude" required>
+        <div class="field-hint">必须是绝对路径。</div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="version_args">版本参数<span class="en">Version args</span></label>
+        <input class="input mono" id="version_args" name="version_args" value="{{ version_args }}" placeholder="--version">
+      </div>
+    </div>
+    {% if !last_version.is_empty() %}
+    <p class="small muted">当前版本 <span class="mono">{{ last_version }}</span>{% if !last_sha.is_empty() %} · sha256 <span class="mono">{{ last_sha }}</span>{% endif %}</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">模板 <span class="count">Templates</span></div>
+    <div class="field">
+      <label class="field-label" for="args_template">参数<span class="en">Args</span></label>
+      <textarea class="input mono" id="args_template" name="args_template" rows="6" required>{{ args_template }}</textarea>
+    </div>
+    <div class="field">
+      <label class="field-label" for="continue_template">续聊参数<span class="en">Continue args</span></label>
+      <textarea class="input mono" id="continue_template" name="continue_template" rows="5">{{ continue_template }}</textarea>
+      <div class="field-hint">留空表示不支持多轮续聊。</div>
+    </div>
+    <div class="field">
+      <label class="field-label" for="env_template">环境变量<span class="en">Env</span></label>
+      <textarea class="input mono" id="env_template" name="env_template" rows="5">{{ env_template }}</textarea>
+    </div>
+    <div class="field">
+      <label class="field-label" for="files_template">文件<span class="en">Files</span></label>
+      <textarea class="input mono" id="files_template" name="files_template" rows="5">{{ files_template }}</textarea>
+    </div>
+    <p class="small faint">可用占位符：<span class="mono">&#123;&#123;prompt&#125;&#125; &#123;&#123;model&#125;&#125; &#123;&#123;base_url&#125;&#125; &#123;&#123;openai_base_url&#125;&#125; &#123;&#123;api_key&#125;&#125; &#123;&#123;home&#125;&#125;</span> 等。渲染预览在执行引擎（M2）接入后开放。</p>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label class="field-label" for="notes">备注<span class="en">Notes</span></label>
+      <textarea class="input" id="notes" name="notes" rows="2">{{ notes }}</textarea>
+      <div class="field-hint">备注不公开。</div>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary-outline">保存</button>
+      <a class="btn btn-ghost" href="/admin/agents">取消</a>
+    </div>
+  </div>
+</form>
+{% endblock %}

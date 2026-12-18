@@ -1,0 +1,50 @@
+{% extends "web/layout.html" %}
+{% block title %}运行 #{{ run_id }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">运行 <span class="mono">#{{ run_id }}</span></h1>
+  <span class="page-sub">{{ env_name }} · {{ status_label }}</span>
+</div>
+
+<div class="card mt18">
+  <dl class="kv">
+    <dt>范围</dt><dd>{{ scope }}</dd>
+    <dt>场景</dt><dd class="mono">{{ scenarios }}</dd>
+    <dt>触发方式</dt><dd>{{ trigger_label }}</dd>
+    <dt>状态</dt><dd><span class="badge {{ status_class }}">{{ status_label }}</span></dd>
+    <dt>进度</dt><dd class="mono">{{ progress }}</dd>
+    {% if !router_version.is_empty() %}<dt>Router 版本</dt><dd class="mono small">{{ router_version }}</dd>{% endif %}
+    <dt>创建时间</dt><dd class="small">{{ created_text }}</dd>
+    {% if !duration_text.is_empty() %}<dt>耗时</dt><dd>{{ duration_text }}</dd>{% endif %}
+    {% if !note.is_empty() %}<dt>备注</dt><dd class="small">{{ note }}</dd>{% endif %}
+  </dl>
+</div>
+
+<div class="section-label">格子结果 <span class="count">{{ cells.len() }}</span></div>
+{% if cells.is_empty() %}
+<div class="empty">这次运行还没有格子结果<span class="empty-hint">执行引擎（M2）接入后，这里列出本次运行每个格子的结论。</span></div>
+{% else %}
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>Agent</th><th>供应商</th><th>状态</th><th>摘要</th><th>版本</th><th>对账</th><th>耗时</th></tr></thead>
+    <tbody>
+      {% for c in cells %}
+      <tr>
+        <td>{{ c.agent_name }}</td>
+        <td>{{ c.provider_name }}</td>
+        <td><span class="badge {{ c.status_class }}">{{ c.status_label }}</span></td>
+        <td class="small mono">{{ c.summary }}</td>
+        <td class="small mono muted">{{ c.agent_version }}</td>
+        <td class="small">{{ c.reconcile_label }}</td>
+        <td class="small mono muted nowrap">{{ c.duration_text }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<div class="form-actions">
+  <a class="btn btn-ghost" href="/admin/runs">← 返回运行列表</a>
+</div>
+{% endblock %}

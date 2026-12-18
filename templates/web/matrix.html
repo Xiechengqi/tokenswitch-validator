@@ -1,0 +1,82 @@
+{% extends "web/layout.html" %}
+{% block title %}兼容矩阵{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">兼容矩阵</h1>
+  <span class="page-sub">Matrix · 行是 Agent，列是供应商</span>
+</div>
+
+{% if env_options.is_empty() %}
+<div class="empty mt18">
+  还没有环境，矩阵无从谈起
+  <span class="empty-hint">先<a href="/admin/environments/new">新建一个环境</a>，再配置<a href="/admin/targets">目标</a>。</span>
+</div>
+{% else %}
+<div class="toolbar">
+  <div class="tabs" role="group" aria-label="环境切换">
+    {% for env in env_options %}
+    <a class="tab{% if env.current %} active{% endif %}" href="/admin/matrix?env={{ env.slug }}&filter={{ filter }}">{{ env.name }}</a>
+    {% endfor %}
+  </div>
+  <div class="spacer"></div>
+  <div class="tabs" role="group" aria-label="筛选">
+    <a class="tab{% if filter == "all" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=all">全部 <span class="count">{{ count_all }}</span></a>
+    <a class="tab{% if filter == "problem" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=problem">有问题 <span class="count">{{ count_problem }}</span></a>
+    <a class="tab{% if filter == "notrun" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=notrun">未运行 <span class="count">{{ count_notrun }}</span></a>
+    <a class="tab{% if filter == "stale" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=stale">已过期 <span class="count">{{ count_stale }}</span></a>
+  </div>
+</div>
+
+<div class="card matrix-scroll" style="padding:6px 0;">
+  <table class="matrix">
+    <thead>
+      <tr>
+        <th scope="col" class="corner"><span class="small muted">Agent ＼ 供应商</span></th>
+        {% for col in cols %}
+        <th scope="col">
+          <div class="col-head-name">{{ col.name }}</div>
+          <div class="col-head-type">{{ col.provider_type }}</div>
+          {% if !col.target_ok %}
+          <div class="col-head-meta"><a href="/admin/targets?provider={{ col.key }}">未配置目标 →</a></div>
+          {% else %}
+          <div class="col-head-meta">{{ col.protocols_text }}</div>
+          {% endif %}
+        </th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <th scope="row">
+          <div>{{ row.name }}</div>
+          <div class="row-head-meta">{{ row.protocol_short }}{% if !row.version.is_empty() %} · {{ row.version }}{% endif %}</div>
+        </th>
+        {% for cell in row.cells %}
+        <td>
+          <button type="button"
+                  class="cell-btn{% if cell.dim %} cell-dim{% endif %}"
+                  hx-get="{{ cell.drawer_url }}"
+                  hx-target="#drawer"
+                  hx-swap="innerHTML"
+                  aria-label="{{ cell.aria }}">
+            <span class="cell-state {{ cell.text_class }}">
+              <span aria-hidden="true">{{ cell.icon }}</span> {{ cell.state_label }}
+              {% if cell.stale %}<span class="stale-mark">过期</span>{% endif %}
+              {% if cell.regressed %}<span class="regress-mark">回归</span>{% endif %}
+            </span>
+            <span class="cell-meta">
+              {% for dot in cell.dots %}<span class="dot {{ dot.class }}" aria-hidden="true"></span>{% endfor %}
+              {% if !cell.rel_time.is_empty() %}<span>{{ cell.rel_time }}</span>{% endif %}
+            </span>
+          </button>
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="small faint mt10">三个小点依次是：基础对话、工具调用、多轮续聊。点击格子查看详情。</p>
+{% endif %}
+{% endblock %}

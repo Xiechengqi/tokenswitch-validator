@@ -1,0 +1,104 @@
+{% extends "web/layout.html" %}
+{% block title %}{% if is_new %}新建目标{% else %}编辑目标{% endif %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{% if is_new %}新建目标{% else %}编辑目标 · {{ provider_name }} × {{ env_name }}{% endif %}</h1>
+  <span class="page-sub"><a href="/admin/targets">← 目标</a></span>
+</div>
+
+{% if !error.is_empty() %}
+<div class="alert alert-err mt10" role="alert">{{ error }}</div>
+{% endif %}
+
+<form method="post" action="{{ form_action }}" class="mt18">
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">归属 <span class="count">Pairing</span></div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="provider_id">供应商<span class="en">Provider</span></label>
+        <select class="input" id="provider_id" name="provider_id"{% if pair_locked %} disabled{% endif %}>
+          {% for p in provider_options %}
+          <option value="{{ p.id }}"{% if p.current %} selected{% endif %}>{{ p.name }}（{{ p.provider_type }}）</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="environment_id">环境<span class="en">Environment</span></label>
+        <select class="input" id="environment_id" name="environment_id"{% if pair_locked %} disabled{% endif %}>
+          {% for e in env_options %}
+          <option value="{{ e.id }}"{% if e.current %} selected{% endif %}>{{ e.name }}（{{ e.slug }}）</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    {% if pair_locked %}<p class="field-hint">目标的「供应商 × 环境」归属创建后不可改；要换归属请删除后重建。</p>{% endif %}
+  </div>
+
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">接入 <span class="count">Endpoint</span></div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="base_url">Base URL<span class="en">Share 直连或统一入口</span></label>
+        <input class="input mono" id="base_url" name="base_url" value="{{ base_url }}" placeholder="https://<share>.<domain>">
+        <div class="field-hint">留空则用环境默认推理地址。</div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="share_id">Share ID<span class="en">对账用</span></label>
+        <input class="input mono" id="share_id" name="share_id" value="{{ share_id }}">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label class="field-label" for="api_key">Key<span class="en">只写不回显</span></label>
+        <input class="input mono" id="api_key" name="api_key" type="password" value="" autocomplete="off"
+               placeholder="{% if has_key %}已设置 · 留空保持不变{% else %}未设置{% endif %}">
+        <div class="field-hint">{% if has_key %}已保存 {% if !key_tail.is_empty() %}<span class="mono">••••{{ key_tail }}</span>{% endif %}。输入新值替换，或勾选清除。{% else %}留空则用环境默认 Key。{% endif %}</div>
+      </div>
+      {% if has_key %}
+      <div class="field">
+        <label class="check" style="margin-top:24px;"><input type="checkbox" name="api_key_clear"> 清除已保存的 Key</label>
+      </div>
+      {% endif %}
+    </div>
+    <div class="field">
+      <label class="field-label" for="min_interval_secs">最小间隔（秒）<span class="en">Min interval</span></label>
+      <input class="input" id="min_interval_secs" name="min_interval_secs" type="number" min="0" max="3600" value="{{ min_interval_secs }}" style="max-width:160px;">
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-label" style="margin-top:0;">协议与模型 <span class="count">Protocols</span></div>
+    <p class="small muted mb14">勾选协议就必须填这个协议的模型，否则格子显示「不适用」。</p>
+    <div class="field-row">
+      <div class="field">
+        <label class="check"><input type="checkbox" name="p_messages" {% if p_messages %}checked{% endif %}> messages</label>
+        <input class="input mono mt6" name="model_messages" value="{{ model_messages }}" placeholder="模型，如 claude-sonnet-4-5">
+      </div>
+      <div class="field">
+        <label class="check"><input type="checkbox" name="p_responses" {% if p_responses %}checked{% endif %}> responses</label>
+        <input class="input mono mt6" name="model_responses" value="{{ model_responses }}" placeholder="模型，如 gpt-5.2">
+      </div>
+      <div class="field">
+        <label class="check"><input type="checkbox" name="p_chat" {% if p_chat %}checked{% endif %}> chat</label>
+        <input class="input mono mt6" name="model_chat" value="{{ model_chat }}" placeholder="模型">
+      </div>
+      <div class="field">
+        <label class="check"><input type="checkbox" name="p_generate_content" {% if p_generate_content %}checked{% endif %}> generateContent</label>
+        <input class="input mono mt6" name="model_generate_content" value="{{ model_generate_content }}" placeholder="模型，如 gemini-3-pro">
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label class="field-label" for="notes">备注<span class="en">Notes</span></label>
+      <textarea class="input" id="notes" name="notes" rows="2">{{ notes }}</textarea>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary-outline">保存</button>
+      <a class="btn btn-ghost" href="/admin/targets">取消</a>
+      <span class="small faint">「测试连接」在协议探测（M3）接入后开放。</span>
+    </div>
+  </div>
+</form>
+{% endblock %}

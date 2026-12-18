@@ -1,0 +1,54 @@
+{% extends "web/layout.html" %}
+{% block title %}目标{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">目标</h1>
+  <span class="page-sub">Targets · 某供应商在某环境里的接入点</span>
+</div>
+
+<div class="toolbar">
+  {% if can_create %}
+  <a class="btn" href="/admin/targets/new{% if !filter_provider.is_empty() %}?provider={{ filter_provider }}{% endif %}">新建目标</a>
+  {% else %}
+  <span class="small muted">先创建<a href="/admin/environments/new">环境</a>和<a href="/admin/providers/new">供应商</a>，才能配置目标。</span>
+  {% endif %}
+  {% if !filter_provider.is_empty() %}
+  <span class="badge st-muted">筛选：{{ filter_provider }} <a href="/admin/targets" style="margin-left:4px;">✕</a></span>
+  {% endif %}
+</div>
+
+{% if targets.is_empty() %}
+<div class="empty">
+  还没有接入目标
+  <span class="empty-hint">目标是「供应商 × 环境」的接入点：Base URL（Share 直连或统一入口）、Key、Share ID、协议和模型。</span>
+</div>
+{% else %}
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>供应商</th><th>环境</th><th>Base URL</th><th>Share</th><th>协议</th><th>Key</th><th>连接测试</th><th></th></tr></thead>
+    <tbody>
+      {% for t in targets %}
+      <tr>
+        <td><strong>{{ t.provider_name }}</strong></td>
+        <td>{{ t.env_name }}</td>
+        <td class="mono small" style="max-width:260px;overflow-wrap:anywhere;">{% if t.base_url.is_empty() %}<span class="faint">用环境默认</span>{% else %}{{ t.base_url }}{% endif %}</td>
+        <td class="mono small">{% if t.share_id.is_empty() %}<span class="faint">—</span>{% else %}{{ t.share_id }}{% endif %}</td>
+        <td class="small mono">{{ t.protocols_text }}</td>
+        <td>{% if t.has_key %}<span class="badge st-muted mono">已设置</span>{% else %}<span class="badge st-none">未设置</span>{% endif %}</td>
+        <td class="small">
+          {% if t.check_status.is_empty() %}<span class="faint">未测试</span>
+          {% else %}<span class="badge {{ t.check_class }}">{{ t.check_status }}</span>{% endif %}
+        </td>
+        <td class="nowrap">
+          <a class="btn btn-sm" href="/admin/targets/{{ t.id }}">编辑</a>
+          <form method="post" action="/admin/targets/{{ t.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除目标「{{ t.provider_name }} × {{ t.env_name }}」后，对应的格子会显示「未配置」。确定删除？">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}
