@@ -1,5 +1,6 @@
 mod db;
 mod models;
+mod runner;
 mod seed;
 mod util;
 
