@@ -99,11 +99,10 @@ pub fn parse_output(format: &str, stdout: &str) -> ParsedOutput {
         FORMAT_CODEX_JSONL => parse_codex_jsonl(stdout),
         FORMAT_GENERIC_JSON => parse_generic_json(stdout),
         FORMAT_PLAIN_TEXT => parse_plain_text(stdout),
-        other => {
-            let mut out = ParsedOutput::default();
-            out.parse_error = Some(format!("unknown output format: {other}"));
-            out
-        }
+        other => ParsedOutput {
+            parse_error: Some(format!("unknown output format: {other}")),
+            ..ParsedOutput::default()
+        },
     }
 }
 
@@ -141,7 +140,9 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedOutput {
                     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
                         for tool in tools {
                             match tool {
-                                Value::String(name) => push_unique_string(&mut out.available_tools, name),
+                                Value::String(name) => {
+                                    push_unique_string(&mut out.available_tools, name)
+                                }
                                 Value::Object(tool_obj) => {
                                     if let Some(name) = get_str(tool_obj, "name") {
                                         push_unique_string(&mut out.available_tools, name);
@@ -181,7 +182,7 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedOutput {
                 if let Some(num_turns) = numeric_field(obj, &["num_turns", "numTurns"]) {
                     out.num_turns = Some(num_turns);
                 }
-                if let Some(usage) = obj.get("usage").and_then(|v| usage_from_object_value(v)) {
+                if let Some(usage) = obj.get("usage").and_then(usage_from_object_value) {
                     out.usage = Some(usage);
                 } else if let Some(usage) = find_usage(event, 4) {
                     out.usage = Some(usage);
@@ -241,6 +242,9 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedOutput {
                 let item_type = normalized_kind(
                     get_str(item, "type")
                         .or_else(|| get_str(item, "item_type"))
+                        .or_else(|| get_str(item, "itemType"))
+                        .or_else(|| get_str(obj, "item_type"))
+                        .or_else(|| get_str(obj, "itemType"))
                         .unwrap_or(""),
                 );
                 let completed = event_type == "item.completed";
@@ -276,7 +280,7 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedOutput {
             }
             "turn.completed" => {
                 out.has_terminal_event = true;
-                if let Some(usage) = obj.get("usage").and_then(|v| usage_from_object_value(v)) {
+                if let Some(usage) = obj.get("usage").and_then(usage_from_object_value) {
                     out.usage = Some(usage);
                 }
             }
@@ -711,7 +715,11 @@ fn meaningful_error_value(value: &Value) -> bool {
     }
 }
 
-fn collect_claude_assistant_content(content: &Value, pieces: &mut Vec<String>, tool_calls: &mut u64) {
+fn collect_claude_assistant_content(
+    content: &Value,
+    pieces: &mut Vec<String>,
+    tool_calls: &mut u64,
+) {
     match content {
         Value::String(text) => {
             if !text.trim().is_empty() {
@@ -729,7 +737,10 @@ fn collect_claude_assistant_content(content: &Value, pieces: &mut Vec<String>, t
                 *tool_calls = tool_calls.saturating_add(1);
                 return;
             }
-            if matches!(block_type.as_str(), "text" | "output_text" | "assistant_text") {
+            if matches!(
+                block_type.as_str(),
+                "text" | "output_text" | "assistant_text"
+            ) {
                 if let Some(text) = get_str(obj, "text") {
                     if !text.trim().is_empty() {
                         pieces.push(text.to_string());
@@ -928,7 +939,14 @@ fn scan_generic_tool_calls(
                     .or_else(|| get_str(obj, "kind"))
                     .unwrap_or(inherited_kind),
             );
-            let is_result = is_tool_result_type(&own_kind) || generic_tool_completion(&own_kind, obj);
+            let role_kind = object_role(obj).map(normalized_kind);
+            let role_is_tool_result = matches!(
+                role_kind.as_deref(),
+                Some("toolresult" | "tool_result" | "tool")
+            );
+            let is_result = role_is_tool_result
+                || is_tool_result_type(&own_kind)
+                || generic_tool_completion(&own_kind, obj);
             // OpenCode-style events put the invocation details in a nested
             // typed object (`part.type == "tool"`). Counting both the wrapper
             // and that object would double-count one call.
@@ -945,7 +963,7 @@ fn scan_generic_tool_calls(
                     })
                     .unwrap_or(false)
             });
-            if is_tool_result_type(&own_kind) {
+            if is_tool_result_type(&own_kind) || role_is_tool_result {
                 if !has_typed_tool_child {
                     tracker.record_result(obj);
                 }
@@ -979,11 +997,16 @@ fn is_generic_tool_call_type(kind: &str) -> bool {
     kind == "tool"
         || is_tool_use_type(kind)
         || kind.starts_with("tool_execution")
+        || kind.starts_with("tool_invocation")
         || kind.contains("tool_call")
         || kind == "function_call"
         || matches!(
             kind,
-            "command_execution" | "mcp_tool_call" | "web_search" | "file_change" | "collab_tool_call"
+            "command_execution"
+                | "mcp_tool_call"
+                | "web_search"
+                | "file_change"
+                | "collab_tool_call"
         )
 }
 
@@ -993,7 +1016,9 @@ fn generic_tool_completion(kind: &str, obj: &Map<String, Value>) -> bool {
     }
     let direct_status = get_str(obj, "status").map(normalized_kind);
     let state = obj.get("state").and_then(Value::as_object);
-    let state_status = state.and_then(|state| get_str(state, "status")).map(normalized_kind);
+    let state_status = state
+        .and_then(|state| get_str(state, "status"))
+        .map(normalized_kind);
     let finished_status = |status: Option<String>| {
         matches!(
             status.as_deref(),
@@ -1028,7 +1053,13 @@ fn collect_generic_errors(value: &Value, errors: &mut Vec<String>, depth: usize)
                     push_error(errors, message);
                 }
             }
-            for key in ["error", "errorMessage", "error_message", "finalError", "final_error"] {
+            for key in [
+                "error",
+                "errorMessage",
+                "error_message",
+                "finalError",
+                "final_error",
+            ] {
                 if let Some(error) = obj.get(key) {
                     if meaningful_error_value(error) {
                         if let Some(message) = error_message_from_value(error, 7) {
@@ -1098,8 +1129,16 @@ fn generic_event_is_terminal(obj: &Map<String, Value>, kind: &str) -> bool {
             if let Some(reason) = reason.map(normalized_kind) {
                 return matches!(
                     reason.as_str(),
-                    "stop" | "end" | "end_turn" | "done" | "complete" | "completed" | "final"
-                        | "length" | "max_tokens" | "error"
+                    "stop"
+                        | "end"
+                        | "end_turn"
+                        | "done"
+                        | "complete"
+                        | "completed"
+                        | "final"
+                        | "length"
+                        | "max_tokens"
+                        | "error"
                 );
             }
             return false;
@@ -1185,7 +1224,10 @@ fn collect_assistant_text_recursive(value: &Value, out: &mut Vec<String>, depth:
             if object_is_user_system_or_tool(obj) {
                 return;
             }
-            if object_is_assistantish(obj) || object_is_textish(obj) || object_has_direct_text_payload(obj) {
+            if object_is_assistantish(obj)
+                || object_is_textish(obj)
+                || object_has_direct_text_payload(obj)
+            {
                 collect_text_payload(obj, out, 0);
                 return;
             }
@@ -1209,12 +1251,18 @@ fn collect_assistant_text_recursive(value: &Value, out: &mut Vec<String>, depth:
 }
 
 fn object_has_direct_text_payload(obj: &Map<String, Value>) -> bool {
-    ["text", "content", "data", "delta", "message", "result", "answer"]
-        .iter()
-        .any(|key| obj.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+    [
+        "text", "content", "data", "delta", "message", "result", "answer",
+    ]
+    .iter()
+    .any(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
 }
 
-fn object_role<'a>(obj: &'a Map<String, Value>) -> Option<&'a str> {
+fn object_role(obj: &Map<String, Value>) -> Option<&str> {
     get_str(obj, "role").or_else(|| {
         obj.get("info")
             .and_then(Value::as_object)
@@ -1224,7 +1272,10 @@ fn object_role<'a>(obj: &'a Map<String, Value>) -> Option<&'a str> {
 
 fn object_is_user_system_or_tool(obj: &Map<String, Value>) -> bool {
     if let Some(role) = object_role(obj).map(normalized_kind) {
-        if matches!(role.as_str(), "user" | "system" | "tool" | "function") {
+        // A role-tagged object is authoritative about its provenance. Unknown
+        // non-assistant roles (toolResult, custom, bashExecution, future
+        // extensions) are context/tool material, not final assistant text.
+        if !role.is_empty() && !matches!(role.as_str(), "assistant" | "agent" | "model" | "ai") {
             return true;
         }
     }
@@ -1233,7 +1284,7 @@ fn object_is_user_system_or_tool(obj: &Map<String, Value>) -> bool {
             .or_else(|| get_str(obj, "kind"))
             .unwrap_or(""),
     );
-    if kind.starts_with("tool_execution")
+    if kind.starts_with("tool")
         || kind.contains("tool_call")
         || is_tool_use_type(&kind)
         || is_tool_result_type(&kind)
@@ -1286,7 +1337,9 @@ fn collect_text_payload(obj: &Map<String, Value>, out: &mut Vec<String>, depth: 
     if depth > 8 || object_is_user_system_or_tool(obj) {
         return;
     }
-    for key in ["text", "content", "data", "delta", "message", "result", "answer"] {
+    for key in [
+        "text", "content", "parts", "data", "delta", "message", "result", "answer",
+    ] {
         if let Some(value) = obj.get(key) {
             collect_text_payload_value(value, out, depth + 1);
         }
@@ -1426,7 +1479,10 @@ mod tests {
         assert!(parsed.parse_error.is_none());
         assert_eq!(parsed.assistant_text, "OBSIDIAN-47");
         assert!(parsed.has_terminal_event);
-        assert_eq!(parsed.errors, vec!["model response stream ended unexpectedly"]);
+        assert_eq!(
+            parsed.errors,
+            vec!["model response stream ended unexpectedly"]
+        );
     }
 
     #[test]
@@ -1528,6 +1584,8 @@ mod tests {
             "\n",
             r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}]}}"#,
             "\n",
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}]},"toolResults":[{"role":"toolResult","toolCallId":"call_1","content":[{"type":"text","text":"SHOULD-NOT-APPEAR"}],"isError":false}]}"#,
+            "\n",
             r#"{"type":"agent_settled","aborted":false}"#,
             "\n"
         );
@@ -1582,7 +1640,10 @@ mod tests {
 
         let parsed = parse_generic_json("not-json\n{bad\n");
         assert_eq!(parsed.malformed_lines, 2);
-        assert_eq!(parsed.parse_error.as_deref(), Some("no valid JSON event objects"));
+        assert_eq!(
+            parsed.parse_error.as_deref(),
+            Some("no valid JSON event objects")
+        );
         assert!(parsed.assistant_text.is_empty());
 
         assert_eq!(parse_generic_json(""), ParsedOutput::default());
@@ -1603,7 +1664,10 @@ mod tests {
         let parsed = parse_output(FORMAT_PLAIN_TEXT, "OK");
         assert_eq!(parsed.assistant_text, "OK");
         let unknown = parse_output("not-a-format", "OK");
-        assert_eq!(unknown.parse_error.as_deref(), Some("unknown output format: not-a-format"));
+        assert_eq!(
+            unknown.parse_error.as_deref(),
+            Some("unknown output format: not-a-format")
+        );
         assert!(unknown.assistant_text.is_empty());
     }
 
@@ -1614,8 +1678,14 @@ mod tests {
         assert!(answer_contains_digits("592\n245", "592245"));
         assert!(!answer_contains_digits("592244", "592245"));
         assert!(!answer_contains_digits("592245", ""));
-        assert!(answer_contains_token("  TSV-0123456789abcdef\n", "TSV-0123456789abcdef"));
-        assert!(answer_contains_token("The word is OBSIDIAN-47.", "OBSIDIAN-47"));
+        assert!(answer_contains_token(
+            "  TSV-0123456789abcdef\n",
+            "TSV-0123456789abcdef"
+        ));
+        assert!(answer_contains_token(
+            "The word is OBSIDIAN-47.",
+            "OBSIDIAN-47"
+        ));
         assert!(!answer_contains_token("obsidian-47", "OBSIDIAN-47"));
         assert!(!answer_contains_token("OBSIDIAN-47", ""));
     }

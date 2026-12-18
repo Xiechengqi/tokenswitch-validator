@@ -18,7 +18,10 @@ use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
 #[derive(Parser, Clone, Debug)]
-#[command(name = "tokenswitch-validator", about = "Provider x Agent client compatibility validator")]
+#[command(
+    name = "tokenswitch-validator",
+    about = "Provider x Agent client compatibility validator"
+)]
 pub struct Config {
     /// HTTP listen address
     #[arg(long, env = "TSV_LISTEN", default_value = "127.0.0.1:8790")]
@@ -57,17 +60,11 @@ impl Config {
     }
 }
 
-/// In-memory admin session, per §12: 32 random bytes id, 7 day expiry, lost on restart.
-pub struct SessionInfo {
-    pub created_at: i64,
-    pub must_change_password: bool,
-    pub totp_pending: bool,
-}
-
 pub struct AppState {
     pub db: Arc<db::Db>,
     pub config: Config,
-    pub sessions: RwLock<HashMap<String, SessionInfo>>,
+    pub sessions: RwLock<HashMap<String, auth::SessionInfo>>,
+    pub login_throttle: std::sync::Mutex<auth::LoginThrottle>,
     pub events: broadcast::Sender<String>,
     pub started_at: i64,
     pub last_run_finished_at: RwLock<Option<i64>>,
@@ -81,6 +78,7 @@ impl AppState {
             db: Arc::new(db),
             config,
             sessions: RwLock::new(HashMap::new()),
+            login_throttle: std::sync::Mutex::new(auth::LoginThrottle::new()),
             events: tx,
             started_at: util::now_millis(),
             last_run_finished_at: RwLock::new(None),
@@ -122,7 +120,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_env("RUST_LOG")
+                .unwrap_or_else(|_| "info".into()),
         )
         .init();
     let config = Config::parse();
@@ -132,6 +131,26 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let db = db::Db::open(&config.data_dir.join("validator.db"))?;
     db.with(|c| seed::seed_if_empty(c, util::now_millis()))?;
+    // §12: on first boot install the initial admin password (env or generated
+    // into data/admin-password); later boots never reset a chosen password.
+    let env_password = std::env::var("TSV_ADMIN_PASSWORD").ok();
+    let bootstrap =
+        db.with(|c| auth::bootstrap_admin_password(c, &config.data_dir, env_password.as_deref()))?;
+    match bootstrap {
+        auth::BootstrapStatus::Existing => {}
+        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::Env) => {
+            info!("admin password initialized from TSV_ADMIN_PASSWORD; first login must change it");
+        }
+        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::File) => {
+            info!("admin password initialized from existing data/admin-password; first login must change it");
+        }
+        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::Generated) => {
+            info!(
+                path = %config.data_dir.join(auth::INITIAL_PASSWORD_FILE).display(),
+                "initial admin password generated; first login must change it"
+            );
+        }
+    }
     let state = AppState::new(db, config.clone());
 
     let app = build_router(state);

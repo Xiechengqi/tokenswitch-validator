@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · TokenSwitch Validator</title>
+<link rel="stylesheet" href="/assets/style.css?v={{ asset_version }}">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<script src="/assets/app.js?v={{ asset_version }}"></script>
+</head>
+<body>
+<div class="auth-wrap">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <span class="brand-mark" aria-hidden="true">V</span>
+      <span>
+        <span class="brand-name">TokenSwitch</span><br>
+        <span class="brand-sub">Validator 兼容验证</span>
+      </span>
+    </div>
+    <div class="card">
+      <h1 class="card-title">管理员登录 / Sign in</h1>
+      <p class="field-hint mt6 mb14">初始密码在数据目录的 <span class="mono">admin-password</span> 文件里，或由 <span class="mono">TSV_ADMIN_PASSWORD</span> 指定。</p>
+      {% if !error.is_empty() %}
+      <div class="alert alert-err" role="alert">{{ error }}</div>
+      {% endif %}
+      <form method="post" action="/login">
+        <div class="field">
+          <label class="field-label" for="password">密码<span class="en">Password</span></label>
+          <input class="input" type="password" id="password" name="password" autocomplete="current-password" required autofocus>
+        </div>
+        {% if totp %}
+        <div class="field">
+          <label class="field-label" for="totp">验证码<span class="en">Authenticator code</span></label>
+          <input class="input mono" type="text" id="totp" name="totp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字" required>
+        </div>
+        {% endif %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary-outline grow">登录</button>
+        </div>
+      </form>
+    </div>
+    <p class="small faint mt18" style="text-align:center;">TokenSwitch Validator · Provider × Agent 兼容验证</p>
+  </div>
+</div>
+</body>
+</html>

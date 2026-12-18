@@ -1,25 +1,35 @@
-//! Admin authentication helpers (PLAN §12, S1.6): argon2id password hashing,
-//! initial password bootstrap, session tokens, TOTP two-factor, login
-//! throttling, Origin checks and session cookie construction.
+//! Admin authentication (PLAN §12, S1.6): argon2id password hashing, initial
+//! password bootstrap, in-memory sessions, TOTP two-factor, login throttling,
+//! Origin (CSRF) checks and the `/admin` auth middleware.
 //!
-//! This module is deliberately free of web-framework and database concerns.
-//! Sessions live in the caller's in-memory map (`AppState`); everything here
-//! is a pure function or a small, explicit filesystem operation. It only uses
-//! `argon2`, `hmac`, `sha1`, `sha2`, `hex`, `rand`, `data-encoding`, `subtle`
-//! and `tempfile` (tests), so it compiles standalone.
+//! The pure primitives (passwords, tokens, TOTP, throttle, origin parsing,
+//! cookie strings) are kept free of framework and database types so they stay
+//! trivially testable; the session registry and the axum middleware at the
+//! bottom of the module wire them into the running service.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 
+use anyhow::{ensure, Context, Result};
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
 use argon2::Argon2;
+use axum::extract::Request;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
+use rusqlite::Connection;
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
+
+use crate::store;
+use crate::AppState;
 
 // ---------------------------------------------------------------------------
 // Password hashing (argon2id, library default parameters)
@@ -173,6 +183,85 @@ fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Password storage in settings (PLAN §5 keys, §12 bootstrap rules)
+// ---------------------------------------------------------------------------
+
+/// Settings key holding the argon2id password hash. Never shown in the UI.
+pub const PASSWORD_HASH_KEY: &str = "admin_password_hash";
+/// Settings key holding `"1"` while the initial password still has to be
+/// changed. Cleared to `"0"` by [`change_password`].
+pub const PASSWORD_MUST_CHANGE_KEY: &str = "admin_password_must_change";
+/// Minimum length of a newly chosen password. PLAN does not mandate a number;
+/// the admin panel is reachable from the public internet, so trivially short
+/// passwords are rejected.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// What the startup bootstrap did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapStatus {
+    /// A password hash already existed in settings; nothing was touched. In
+    /// particular a changed password is never reset by a later boot.
+    Existing,
+    /// No hash existed: the initial password (env, file or freshly generated)
+    /// was hashed into settings and the must-change flag was set.
+    Initialized(InitialPasswordSource),
+}
+
+/// Startup bootstrap (PLAN §12): on first boot, install the initial admin
+/// password — `TSV_ADMIN_PASSWORD` when set, otherwise the generated or
+/// reused `data/admin-password` file — as an argon2id hash in settings and
+/// mark it as must-change. Later boots with an existing hash are no-ops, so
+/// a password the admin already chose is never clobbered.
+pub fn bootstrap_admin_password(
+    conn: &Connection,
+    data_dir: &Path,
+    env_password: Option<&str>,
+) -> Result<BootstrapStatus> {
+    let existing = store::get_setting(conn, PASSWORD_HASH_KEY)?;
+    if existing.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        return Ok(BootstrapStatus::Existing);
+    }
+    let initial = ensure_initial_password(data_dir, env_password)
+        .context("resolve initial admin password")?;
+    store::set_setting(conn, PASSWORD_HASH_KEY, &hash_password(&initial.password))?;
+    store::set_setting(conn, PASSWORD_MUST_CHANGE_KEY, "1")?;
+    Ok(BootstrapStatus::Initialized(initial.source))
+}
+
+/// Whether the current admin password is still the initial one and must be
+/// changed before the rest of the admin panel unlocks.
+pub fn must_change_password(conn: &Connection) -> Result<bool> {
+    Ok(matches!(
+        store::get_setting(conn, PASSWORD_MUST_CHANGE_KEY)?.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    ))
+}
+
+/// Verify a login password against the stored hash. Returns false when no
+/// password has been installed at all; [`bootstrap_admin_password`] runs at
+/// startup, so a missing hash means an empty or corrupted database.
+pub fn verify_login_password(conn: &Connection, password: &str) -> Result<bool> {
+    match store::get_setting(conn, PASSWORD_HASH_KEY)? {
+        Some(hash) => Ok(verify_password(&hash, password)),
+        None => Ok(false),
+    }
+}
+
+/// Change the admin password (PLAN §12, §4.5): store the new argon2id hash,
+/// clear the must-change flag and delete the plaintext bootstrap file.
+pub fn change_password(conn: &Connection, data_dir: &Path, new_password: &str) -> Result<()> {
+    ensure!(
+        new_password.chars().count() >= MIN_PASSWORD_LEN,
+        "password must be at least {} characters",
+        MIN_PASSWORD_LEN
+    );
+    store::set_setting(conn, PASSWORD_HASH_KEY, &hash_password(new_password))?;
+    store::set_setting(conn, PASSWORD_MUST_CHANGE_KEY, "0")?;
+    remove_initial_password_file(data_dir).context("remove initial password file")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Sessions (PLAN §12: 32 random bytes, in-memory, 7 day expiry)
 // ---------------------------------------------------------------------------
 
@@ -195,6 +284,97 @@ pub fn new_session() -> String {
 /// untrustworthy.
 pub fn session_expired(created_at_secs: i64, now_secs: i64) -> bool {
     now_secs < created_at_secs || now_secs - created_at_secs >= SESSION_TTL_SECS
+}
+
+/// Current unix time in seconds. Session timestamps use seconds (unlike the
+/// millisecond timestamps elsewhere in the service) because the cookie,
+/// expiry and TOTP arithmetic in this module are all second-based.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// In-memory admin session, per §12: a 32-byte random id, 7 day expiry, lost
+/// on restart. `created_at` is unix **seconds**, see [`now_secs`].
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub created_at: i64,
+    /// True while the session authenticated with the initial password and has
+    /// not chosen a new one yet; the middleware only lets it reach the
+    /// security settings page.
+    pub must_change_password: bool,
+    /// True while TOTP is not yet bound or verified for this login (D13). The
+    /// flag exists from day one so the M2 binding flow only has to set it;
+    /// in M1 no session carries it.
+    pub totp_pending: bool,
+}
+
+/// Create a session in the shared registry and return its token.
+pub async fn create_session(
+    state: &AppState,
+    must_change_password: bool,
+    totp_pending: bool,
+) -> String {
+    let token = new_session();
+    state.sessions.write().await.insert(
+        token.clone(),
+        SessionInfo {
+            created_at: now_secs(),
+            must_change_password,
+            totp_pending,
+        },
+    );
+    token
+}
+
+/// Look up a live session. Expired sessions are evicted and reported as
+/// missing, so the registry cannot grow stale entries forever even without
+/// the periodic sweep.
+pub async fn validate_session(state: &AppState, token: &str, now_secs: i64) -> Option<SessionInfo> {
+    let info = state.sessions.read().await.get(token).cloned();
+    match info {
+        Some(info) if session_expired(info.created_at, now_secs) => {
+            state.sessions.write().await.remove(token);
+            None
+        }
+        other => other,
+    }
+}
+
+/// Destroy a session on logout. Returns true when it existed.
+pub async fn destroy_session(state: &AppState, token: &str) -> bool {
+    state.sessions.write().await.remove(token).is_some()
+}
+
+/// Mutate a live session in place — e.g. clearing `must_change_password`
+/// after the password was changed, so the admin is not trapped in the
+/// redirect loop the middleware would otherwise enforce until re-login.
+pub async fn update_session(
+    state: &AppState,
+    token: &str,
+    update: impl FnOnce(&mut SessionInfo) + Send,
+) -> bool {
+    let mut sessions = state.sessions.write().await;
+    match sessions.get_mut(token) {
+        Some(info) => {
+            update(info);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Evict every expired session. Housekeeping for long uptimes; lookups
+/// already evict lazily, so this only bounds memory growth from tokens that
+/// are never presented again.
+pub async fn sweep_expired_sessions(state: &AppState, now_secs: i64) {
+    state
+        .sessions
+        .write()
+        .await
+        .retain(|_, info| !session_expired(info.created_at, now_secs));
 }
 
 // ---------------------------------------------------------------------------
@@ -289,8 +469,8 @@ fn decode_totp_secret(secret: &str) -> Option<Vec<u8>> {
 
 /// RFC 4226 HOTP with HMAC-SHA1 and dynamic truncation.
 fn hotp_sha1(key: &[u8], counter: u64, digits: u32) -> String {
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(key)
-        .expect("hmac-sha1 accepts keys of any length");
+    let mut mac =
+        <HmacSha1 as Mac>::new_from_slice(key).expect("hmac-sha1 accepts keys of any length");
     mac.update(&counter.to_be_bytes());
     let out = mac.finalize().into_bytes();
     let offset = (out[19] & 0x0f) as usize;
@@ -578,6 +758,161 @@ pub fn session_cookie(token: &str) -> String {
     )
 }
 
+/// Build the `Set-Cookie` value that expunges the session cookie on logout:
+/// same attributes (so the browser matches it) with an empty value and an
+/// already-zero lifetime.
+pub fn clear_session_cookie() -> String {
+    format!(
+        "{}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        SESSION_COOKIE_NAME
+    )
+}
+
+/// Extract the session token from the value of one `Cookie` header. Cookies
+/// are `;`-separated `name=value` pairs; the hex token needs no decoding.
+/// Returns `None` when the session cookie is absent or its value malformed.
+pub fn session_token_from_cookie_header(cookie_header: &str) -> Option<String> {
+    for pair in cookie_header.split(';') {
+        let pair = pair.trim();
+        if let Some(rest) = pair.strip_prefix(SESSION_COOKIE_NAME) {
+            if let Some(value) = rest.strip_prefix('=') {
+                let value = value.trim();
+                if value.len() == SESSION_TOKEN_BYTES * 2
+                    && value.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the session token from request headers, scanning every `Cookie`
+/// header line (HTTP permits several).
+pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        if let Ok(raw) = value.to_str() {
+            if let Some(token) = session_token_from_cookie_header(raw) {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// /admin middleware (PLAN §12, S1.6): session enforcement, forced password
+// change, Origin (CSRF) check
+// ---------------------------------------------------------------------------
+
+/// Where unauthenticated admin requests are sent.
+pub const LOGIN_PATH: &str = "/admin/login";
+/// Where authenticated-but-incomplete sessions are sent: password change and
+/// TOTP binding both live on the security settings page (PLAN §9.6, D13).
+pub const SECURITY_PATH: &str = "/admin/settings/security";
+/// `POST` endpoint that must stay reachable in every session state.
+pub const LOGOUT_PATH: &str = "/admin/logout";
+
+/// Whether the request comes from htmx (`HX-Request: true`). htmx cannot
+/// follow a plain 303 for its own navigation, so unauthenticated htmx
+/// requests get an `HX-Redirect` header instead (PLAN S1.6).
+pub fn is_htmx_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(HeaderName::from_static("hx-request"))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether a session that still owes a password change or TOTP binding may
+/// reach `path`. Everything except the security settings page and logout is
+/// off limits (D13: "绑定前进不了管理端的其他页面").
+pub fn pending_path_allowed(path: &str) -> bool {
+    path == LOGOUT_PATH || path == SECURITY_PATH || path.starts_with(&format!("{}/", SECURITY_PATH))
+}
+
+fn redirect_response(location: &'static str, htmx: bool, htmx_status: StatusCode) -> Response {
+    if htmx {
+        // htmx processes the HX-Redirect response header before any status
+        // handling (verified against assets/htmx.min.js 2.x), so the exact
+        // status only matters for debugging; 401/403 document why the
+        // redirect happened.
+        let mut resp = htmx_status.into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("hx-redirect"),
+            HeaderValue::from_static(location),
+        );
+        resp
+    } else {
+        // Browsers only follow Location on 3xx; 303 turns even a POST into a
+        // GET of the target page.
+        let mut resp = StatusCode::SEE_OTHER.into_response();
+        resp.headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static(location));
+        resp
+    }
+}
+
+/// `/admin` session guard, applied with `axum::middleware::from_fn_with_state`
+/// to every admin route except `/admin/login`:
+///
+/// - no valid session token, or an expired one: redirect to the login page —
+///   `HX-Redirect` for htmx requests, `303 See Other` otherwise;
+/// - a session that still owes a password change or TOTP binding is confined
+///   to the security settings page (and logout);
+/// - everything else passes through.
+pub async fn require_admin(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let htmx = is_htmx_request(request.headers());
+    let token = session_token_from_headers(request.headers());
+    let session = match token {
+        Some(token) => validate_session(&state, &token, now_secs()).await,
+        None => None,
+    };
+    match session {
+        None => redirect_response(LOGIN_PATH, htmx, StatusCode::UNAUTHORIZED),
+        Some(info)
+            if (info.must_change_password || info.totp_pending) && !pending_path_allowed(&path) =>
+        {
+            redirect_response(SECURITY_PATH, htmx, StatusCode::FORBIDDEN)
+        }
+        Some(_) => next.run(request).await,
+    }
+}
+
+/// CSRF guard for `/admin` (PLAN §12): state-changing methods must carry an
+/// `Origin` header equal to the configured public base URL. Together with
+/// `SameSite=Strict` on the session cookie this blocks cross-site form posts
+/// and fetch calls. Safe methods pass unchecked; requests with no `Origin`
+/// header at all are rejected as well, since browsers always send it on
+/// cross-site posts and the admin UI only ever posts same-origin.
+pub async fn origin_guard(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return next.run(request).await;
+    }
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let allowed = origin
+        .as_deref()
+        .is_some_and(|o| origin_allowed(o, &state.config.public_base_url));
+    if allowed {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -793,7 +1128,11 @@ mod tests {
 
     #[test]
     fn totp_uri_format() {
-        let uri = totp_uri("GEZDGNBVGY3TQOJQ", "TokenSwitch Validator", "admin@example.com");
+        let uri = totp_uri(
+            "GEZDGNBVGY3TQOJQ",
+            "TokenSwitch Validator",
+            "admin@example.com",
+        );
         assert!(uri.starts_with("otpauth://totp/"));
         assert!(uri.contains("secret=GEZDGNBVGY3TQOJQ"));
         assert!(uri.contains("issuer=TokenSwitch%20Validator"));
@@ -951,7 +1290,10 @@ mod tests {
             "https://v.example.com",
             "https://v.example.com:443"
         ));
-        assert!(origin_allowed("http://v.example.com:80", "http://v.example.com"));
+        assert!(origin_allowed(
+            "http://v.example.com:80",
+            "http://v.example.com"
+        ));
     }
 
     #[test]
@@ -960,14 +1302,26 @@ mod tests {
         // Different host.
         assert!(!origin_allowed("https://evil.com", base));
         // Host suffix attack.
-        assert!(!origin_allowed("https://validator.tokenswitch.org.evil.com", base));
+        assert!(!origin_allowed(
+            "https://validator.tokenswitch.org.evil.com",
+            base
+        ));
         // Scheme mismatch.
         assert!(!origin_allowed("http://validator.tokenswitch.org", base));
         // Non-default port mismatch.
-        assert!(!origin_allowed("https://validator.tokenswitch.org:8443", base));
-        assert!(!origin_allowed("https://validator.tokenswitch.org:444", base));
+        assert!(!origin_allowed(
+            "https://validator.tokenswitch.org:8443",
+            base
+        ));
+        assert!(!origin_allowed(
+            "https://validator.tokenswitch.org:444",
+            base
+        ));
         // Userinfo does not smuggle a different host in as a match...
-        assert!(!origin_allowed("https://validator.tokenswitch.org@evil.com", base));
+        assert!(!origin_allowed(
+            "https://validator.tokenswitch.org@evil.com",
+            base
+        ));
         // ...and userinfo noise is stripped before comparing.
         assert!(origin_allowed(
             "https://ignored@validator.tokenswitch.org",
@@ -1030,5 +1384,545 @@ mod tests {
             "__Host-tsv_session=abc123; Secure; HttpOnly; SameSite=Strict; Path=/"
         );
         assert!(cookie.starts_with(&format!("{}=", SESSION_COOKIE_NAME)));
+    }
+
+    #[test]
+    fn clear_session_cookie_format() {
+        let cookie = clear_session_cookie();
+        assert_eq!(
+            cookie,
+            "__Host-tsv_session=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        );
+    }
+
+    // -- cookie parsing --
+
+    fn token64() -> String {
+        "a".repeat(64)
+    }
+
+    #[test]
+    fn cookie_parse_simple() {
+        let t = token64();
+        assert_eq!(
+            session_token_from_cookie_header(&format!("__Host-tsv_session={}", t)),
+            Some(t.clone())
+        );
+    }
+
+    #[test]
+    fn cookie_parse_among_others() {
+        let t = token64();
+        let header = format!("other=1; __Host-tsv_session={}; theme=dark", t);
+        assert_eq!(session_token_from_cookie_header(&header), Some(t.clone()));
+        // Tight spacing and no spacing both work.
+        let header = format!("other=1;__Host-tsv_session={}", t);
+        assert_eq!(session_token_from_cookie_header(&header), Some(t));
+    }
+
+    #[test]
+    fn cookie_parse_rejects_bad_values() {
+        let t = token64();
+        // Absent.
+        assert_eq!(session_token_from_cookie_header("other=1"), None);
+        assert_eq!(session_token_from_cookie_header(""), None);
+        // Too short / too long / non-hex.
+        assert_eq!(
+            session_token_from_cookie_header("__Host-tsv_session=abc123"),
+            None
+        );
+        assert_eq!(
+            session_token_from_cookie_header(&format!("__Host-tsv_session={}ff", t)),
+            None
+        );
+        assert_eq!(
+            session_token_from_cookie_header(&format!("__Host-tsv_session={}", "z".repeat(64))),
+            None
+        );
+        // A cookie merely prefixed by the name must not match.
+        assert_eq!(
+            session_token_from_cookie_header(&format!("__Host-tsv_session_extra={}", t)),
+            None
+        );
+    }
+
+    #[test]
+    fn cookie_parse_survives_malformed_pairs() {
+        let t = token64();
+        // A malformed name-only pair does not abort the scan: a later valid
+        // pair is still found.
+        let header = format!("__Host-tsv_session; other=1; __Host-tsv_session={}", t);
+        assert_eq!(session_token_from_cookie_header(&header), Some(t.clone()));
+        // A name-only pair alone yields nothing.
+        assert_eq!(session_token_from_cookie_header("__Host-tsv_session"), None);
+    }
+
+    // -- password storage in settings --
+
+    fn mem_db() -> crate::db::Db {
+        crate::db::Db::open_memory().unwrap()
+    }
+
+    #[test]
+    fn bootstrap_installs_initial_password_once() {
+        let db = mem_db();
+        let dir = tempfile::tempdir().unwrap();
+        let status = db
+            .with(|c| bootstrap_admin_password(c, dir.path(), Some("first-password")))
+            .unwrap();
+        assert_eq!(
+            status,
+            BootstrapStatus::Initialized(InitialPasswordSource::Env)
+        );
+        db.with(|c| {
+            assert!(verify_login_password(c, "first-password")?);
+            assert!(!verify_login_password(c, "other")?);
+            assert!(must_change_password(c)?);
+            Ok(())
+        })
+        .unwrap();
+        // A second boot does not reset the credential, even with a different
+        // env password.
+        let status = db
+            .with(|c| bootstrap_admin_password(c, dir.path(), Some("rotated-password")))
+            .unwrap();
+        assert_eq!(status, BootstrapStatus::Existing);
+        db.with(|c| {
+            assert!(verify_login_password(c, "first-password")?);
+            assert!(!verify_login_password(c, "rotated-password")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn bootstrap_generates_file_password() {
+        let db = mem_db();
+        let dir = tempfile::tempdir().unwrap();
+        let status = db
+            .with(|c| bootstrap_admin_password(c, dir.path(), None))
+            .unwrap();
+        assert_eq!(
+            status,
+            BootstrapStatus::Initialized(InitialPasswordSource::Generated)
+        );
+        let file_password = std::fs::read_to_string(dir.path().join(INITIAL_PASSWORD_FILE))
+            .unwrap()
+            .trim()
+            .to_string();
+        db.with(|c| {
+            assert!(verify_login_password(c, &file_password)?);
+            assert!(must_change_password(c)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn change_password_rotates_hash_clears_flag_removes_file() {
+        let db = mem_db();
+        let dir = tempfile::tempdir().unwrap();
+        db.with(|c| bootstrap_admin_password(c, dir.path(), None))
+            .unwrap();
+        assert!(dir.path().join(INITIAL_PASSWORD_FILE).exists());
+        db.with(|c| change_password(c, dir.path(), "new-secure-password"))
+            .unwrap();
+        db.with(|c| {
+            assert!(verify_login_password(c, "new-secure-password")?);
+            assert!(!must_change_password(c)?);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!dir.path().join(INITIAL_PASSWORD_FILE).exists());
+    }
+
+    #[test]
+    fn change_password_enforces_minimum_length() {
+        let db = mem_db();
+        let dir = tempfile::tempdir().unwrap();
+        db.with(|c| bootstrap_admin_password(c, dir.path(), Some("initial-password")))
+            .unwrap();
+        let result = db.with(|c| change_password(c, dir.path(), "short"));
+        assert!(result.is_err());
+        // The failed change left everything untouched.
+        db.with(|c| {
+            assert!(verify_login_password(c, "initial-password")?);
+            assert!(must_change_password(c)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn verify_login_password_without_hash_is_false() {
+        let db = mem_db();
+        db.with(|c| {
+            assert!(!verify_login_password(c, "anything")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // -- pending path allowlist --
+
+    #[test]
+    fn pending_paths() {
+        assert!(pending_path_allowed("/admin/settings/security"));
+        assert!(pending_path_allowed("/admin/settings/security/totp"));
+        assert!(pending_path_allowed("/admin/logout"));
+        assert!(!pending_path_allowed("/admin"));
+        assert!(!pending_path_allowed("/admin/settings"));
+        assert!(!pending_path_allowed("/admin/settings/general"));
+        // Prefix confusion must not pass.
+        assert!(!pending_path_allowed("/admin/settings/securityx"));
+        assert!(!pending_path_allowed("/admin/logoutx"));
+    }
+
+    // -- session registry --
+
+    use std::path::PathBuf;
+
+    fn test_config() -> crate::Config {
+        crate::Config {
+            listen: "127.0.0.1:8790".to_string(),
+            data_dir: PathBuf::from("./data"),
+            public_base_url: "https://validator.example".to_string(),
+            trusted_proxies: String::new(),
+            client_ip_header: String::new(),
+        }
+    }
+
+    fn test_state() -> Arc<AppState> {
+        AppState::new(mem_db(), test_config())
+    }
+
+    #[tokio::test]
+    async fn session_registry_lifecycle() {
+        let state = test_state();
+        let token = create_session(&state, false, false).await;
+        assert_eq!(token.len(), 64);
+        let now = now_secs();
+        let info = validate_session(&state, &token, now).await.unwrap();
+        assert!(!info.must_change_password);
+        assert!(!info.totp_pending);
+        // Unknown tokens do not validate.
+        assert!(validate_session(&state, &"0".repeat(64), now)
+            .await
+            .is_none());
+        // Mutations stick.
+        assert!(update_session(&state, &token, |i| i.must_change_password = true).await);
+        let info = validate_session(&state, &token, now).await.unwrap();
+        assert!(info.must_change_password);
+        assert!(!update_session(&state, &"0".repeat(64), |_| {}).await);
+        // Destroyed sessions are gone.
+        assert!(destroy_session(&state, &token).await);
+        assert!(validate_session(&state, &token, now).await.is_none());
+        assert!(!destroy_session(&state, &token).await);
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_evicted_on_lookup() {
+        let state = test_state();
+        let token = create_session(&state, false, false).await;
+        let created = now_secs();
+        assert!(validate_session(&state, &token, created).await.is_some());
+        let after_ttl = created + SESSION_TTL_SECS;
+        assert!(validate_session(&state, &token, after_ttl).await.is_none());
+        // The lookup evicted it rather than just hiding it.
+        assert!(state.sessions.read().await.get(&token).is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_sessions_only_drops_old() {
+        let state = test_state();
+        let fresh = create_session(&state, false, false).await;
+        let stale = create_session(&state, false, false).await;
+        let now = now_secs();
+        update_session(&state, &stale, |i| i.created_at = now - SESSION_TTL_SECS).await;
+        sweep_expired_sessions(&state, now).await;
+        assert!(validate_session(&state, &fresh, now).await.is_some());
+        assert!(validate_session(&state, &stale, now).await.is_none());
+    }
+
+    // -- middleware --
+
+    use axum::body::Body;
+    use axum::middleware;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use tower::ServiceExt;
+
+    fn protected_router(state: Arc<AppState>) -> Router {
+        async fn matrix() -> &'static str {
+            "matrix"
+        }
+        async fn security() -> &'static str {
+            "security"
+        }
+        async fn logout() -> &'static str {
+            "logout"
+        }
+        Router::new()
+            .route("/admin", get(matrix))
+            .route("/admin/settings/security", get(security).post(security))
+            .route("/admin/logout", post(logout))
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
+            .with_state(state)
+    }
+
+    fn authed_cookie(token: &str) -> String {
+        format!("__Host-tsv_session={}", token)
+    }
+
+    #[tokio::test]
+    async fn middleware_redirects_anonymous_to_login() {
+        let state = test_state();
+        let router = protected_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), LOGIN_PATH);
+    }
+
+    #[tokio::test]
+    async fn middleware_sends_htmx_to_login_with_hx_redirect() {
+        let state = test_state();
+        let router = protected_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header("hx-request", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers().get("hx-redirect").unwrap(), LOGIN_PATH);
+        assert!(resp.headers().get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn middleware_passes_valid_session() {
+        let state = test_state();
+        let token = create_session(&state, false, false).await;
+        let router = protected_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn middleware_rejects_expired_session() {
+        let state = test_state();
+        let token = create_session(&state, false, false).await;
+        let now = now_secs();
+        update_session(&state, &token, |i| i.created_at = now - SESSION_TTL_SECS).await;
+        let router = protected_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), LOGIN_PATH);
+    }
+
+    #[tokio::test]
+    async fn middleware_confines_must_change_session_to_security_page() {
+        let state = test_state();
+        let token = create_session(&state, true, false).await;
+        let router = protected_router(state.clone());
+
+        // The matrix is off limits...
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), SECURITY_PATH);
+
+        // ...the htmx variant of the same redirect carries HX-Redirect...
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .header("hx-request", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers().get("hx-redirect").unwrap(), SECURITY_PATH);
+
+        // ...the security page itself and logout stay reachable.
+        for (method, uri) in [
+            ("GET", "/admin/settings/security"),
+            ("POST", "/admin/settings/security"),
+            ("POST", "/admin/logout"),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::COOKIE, authed_cookie(&token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{} {}", method, uri);
+        }
+
+        // After the password change clears the flag, the matrix opens up.
+        assert!(update_session(&state, &token, |i| i.must_change_password = false).await);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn middleware_confines_totp_pending_session() {
+        let state = test_state();
+        let token = create_session(&state, false, true).await;
+        let router = protected_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header(header::COOKIE, authed_cookie(&token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), SECURITY_PATH);
+    }
+
+    // -- origin guard --
+
+    fn origin_router(state: Arc<AppState>) -> Router {
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        Router::new()
+            .route("/admin/test", get(ok).post(ok))
+            .route_layer(middleware::from_fn_with_state(state.clone(), origin_guard))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn origin_guard_passes_safe_methods_without_origin() {
+        let state = test_state();
+        let router = origin_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn origin_guard_accepts_matching_origin() {
+        let state = test_state();
+        let router = origin_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/test")
+                    .header(header::ORIGIN, "https://validator.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn origin_guard_rejects_missing_and_mismatched_origin() {
+        let state = test_state();
+        let router = origin_router(state);
+        // Missing Origin header.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // Wrong origin.
+        for evil in [
+            "https://evil.example",
+            "http://validator.example",
+            "https://validator.example.evil.com",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/test")
+                        .header(header::ORIGIN, evil)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin {}", evil);
+        }
     }
 }

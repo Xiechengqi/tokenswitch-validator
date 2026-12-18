@@ -39,6 +39,9 @@ url = "2"
 qrcode = "0.14"
 
 
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

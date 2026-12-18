@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>绑定两步验证 · TokenSwitch Validator</title>
+<link rel="stylesheet" href="/assets/style.css?v={{ asset_version }}">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<script src="/assets/app.js?v={{ asset_version }}"></script>
+</head>
+<body>
+<div class="auth-wrap">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <span class="brand-mark" aria-hidden="true">V</span>
+      <span>
+        <span class="brand-name">TokenSwitch</span><br>
+        <span class="brand-sub">Validator 兼容验证</span>
+      </span>
+    </div>
+    <div class="card">
+      <h1 class="card-title">绑定两步验证 / Set up TOTP</h1>
+      {% if forced %}
+      <div class="alert alert-warn mt10" role="alert">按要求必须绑定两步验证（TOTP），绑定后才能进入管理端。</div>
+      {% endif %}
+      {% if !error.is_empty() %}
+      <div class="alert alert-err mt10" role="alert">{{ error }}</div>
+      {% endif %}
+      <div class="mt18 tac">
+        <span class="qr-box">{{ qr_svg|safe }}</span>
+      </div>
+      <div class="field mt18">
+        <div class="field-label">手动输入密钥<span class="en">Manual entry</span></div>
+        <div class="mono small" style="overflow-wrap:anywhere;">{{ secret }}</div>
+        <div class="field-hint">用 Authenticator、1Password 等应用扫码或手动输入。此密钥只显示这一次，确认后请妥善保管。</div>
+      </div>
+      <form method="post" action="/admin/totp">
+        <div class="field">
+          <label class="field-label" for="code">验证码<span class="en">Code</span></label>
+          <input class="input mono" type="text" id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="输入应用里的 6 位数字确认" required autofocus>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary-outline grow">确认绑定</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+</body>
+</html>

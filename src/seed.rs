@@ -281,12 +281,54 @@ struct ProviderPreset {
 
 fn provider_presets() -> Vec<ProviderPreset> {
     vec![
-        ProviderPreset { key: "devin", name: "Devin", name_en: "Devin", provider_type: "devin_oauth", family_id: "family.devin_oauth", sort_order: 10 },
-        ProviderPreset { key: "codebuddy", name: "CodeBuddy", name_en: "CodeBuddy", provider_type: "codebuddy_oauth", family_id: "family.codebuddy_oauth", sort_order: 20 },
-        ProviderPreset { key: "workbuddy", name: "WorkBuddy", name_en: "WorkBuddy", provider_type: "workbuddy_oauth", family_id: "family.workbuddy_oauth", sort_order: 30 },
-        ProviderPreset { key: "opencode-zen", name: "OpenCode Zen", name_en: "OpenCode Zen", provider_type: "opencode_zen", family_id: "family.opencode_zen", sort_order: 40 },
-        ProviderPreset { key: "claude-oauth", name: "Claude 订阅", name_en: "Claude Subscription", provider_type: "claude_oauth", family_id: "family.claude_oauth", sort_order: 50 },
-        ProviderPreset { key: "codex-oauth", name: "Codex 订阅", name_en: "Codex Subscription", provider_type: "codex_oauth", family_id: "family.openai_oauth", sort_order: 60 },
+        ProviderPreset {
+            key: "devin",
+            name: "Devin",
+            name_en: "Devin",
+            provider_type: "devin_oauth",
+            family_id: "family.devin_oauth",
+            sort_order: 10,
+        },
+        ProviderPreset {
+            key: "codebuddy",
+            name: "CodeBuddy",
+            name_en: "CodeBuddy",
+            provider_type: "codebuddy_oauth",
+            family_id: "family.codebuddy_oauth",
+            sort_order: 20,
+        },
+        ProviderPreset {
+            key: "workbuddy",
+            name: "WorkBuddy",
+            name_en: "WorkBuddy",
+            provider_type: "workbuddy_oauth",
+            family_id: "family.workbuddy_oauth",
+            sort_order: 30,
+        },
+        ProviderPreset {
+            key: "opencode-zen",
+            name: "OpenCode Zen",
+            name_en: "OpenCode Zen",
+            provider_type: "opencode_zen",
+            family_id: "family.opencode_zen",
+            sort_order: 40,
+        },
+        ProviderPreset {
+            key: "claude-oauth",
+            name: "Claude 订阅",
+            name_en: "Claude Subscription",
+            provider_type: "claude_oauth",
+            family_id: "family.claude_oauth",
+            sort_order: 50,
+        },
+        ProviderPreset {
+            key: "codex-oauth",
+            name: "Codex 订阅",
+            name_en: "Codex Subscription",
+            provider_type: "codex_oauth",
+            family_id: "family.openai_oauth",
+            sort_order: 60,
+        },
     ]
 }
 
@@ -306,9 +348,20 @@ pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
               output_format, sort_order, created_at, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
             rusqlite::params![
-                a.key, a.name, a.client_family, a.router_agent_key, a.protocol.as_str(),
-                a.key, a.binary_path, a.args_template, a.continue_template, a.env_template,
-                a.files_template, a.output_format.as_str(), a.sort_order, now,
+                a.key,
+                a.name,
+                a.client_family,
+                a.router_agent_key,
+                a.protocol.as_str(),
+                a.key,
+                a.binary_path,
+                a.args_template,
+                a.continue_template,
+                a.env_template,
+                a.files_template,
+                a.output_format.as_str(),
+                a.sort_order,
+                now,
             ],
         )?;
     }
@@ -347,9 +400,15 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.with(|c| {
             assert!(seed_if_empty(c, 1)?);
-            c.execute("UPDATE agents SET args_template='custom' WHERE key='pi'", [])?;
+            c.execute(
+                "UPDATE agents SET args_template='custom' WHERE key='pi'",
+                [],
+            )?;
             assert!(!seed_if_empty(c, 2)?);
-            let t: String = c.query_row("SELECT args_template FROM agents WHERE key='pi'", [], |r| r.get(0))?;
+            let t: String =
+                c.query_row("SELECT args_template FROM agents WHERE key='pi'", [], |r| {
+                    r.get(0)
+                })?;
             assert_eq!(t, "custom");
             Ok(())
         })

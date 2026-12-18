@@ -86,7 +86,9 @@ mod tests {
         db.with(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(v, 1);
-            c.query_row("SELECT COUNT(*) FROM environments", [], |r| r.get::<_, i64>(0))?;
+            c.query_row("SELECT COUNT(*) FROM environments", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
             Ok(())
         })
         .unwrap();
@@ -123,7 +125,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
-            let dmode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            let dmode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dmode, 0o700);
         }
     }

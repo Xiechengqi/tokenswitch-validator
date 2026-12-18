@@ -161,7 +161,10 @@ impl Scenario {
     }
 
     pub fn list_to_csv(list: &[Scenario]) -> String {
-        list.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")
+        list.iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     pub fn list_from_csv(csv: &str) -> Vec<Scenario> {
@@ -248,7 +251,10 @@ impl CellStatus {
     }
 
     pub fn is_conclusive(self) -> bool {
-        matches!(self, CellStatus::Pass | CellStatus::Partial | CellStatus::Fail)
+        matches!(
+            self,
+            CellStatus::Pass | CellStatus::Partial | CellStatus::Fail
+        )
     }
 }
 
@@ -731,7 +737,10 @@ mod tests {
         for p in Protocol::ALL {
             assert_eq!(Protocol::parse(p.as_str()), Some(p));
         }
-        assert_eq!(Protocol::parse("generateContent"), Some(Protocol::GenerateContent));
+        assert_eq!(
+            Protocol::parse("generateContent"),
+            Some(Protocol::GenerateContent)
+        );
         for f in OutputFormat::ALL {
             assert_eq!(OutputFormat::parse(f.as_str()), Some(f));
         }
@@ -766,13 +775,18 @@ mod tests {
         assert!(Scenario::Tool.capabilities().contains(&"tool_calling"));
         assert!(Scenario::Tool.capabilities().contains(&"tool_result"));
         assert!(Scenario::MultiTurn.capabilities().contains(&"multi_turn"));
-        assert!(Scenario::MultiTurn.capabilities().contains(&"session_resume"));
+        assert!(Scenario::MultiTurn
+            .capabilities()
+            .contains(&"session_resume"));
     }
 
     #[test]
     fn key_update_semantics() {
         assert!(matches!(KeyUpdate::from_form("", false), KeyUpdate::Keep));
-        assert!(matches!(KeyUpdate::from_form("x", false), KeyUpdate::Set(_)));
+        assert!(matches!(
+            KeyUpdate::from_form("x", false),
+            KeyUpdate::Set(_)
+        ));
         assert!(matches!(KeyUpdate::from_form("x", true), KeyUpdate::Clear));
         assert_eq!(KeyUpdate::Keep.apply("old"), "old");
         assert_eq!(KeyUpdate::Set("n".into()).apply("old"), "n");
