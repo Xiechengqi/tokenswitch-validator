@@ -66,6 +66,7 @@ const CODEX_ARGS: &str = r#"exec
 --skip-git-repo-check
 --sandbox read-only
 --config approval_policy="never"
+--config tools.web_search=false
 --model {{model}}
 {{prompt}}
 "#;
@@ -75,6 +76,7 @@ const CODEX_CONTINUE: &str = r#"exec
 --skip-git-repo-check
 --sandbox read-only
 --config approval_policy="never"
+--config tools.web_search=false
 --model {{model}}
 resume
 --last
@@ -373,6 +375,47 @@ pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
             rusqlite::params![p.key, p.name, p.name_en, p.provider_type, p.family_id, p.key, p.sort_order, now],
         )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+
+/// Materialize default settings rows when the settings table is empty.
+/// Scheduler and other background modules rely on being able to update rows in place.
+pub fn seed_settings_if_empty(conn: &Connection) -> Result<bool> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(false);
+    }
+    let d = crate::models::Settings::default();
+    let rows: Vec<(String, String)> = vec![
+        ("concurrency".into(), d.concurrency.to_string()),
+        ("default_scenarios".into(), d.default_scenarios.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
+        ("retry_on_error".into(), d.retry_on_error.to_string()),
+        ("retry_backoff_secs".into(), d.retry_backoff_secs.to_string()),
+        ("daily_invocation_budget".into(), d.daily_invocation_budget.to_string()),
+        ("paused".into(), d.paused.to_string()),
+        ("stale_after_days".into(), d.stale_after_days.to_string()),
+        ("keep_sandboxes".into(), d.keep_sandboxes.clone()),
+        ("artifact_retention_days".into(), d.artifact_retention_days.to_string()),
+        ("min_free_disk_mb".into(), d.min_free_disk_mb.to_string()),
+        ("public_base_url".into(), d.public_base_url.clone()),
+        ("default_public_env".into(), d.default_public_env.clone()),
+        ("public_show_models".into(), d.public_show_models.to_string()),
+        ("display_utc_offset_minutes".into(), d.display_utc_offset_minutes.to_string()),
+        ("embed_default_lang".into(), d.embed_default_lang.clone()),
+        ("embed_frame_ancestors".into(), d.embed_frame_ancestors.clone()),
+        ("public_rate_limit_per_min".into(), d.public_rate_limit_per_min.to_string()),
+        ("schedule".into(), d.schedule.clone()),
+        ("auto_run_on_version_change".into(), d.auto_run_on_version_change.to_string()),
+        ("version_check_interval_mins".into(), d.version_check_interval_mins.to_string()),
+        ("webhook_url".into(), d.webhook_url.clone()),
+        ("contract_source_url".into(), d.contract_source_url.clone()),
+    ];
+    let tx = conn.unchecked_transaction()?;
+    for (k, v) in rows {
+        tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", rusqlite::params![k, v])?;
     }
     tx.commit()?;
     Ok(true)

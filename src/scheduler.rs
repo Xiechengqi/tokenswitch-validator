@@ -1,0 +1,1787 @@
+//! Automatic scheduling: timed daily runs, version checks and stale revalidation (M4, PLAN §4.2 `scheduler`).
+//!
+//! The scheduler is a background Tokio task. Every tick it re-reads the
+//! `settings` table, so admin edits apply on the next cycle without a restart
+//! ("hot config"). It never executes cells itself; it only enqueues
+//! `CellRunRequest`s into the shared [`Orchestrator`] queue, exactly like the
+//! manual run buttons do, but with the `schedule` / `stale` /
+//! `version_change` triggers the `runs` table reserves for automation.
+//!
+//! Scheduling semantics, per PLAN §5/§6.2/§6.10, G5 and S4.1:
+//!
+//! - **Timed run (定时运行)**: when `schedule` is `daily@HH:MM` (machine-local
+//!   time), all runnable cells of every inference-enabled environment are
+//!   enqueued once per local day, at or after that time. The firing date is
+//!   persisted in the `settings` table, so a process restart cannot fire the
+//!   same day twice and a missed day is never replayed more than once.
+//! - **Version check (版本检查)**: every `version_check_interval_mins` each
+//!   enabled agent binary is re-detected (`binary --version` plus sha256, per
+//!   §6.10). When the fingerprint changes and `auto_run_on_version_change` is
+//!   on, the agent's runnable cells are enqueued once with the
+//!   `version_change` trigger. The edge-triggered nature of a version change
+//!   is itself the frequency guardrail for this path.
+//! - **Stale revalidation (到期复验)**: every tick, cells whose latest result
+//!   is stale under [`matrix::is_stale_result`] (older than `stale_after_days`
+//!   or version-mismatched) — and cells that never ran at all — are enqueued
+//!   with the `stale` trigger. Continuous revalidation is what keeps the
+//!   matrix self-sustaining (G5); `stale_after_days` matches the contract
+//!   revalidation period.
+//! - **Master switch (总开关)**: while `paused` is set the whole tick is a
+//!   no-op; nothing new is scheduled (§6.2). Cells already running finish on
+//!   their own, which is the runner's business, not this module's.
+//! - **Avoidance (防重入/避让)**: a cell whose latest result row is still
+//!   queued/running is never re-enqueued, and neither is a cell this process
+//!   already enqueued that has not started yet.
+//! - **Frequency guardrail (频率护栏)**: a cell is never stale-enqueued twice
+//!   within `auto_cooldown` (default 24 h). The window is measured from the
+//!   newest result row in the database, so it survives restarts; it only ever
+//!   binds when a run produces evidence that is itself immediately stale
+//!   again (classically a broken binary failing version detection).
+//! - **Budget guardrail (预算护栏)**: automatic enqueueing stops for the day
+//!   once the invocation estimate would exceed `daily_invocation_budget`
+//!   (orchestrator scope note: retries and budgets belong to the
+//!   scheduler/planner layer). `multi_turn` counts double per attempt and the
+//!   worst-case retry multiplier is applied, per §6.2.
+//! - **Disk guardrail**: no automatic cells are enqueued while free disk on
+//!   the data directory is below `min_free_disk_mb` (§6.1/§13.3).
+//!
+//! Audit: every batch that actually enqueues cells writes one `audit_log` row
+//! per environment with action `schedule_batch`; the JSON detail carries only
+//! ids, versions and counts — never keys or URLs (§5 audit_log, §6.11).
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use crate::db::Db;
+use crate::matrix::{self, CellAvailability};
+use crate::models::{
+    Agent, CellResult, Environment, Environment as Env, Provider, Scenario, Settings, Target,
+    Trigger,
+};
+use crate::runner::orchestrator::{CancellationToken, CellRunRequest, Orchestrator};
+use crate::runner::template::{render_args, TemplateContext};
+use crate::runner::version::detect_version;
+use crate::store;
+use crate::util;
+
+const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+
+/// Settings key recording the local date (`YYYY-MM-DD`-ish day number) of the
+/// last daily fire. Internal bookkeeping: unknown settings keys are preserved
+/// by `load_settings`, so this rides the existing table without a migration.
+const LAST_DAILY_FIRE_KEY: &str = "scheduler_last_daily_fire";
+
+/// Hard upper bound for entries in the pending-auto memory. Anything older
+/// either started long ago (and shows up in the database) or was dropped by a
+/// dead worker; forgetting it lets the scan retry much later rather than
+/// never.
+const PENDING_TTL_MS: i64 = 48 * 60 * 60 * 1000;
+
+/// Time source, injected so tests can control both the wall clock and the
+/// machine-local civil time without touching the real clock or timezone.
+pub trait Clock: Send + Sync {
+    fn now_millis(&self) -> i64;
+    /// Local civil time for `millis`: a monotonically increasing day number
+    /// and the minute of the local day (0..=1439). DST transitions simply
+    /// shift the minute sequence; comparisons only ever use equality on the
+    /// day and `>=` on the minute, both of which stay correct.
+    fn local_time(&self, millis: i64) -> (i64, u32);
+    /// Epoch millis of the most recent local midnight before `millis`.
+    fn local_day_start_millis(&self, millis: i64) -> i64;
+}
+
+/// Production clock: the machine's own clock and local timezone, exactly what
+/// §5 means by "执行机本地时间" for `daily@HH:MM`.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_millis(&self) -> i64 {
+        util::now_millis()
+    }
+
+    fn local_time(&self, millis: i64) -> (i64, u32) {
+        use chrono::{Datelike, Timelike};
+        let utc = chrono::DateTime::from_timestamp_millis(millis)
+            .unwrap_or_else(|| chrono::DateTime::from_timestamp_millis(0).expect("epoch exists"));
+        let local = utc.with_timezone(&chrono::Local);
+        (
+            local.date_naive().num_days_from_ce() as i64,
+            local.hour() * 60 + local.minute(),
+        )
+    }
+
+    fn local_day_start_millis(&self, millis: i64) -> i64 {
+        let utc = chrono::DateTime::from_timestamp_millis(millis)
+            .unwrap_or_else(|| chrono::DateTime::from_timestamp_millis(0).expect("epoch exists"));
+        let local = utc.with_timezone(&chrono::Local);
+        let midnight = local.date_naive().and_hms_opt(0, 0, 0).expect("midnight exists");
+        let resolved = midnight
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .map(|dt| dt.timestamp_millis());
+        // A skipped local midnight happens in a handful of zones on DST
+        // transitions; degrading to UTC-midnight maths for that single day is
+        // preferable to panicking a background task.
+        resolved.unwrap_or(millis - millis.rem_euclid(MILLIS_PER_DAY))
+    }
+}
+
+/// Static scheduler configuration. Everything the operator can tune at
+/// runtime lives in the `settings` table instead and is re-read every tick.
+pub struct SchedulerConfig {
+    /// Pause between two ticks. One minute is fine-grained enough for
+    /// `daily@HH:MM` and cheap enough for the read-only scans.
+    pub tick_interval: Duration,
+    /// Minimum spacing between two automatic stale-triggered enqueues of the
+    /// same cell; also the frequency guardrail of G5. Default 24 h.
+    pub auto_cooldown: Duration,
+    /// Clock implementation. `Arc<SystemClock>` in production.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for SchedulerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchedulerConfig")
+            .field("tick_interval", &self.tick_interval)
+            .field("auto_cooldown", &self.auto_cooldown)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            tick_interval: Duration::from_secs(60),
+            auto_cooldown: Duration::from_secs(24 * 60 * 60),
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+/// Parse the `schedule` setting: `off` (or anything unparseable) disables the
+/// timed run; `daily@HH:MM` yields `(hour, minute)` with `hour < 24` and
+/// `minute < 60`. Whitespace around the parts is tolerated; anything else is
+/// rejected so a typo can never silently arm or multiply the schedule.
+pub fn parse_daily_schedule(raw: &str) -> Option<(u32, u32)> {
+    let spec = raw.trim();
+    let time = spec.strip_prefix("daily@")?;
+    let (hour, minute) = time.split_once(':')?;
+    if hour.len() > 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+/// Anti-diagonal enumeration of a `rows × cols` grid: positions are grouped by
+/// `row + col` so consecutive cells almost always differ in both coordinates.
+/// This is the (Agent, 供应商) diagonal interleave of §6.2, applied to one
+/// enqueue batch so concurrently running slots land on different agents and
+/// different targets.
+pub fn diagonal_positions(rows: usize, cols: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(rows.saturating_mul(cols));
+    if rows == 0 || cols == 0 {
+        return out;
+    }
+    for sum in 0..(rows + cols - 1) {
+        for row in 0..rows {
+            if sum < row {
+                break;
+            }
+            let col = sum - row;
+            if col < cols {
+                out.push((row, col));
+            }
+        }
+    }
+    out
+}
+
+/// Worst-case invocation cost of one cell, per §6.2: every CLI start counts
+/// once, a multi-turn continuation counts twice, and an inconclusive attempt
+/// may be retried up to `retry_on_error` extra times.
+fn estimate_cell_invocations(scenarios: &[Scenario], retry_on_error: i64) -> i64 {
+    let attempts_per_scenario = 1 + retry_on_error.max(0);
+    let per_attempt: i64 = scenarios
+        .iter()
+        .map(|scenario| match scenario {
+            Scenario::MultiTurn => 2,
+            Scenario::Basic | Scenario::Tool => 1,
+        })
+        .sum();
+    per_attempt.saturating_mul(attempts_per_scenario)
+}
+
+/// Whether one cell is due for stale-triggered automatic revalidation.
+///
+/// `latest` is the newest result row of the cell. A cell is due when it is
+/// runnable and either never ran or its newest evidence is stale under
+/// [`matrix::is_stale_result`], unless the row is still active (avoidance) or
+/// was created inside the cooldown window (frequency guardrail). The Router
+/// version input is empty because reading it is an M3 concern; an empty input
+/// can never make a result stale, so this is conservative, never aggressive.
+fn is_stale_due(
+    runnable: bool,
+    latest: Option<&CellResult>,
+    agent: &Agent,
+    settings: &Settings,
+    now: i64,
+    cooldown_ms: i64,
+) -> bool {
+    if !runnable {
+        return false;
+    }
+    let Some(latest) = latest else {
+        return true;
+    };
+    if latest.status.is_active() {
+        return false;
+    }
+    if !matrix::is_stale_result(latest, agent, settings, "", now) {
+        return false;
+    }
+    now.saturating_sub(latest.created_at) >= cooldown_ms
+}
+
+type CellKey = (i64, i64, i64); // (environment_id, agent_id, provider_id)
+
+/// One environment's worth of loaded state, plus the cross-environment rows
+/// the tick decisions need.
+struct Snapshot {
+    settings: Settings,
+    environments: Vec<Environment>,
+    agents: Vec<Agent>,
+    providers: Vec<Provider>,
+    targets: Vec<Target>,
+    /// Latest result row per cell, keyed the same way as [`CellKey`].
+    latest: HashMap<CellKey, CellResult>,
+    invocations_used_today: i64,
+    last_daily_fire: String,
+}
+
+/// Outcome of one scheduler cycle. Returned by [`Scheduler::tick`] and mainly
+/// useful for tests and structured logging.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub paused: bool,
+    pub disk_blocked: bool,
+    pub version_checked: usize,
+    pub version_changed: usize,
+    pub daily_fired: bool,
+    pub enqueued: usize,
+    pub budget_blocked: usize,
+}
+
+/// The automatic scheduler. Cheap to construct; the real work happens in
+/// [`Scheduler::run`], driven once per minute by default.
+pub struct Scheduler {
+    db: Arc<Db>,
+    orchestrator: Arc<Orchestrator>,
+    config: SchedulerConfig,
+    /// Cells this process auto-enqueued that have not been observed starting
+    /// yet, mapped to their enqueue time. This is the only exactly-once
+    /// mechanism covering the in-memory queue wait: the database knows a cell
+    /// only once its run actually starts and writes the initial rows.
+    pending_auto: StdMutex<HashMap<CellKey, i64>>,
+}
+
+impl Scheduler {
+    pub fn new(
+        db: impl Into<Arc<Db>>,
+        orchestrator: Arc<Orchestrator>,
+        config: SchedulerConfig,
+    ) -> Self {
+        Self {
+            db: db.into(),
+            orchestrator,
+            config,
+            pending_auto: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Spawn the scheduler loop on the current Tokio runtime. The task exits
+    /// cleanly when `cancellation` is requested; a tick already in progress
+    /// finishes first (ticks are bounded: database reads plus `--version`
+    /// probes of at most 15 s each).
+    pub fn start(self: &Arc<Self>, cancellation: CancellationToken) -> tokio::task::JoinHandle<Result<()>> {
+        let scheduler = Arc::clone(self);
+        tokio::spawn(async move { scheduler.run(cancellation).await })
+    }
+
+    /// The scheduling loop: tick immediately (catching up anything missed
+    /// while the process was down), then once per `tick_interval`.
+    pub async fn run(&self, cancellation: CancellationToken) -> Result<()> {
+        loop {
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            match self.tick().await {
+                Ok(report) => {
+                    if report.enqueued > 0 || report.version_changed > 0 {
+                        tracing::info!(
+                            enqueued = report.enqueued,
+                            version_changed = report.version_changed,
+                            daily_fired = report.daily_fired,
+                            budget_blocked = report.budget_blocked,
+                            "scheduler tick"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "scheduler tick failed");
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.config.tick_interval) => {}
+                _ = cancellation.cancelled() => return Ok(()),
+            }
+        }
+    }
+
+    async fn db_call<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.with(f))
+            .await
+            .context("scheduler db task join")?
+    }
+
+    /// Execute one scheduling cycle. Settings are re-read here, so every
+    /// configuration change applies from the next tick onward.
+    pub async fn tick(&self) -> Result<TickReport> {
+        let now = self.config.clock.now_millis();
+        let (_, minute_of_day) = self.config.clock.local_time(now);
+        let day_start = self.config.clock.local_day_start_millis(now);
+        let mut report = TickReport::default();
+
+        let mut snapshot = self.load_snapshot(day_start).await?;
+        let settings = snapshot.settings.clone();
+
+        // 总开关: paused means the whole cycle is a no-op (§6.2).
+        if settings.paused {
+            report.paused = true;
+            return Ok(report);
+        }
+
+        // Disk guardrail: low water means no new runs at all (§6.1/§13.3).
+        if let Some(free_mb) = free_disk_mb(self.orchestrator.data_dir()) {
+            if free_mb < settings.min_free_disk_mb.max(0) as u64 {
+                tracing::warn!(
+                    free_mb,
+                    min_free_disk_mb = settings.min_free_disk_mb,
+                    "scheduler skipping cycle: free disk below minimum"
+                );
+                report.disk_blocked = true;
+                return Ok(report);
+            }
+        }
+
+        self.gc_pending_auto(&snapshot, now);
+        let scenarios = if settings.default_scenarios.is_empty() {
+            Scenario::ALL.to_vec()
+        } else {
+            settings.default_scenarios.clone()
+        };
+        if scenarios.is_empty() {
+            return Ok(report);
+        }
+        let cooldown_ms = self.config.auto_cooldown.as_millis().min(i64::MAX as u128) as i64;
+        let mut budget_used = snapshot.invocations_used_today;
+        let budget = settings.daily_invocation_budget;
+        let cell_cost = estimate_cell_invocations(&scenarios, settings.retry_on_error);
+
+        // Phase 1: version checks. They come first so that a version-change
+        // revalidation is recorded before the stale scan computes due-ness,
+        // which keeps each cell in exactly one batch per tick.
+        let interval_ms = settings
+            .version_check_interval_mins
+            .max(1)
+            .saturating_mul(MILLIS_PER_MINUTE);
+        for agent in snapshot.agents.iter().filter(|agent| agent.enabled) {
+            let due = match agent.version_checked_at {
+                None => true,
+                Some(checked_at) => now.saturating_sub(checked_at) >= interval_ms,
+            };
+            if !due {
+                continue;
+            }
+            report.version_checked += 1;
+            match detect_agent_version(agent).await {
+                Ok(detected) => {
+                    let changed = detected.version != agent.last_version
+                        || detected.binary_sha256 != agent.last_binary_sha256;
+                    self.persist_detected_version(agent.id, &detected, now).await?;
+                    if changed {
+                        report.version_changed += 1;
+                        tracing::info!(
+                            agent = %agent.key,
+                            version = %detected.version,
+                            "agent version change detected"
+                        );
+                        if settings.auto_run_on_version_change {
+                            let enqueued = self
+                                .fire_batch(
+                                    &snapshot,
+                                    &scenarios,
+                                    now,
+                                    cooldown_ms,
+                                    &mut budget_used,
+                                    budget,
+                                    cell_cost,
+                                    Trigger::VersionChange,
+                                    Some(agent.id),
+                                    &mut report,
+                                )
+                                .await?;
+                            if enqueued > 0 {
+                                tracing::info!(
+                                    agent = %agent.key,
+                                    enqueued,
+                                    "version-change revalidation enqueued"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        agent = %agent.key,
+                        error = %error,
+                        "agent version detection failed"
+                    );
+                    // Record the check attempt itself: without this a broken
+                    // binary would be re-probed every single tick, serializing
+                    // up to 15 s of timeout into every cycle.
+                    self.mark_version_checked(agent.id, now).await?;
+                }
+            }
+        }
+
+        // Phase 2: the timed daily run. Fire at most once per local day, at or
+        // after the configured time; the firing day is persisted so restarts
+        // cannot double-fire and missed days are not replayed in bulk.
+        if let Some((hour, minute)) = parse_daily_schedule(&settings.schedule) {
+            let target_minute = hour * 60 + minute;
+            let (day_number, _) = self.config.clock.local_time(now);
+            let already_fired = snapshot.last_daily_fire.trim().parse::<i64>().ok() == Some(day_number);
+            if minute_of_day >= target_minute && !already_fired {
+                report.daily_fired = true;
+                let enqueued = self
+                    .fire_batch(
+                        &snapshot,
+                        &scenarios,
+                        now,
+                        cooldown_ms,
+                        &mut budget_used,
+                        budget,
+                        cell_cost,
+                        Trigger::Schedule,
+                        None,
+                        &mut report,
+                    )
+                    .await?;
+                self.persist_last_daily_fire(day_number, now).await?;
+                tracing::info!(enqueued, "daily scheduled run fired");
+            }
+        }
+
+        // Phase 3: stale revalidation scan.
+        self.fire_batch(
+            &snapshot,
+            &scenarios,
+            now,
+            cooldown_ms,
+            &mut budget_used,
+            budget,
+            cell_cost,
+            Trigger::Stale,
+            None,
+            &mut report,
+        )
+        .await?;
+
+        snapshot.settings = settings;
+        Ok(report)
+    }
+
+    async fn load_snapshot(&self, day_start: i64) -> Result<Snapshot> {
+        self.db_call(move |conn| {
+            let settings = store::load_settings(conn)?;
+            let environments = store::list_environments(conn)?;
+            let agents = store::list_agents(conn)?;
+            let providers = store::list_providers(conn)?;
+            let targets = store::list_targets(conn)?;
+            let mut latest = HashMap::new();
+            for environment in &environments {
+                for result in store::latest_cell_results(conn, environment.id)? {
+                    latest.insert(
+                        (environment.id, result.agent_id, result.provider_id),
+                        result,
+                    );
+                }
+            }
+            // Every started attempt is one CLI invocation; multi-turn
+            // continuations count double (§6.2). `attempts` is exact even for
+            // zero-attempt rows, which contribute nothing.
+            let invocations_used_today: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(attempts * CASE WHEN scenario = 'multi_turn' THEN 2 ELSE 1 END), 0)
+                   FROM scenario_results
+                  WHERE created_at >= ?1",
+                [day_start],
+                |row| row.get(0),
+            )?;
+            let last_daily_fire =
+                store::get_setting(conn, LAST_DAILY_FIRE_KEY)?.unwrap_or_default();
+            Ok(Snapshot {
+                settings,
+                environments,
+                agents,
+                providers,
+                targets,
+                latest,
+                invocations_used_today,
+                last_daily_fire,
+            })
+        })
+        .await
+    }
+
+    /// Drop pending entries whose enqueued run has since started (the database
+    /// shows a row created after the enqueue) or that are older than the hard
+    /// TTL. Runs that failed before writing their initial rows therefore
+    /// become retryable after the TTL instead of never.
+    fn gc_pending_auto(&self, snapshot: &Snapshot, now: i64) {
+        let Ok(mut pending) = self.pending_auto.lock() else {
+            return;
+        };
+        pending.retain(|key, enqueued_at| {
+            if now.saturating_sub(*enqueued_at) >= PENDING_TTL_MS {
+                return false;
+            }
+            match snapshot.latest.get(key) {
+                Some(latest) => latest.created_at < *enqueued_at,
+                None => true,
+            }
+        });
+    }
+
+    fn pending_contains(&self, key: &CellKey) -> bool {
+        self.pending_auto
+            .lock()
+            .map(|pending| pending.contains_key(key))
+            .unwrap_or(false)
+    }
+
+    fn pending_insert(&self, key: CellKey, now: i64) {
+        if let Ok(mut pending) = self.pending_auto.lock() {
+            pending.insert(key, now);
+        }
+    }
+
+    /// Enqueue one batch of due cells across every inference-enabled
+    /// environment, in per-environment diagonal order, writing one audit row
+    /// per environment that received cells. Returns the number enqueued.
+    ///
+    /// `only_agent` restricts the batch to one agent row (version-change
+    /// revalidation of "该行", the row whose binary changed).
+    #[allow(clippy::too_many_arguments)]
+    async fn fire_batch(
+        &self,
+        snapshot: &Snapshot,
+        scenarios: &[Scenario],
+        now: i64,
+        cooldown_ms: i64,
+        budget_used: &mut i64,
+        budget: i64,
+        cell_cost: i64,
+        trigger: Trigger,
+        only_agent: Option<i64>,
+        report: &mut TickReport,
+    ) -> Result<usize> {
+        let mut total_enqueued = 0;
+        for environment in snapshot
+            .environments
+            .iter()
+            .filter(|environment| environment.allow_inference)
+        {
+            let due = self.due_cells_for_environment(
+                environment,
+                snapshot,
+                trigger,
+                only_agent,
+                now,
+                cooldown_ms,
+            );
+            if due.is_empty() {
+                continue;
+            }
+            let mut enqueued_here = 0;
+            let mut blocked_here = 0;
+            for (agent_id, provider_id) in due {
+                // 预算护栏: stop the batch once the worst-case estimate would
+                // push today over budget. A non-positive budget blocks all
+                // automatic spending.
+                if budget_used.saturating_add(cell_cost) > budget {
+                    blocked_here += 1;
+                    continue;
+                }
+                let job = CellRunRequest::new(
+                    environment.id,
+                    agent_id,
+                    provider_id,
+                    scenarios.to_vec(),
+                )
+                .with_trigger(trigger);
+                if let Err(error) = self.orchestrator.enqueue_job(job) {
+                    tracing::warn!(error = %error, "scheduler failed to enqueue cell");
+                    continue;
+                }
+                self.pending_insert((environment.id, agent_id, provider_id), now);
+                *budget_used = budget_used.saturating_add(cell_cost);
+                enqueued_here += 1;
+                total_enqueued += 1;
+            }
+            report.enqueued += enqueued_here;
+            report.budget_blocked += blocked_here;
+            if enqueued_here > 0 {
+                self.write_audit(
+                    "schedule_batch",
+                    json!({
+                        "kind": trigger.as_str(),
+                        "environment_id": environment.id,
+                        "cells": enqueued_here,
+                        "budget_blocked": blocked_here,
+                        "agent_id": only_agent,
+                    }),
+                    now,
+                )
+                .await;
+            }
+        }
+        Ok(total_enqueued)
+    }
+
+    /// Compute the due cells of one environment for one trigger, in the §6.2
+    /// diagonal order. Availability, recency and frequency rules are exactly
+    /// the ones documented on the module: runnable cells only, active rows and
+    /// already-enqueued cells skipped.
+    fn due_cells_for_environment(
+        &self,
+        environment: &Env,
+        snapshot: &Snapshot,
+        trigger: Trigger,
+        only_agent: Option<i64>,
+        now: i64,
+        cooldown_ms: i64,
+    ) -> Vec<(i64, i64)> {
+        let agents: Vec<&Agent> = snapshot
+            .agents
+            .iter()
+            .filter(|agent| agent.enabled)
+            .filter(|agent| only_agent.map(|id| id == agent.id).unwrap_or(true))
+            .collect();
+        let providers: Vec<&Provider> = snapshot
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+            .collect();
+        let targets_by_pair: HashMap<(i64, i64), &Target> = snapshot
+            .targets
+            .iter()
+            .filter(|target| target.environment_id == environment.id)
+            .map(|target| ((target.provider_id, target.environment_id), target))
+            .collect();
+
+        let mut due_positions: HashSet<(usize, usize)> = HashSet::new();
+        for (row, agent) in agents.iter().enumerate() {
+            for (col, provider) in providers.iter().enumerate() {
+                let target = targets_by_pair
+                    .get(&(provider.id, environment.id))
+                    .copied();
+                let availability = matrix::cell_availability(environment, agent, target);
+                if availability != CellAvailability::Runnable {
+                    continue;
+                }
+                let key = (environment.id, agent.id, provider.id);
+                if self.pending_contains(&key) {
+                    continue;
+                }
+                let latest = snapshot.latest.get(&key);
+                if latest.map(|cell| cell.status.is_active()).unwrap_or(false) {
+                    continue;
+                }
+                let due = match trigger {
+                    // The daily sweep and the version-change revalidation are
+                    // edge-triggered and self-limiting; they re-run every
+                    // runnable cell regardless of how fresh it is. The stale
+                    // scan is continuous and therefore the only path applying
+                    // freshness and the cooldown frequency guardrail.
+                    Trigger::Schedule | Trigger::VersionChange | Trigger::Manual => true,
+                    Trigger::Stale => is_stale_due(
+                        true,
+                        latest,
+                        agent,
+                        &snapshot.settings,
+                        now,
+                        cooldown_ms,
+                    ),
+                };
+                if due {
+                    due_positions.insert((row, col));
+                }
+            }
+        }
+
+        diagonal_positions(agents.len(), providers.len())
+            .into_iter()
+            .filter(|position| due_positions.contains(position))
+            .map(|(row, col)| (agents[row].id, providers[col].id))
+            .collect()
+    }
+
+    /// Persist a freshly detected fingerprint exactly the way the orchestrator
+    /// does after manual runs (§6.10): update the agent row, remember the
+    /// first sighting of every (version, hash) pair, and bump public revisions
+    /// only when the fingerprint actually changed.
+    async fn persist_detected_version(
+        &self,
+        agent_id: i64,
+        detected: &crate::runner::version::DetectedVersion,
+        now: i64,
+    ) -> Result<()> {
+        let detected = detected.clone();
+        self.db_call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let (current_version, current_sha): (String, String) = tx.query_row(
+                "SELECT last_version, last_binary_sha256 FROM agents WHERE id = ?1",
+                [agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let changed =
+                current_version != detected.version || current_sha != detected.binary_sha256;
+            tx.execute(
+                "UPDATE agents SET last_version = ?2, last_binary_sha256 = ?3, \
+                 version_checked_at = ?4, updated_at = ?4 WHERE id = ?1",
+                params![agent_id, detected.version, detected.binary_sha256, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_versions (agent_id, version, binary_sha256, first_seen_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![agent_id, detected.version, detected.binary_sha256, now],
+            )?;
+            if changed {
+                store::bump_all_revisions(&tx)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record that a version check was attempted, without touching the
+    /// fingerprint. Used after detection failures so a broken binary is
+    /// re-probed per interval rather than per tick.
+    async fn mark_version_checked(&self, agent_id: i64, now: i64) -> Result<()> {
+        self.db_call(move |conn| {
+            conn.execute(
+                "UPDATE agents SET version_checked_at = ?2 WHERE id = ?1",
+                params![agent_id, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn persist_last_daily_fire(&self, day_number: i64, _now: i64) -> Result<()> {
+        self.db_call(move |conn| {
+            store::set_setting(conn, LAST_DAILY_FIRE_KEY, &day_number.to_string())
+        })
+        .await
+    }
+
+    /// Best-effort audit write, mirroring the web layer's contract: audit
+    /// failure never blocks scheduling. Detail is caller-built JSON and must
+    /// contain no secrets — ids, versions and counts only.
+    async fn write_audit(&self, action: &str, detail: serde_json::Value, now: i64) {
+        let action = action.to_string();
+        let detail = detail.to_string();
+        let result = self
+            .db_call(move |conn| {
+                conn.execute(
+                    "INSERT INTO audit_log (at, actor_ip, action, detail) VALUES (?1, '', ?2, ?3)",
+                    params![now, action, detail],
+                )?;
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "scheduler audit log write failed");
+        }
+    }
+}
+
+/// Probe the agent exactly like the orchestrator does before a cell run:
+/// render `version_args` with the empty context, fall back to `--version`.
+async fn detect_agent_version(
+    agent: &Agent,
+) -> Result<crate::runner::version::DetectedVersion> {
+    let args = render_args(&agent.version_args, &TemplateContext::default())
+        .context("parse agent version_args")?;
+    let args = if args.is_empty() {
+        vec!["--version".to_string()]
+    } else {
+        args
+    };
+    detect_version(Path::new(&agent.binary_path), &args).await
+}
+
+/// Free space of the filesystem holding `path`, in MiB. Unknown on non-unix
+/// platforms or when the probe fails; an unknown value never blocks
+/// scheduling, matching the "reject new runs" semantics of §6.1 where only a
+/// positively low reading matters.
+fn free_disk_mb(path: &Path) -> Option<u64> {
+    free_disk_mb_impl(path)
+}
+
+#[cfg(unix)]
+fn free_disk_mb_impl(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let c_path = std::ffi::CString::new(bytes).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Some(free / (1024 * 1024))
+}
+
+#[cfg(not(unix))]
+fn free_disk_mb_impl(_path: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CellStatus, OutputFormat, Protocol};
+    use crate::runner::orchestrator::OrchestratorConfig;
+    use crate::seed;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// Clock with a fixed offset from UTC and a manually advanced time.
+    /// `offset_minutes = 0` makes local time equal to UTC, which keeps most
+    /// assertions trivial; non-zero offsets exercise the local-time maths.
+    struct ManualClock {
+        now: AtomicI64,
+        offset_minutes: i64,
+    }
+
+    impl ManualClock {
+        fn new(now: i64, offset_minutes: i64) -> Self {
+            Self {
+                now: AtomicI64::new(now),
+                offset_minutes,
+            }
+        }
+
+        fn set(&self, millis: i64) {
+            self.now.store(millis, Ordering::SeqCst);
+        }
+
+        fn advance(&self, delta: i64) {
+            self.now.fetch_add(delta, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now_millis(&self) -> i64 {
+            self.now.load(Ordering::SeqCst)
+        }
+
+        fn local_time(&self, millis: i64) -> (i64, u32) {
+            let local = millis + self.offset_minutes * MILLIS_PER_MINUTE;
+            let days = local.div_euclid(MILLIS_PER_DAY);
+            let minute = (local.rem_euclid(MILLIS_PER_DAY) / MILLIS_PER_MINUTE) as u32;
+            // Offset the day numbering the same way `num_days_from_ce` does —
+            // only monotonicity and equality matter, so any stable bijection works.
+            (days, minute)
+        }
+
+        fn local_day_start_millis(&self, millis: i64) -> i64 {
+            let local = millis + self.offset_minutes * MILLIS_PER_MINUTE;
+            let start_local = local - local.rem_euclid(MILLIS_PER_DAY);
+            start_local - self.offset_minutes * MILLIS_PER_MINUTE
+        }
+    }
+
+    /// 2027-01-04 00:00:00 UTC — an arbitrary but fixed point in time.
+    const T0: i64 = 1_799_308_800_000;
+
+    fn test_clock() -> Arc<ManualClock> {
+        Arc::new(ManualClock::new(T0, 0))
+    }
+
+    fn scheduler_config(clock: Arc<ManualClock>) -> SchedulerConfig {
+        SchedulerConfig {
+            tick_interval: Duration::from_millis(10),
+            auto_cooldown: Duration::from_secs(24 * 60 * 60),
+            clock,
+        }
+    }
+
+    fn test_env(slug: &str, allow_inference: bool) -> Environment {
+        Environment {
+            id: 0,
+            slug: slug.to_string(),
+            name: format!("Env {slug}"),
+            router_url: "https://router.example".to_string(),
+            default_base_url: "https://api.example".to_string(),
+            default_api_key: "env-key".to_string(),
+            read_token: String::new(),
+            allow_inference,
+            public: true,
+            public_title: String::new(),
+            public_title_en: String::new(),
+            revision: 0,
+            notes: String::new(),
+            sort_order: 0,
+        }
+    }
+
+    fn test_agent(key: &str, version_checked_at: Option<i64>) -> Agent {
+        Agent {
+            id: 0,
+            key: key.to_string(),
+            name: format!("Agent {key}"),
+            client_family: key.to_string(),
+            router_agent_key: key.to_string(),
+            protocol: Protocol::Chat,
+            preset_key: None,
+            binary_path: "/nonexistent/agent".to_string(),
+            version_args: "--version".to_string(),
+            args_template: "run {{prompt}}".to_string(),
+            continue_template: String::new(),
+            env_template: String::new(),
+            files_template: String::new(),
+            output_format: OutputFormat::GenericJson,
+            timeout_secs: 30,
+            use_tap: false,
+            enabled: true,
+            public: true,
+            sort_order: 0,
+            notes: String::new(),
+            last_version: "1.0.0".to_string(),
+            last_binary_sha256: "sha".to_string(),
+            version_checked_at,
+        }
+    }
+
+    fn test_provider(key: &str) -> Provider {
+        Provider {
+            id: 0,
+            key: key.to_string(),
+            name: format!("Provider {key}"),
+            name_en: String::new(),
+            provider_type: format!("{key}_oauth"),
+            family_id: format!("family.{key}_oauth"),
+            icon: String::new(),
+            enabled: true,
+            public: true,
+            sort_order: 0,
+            notes: String::new(),
+        }
+    }
+
+    fn test_target(provider_id: i64, environment_id: i64) -> Target {
+        Target {
+            id: 0,
+            provider_id,
+            environment_id,
+            base_url: "https://share.example".to_string(),
+            api_key: "target-key".to_string(),
+            share_id: String::new(),
+            protocols: vec![Protocol::Chat],
+            model_messages: String::new(),
+            model_responses: String::new(),
+            model_chat: "chat-model".to_string(),
+            model_generate_content: String::new(),
+            min_interval_secs: 15,
+            last_check_status: String::new(),
+            last_check_at: None,
+            notes: String::new(),
+            updated_at: 0,
+        }
+    }
+
+    struct Fixture {
+        db: Arc<Db>,
+        clock: Arc<ManualClock>,
+        orchestrator: Arc<Orchestrator>,
+        scheduler: Arc<Scheduler>,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// One inference-enabled environment, one enabled agent whose version
+        /// was just checked (so version detection stays out of the way), one
+        /// enabled provider, and a fully configured target serving the agent's
+        /// protocol — a runnable cell with no results yet.
+        fn new() -> Self {
+            Self::with_options(true, true)
+        }
+
+        fn with_options(allow_inference: bool, include_seed_settings: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let clock = test_clock();
+            let now = clock.now_millis();
+            let db = Arc::new(Db::open_memory().unwrap());
+            let (environment_id, agent_id, provider_id) = db
+                .with(|conn| {
+                    if include_seed_settings {
+                        seed::seed_settings_if_empty(conn)?;
+                    }
+                    let environment_id =
+                        store::insert_environment(conn, &test_env("test", allow_inference), now)?;
+                    let agent_id =
+                        store::insert_agent(conn, &test_agent("agent-a", Some(now)), now)?;
+                    let provider_id = store::insert_provider(conn, &test_provider("prov-a"), now)?;
+                    store::insert_target(conn, &test_target(provider_id, environment_id), now)?;
+                    // Free disk is effectively unbounded for tests unless one
+                    // deliberately asks for the disk guardrail.
+                    store::set_setting(conn, "min_free_disk_mb", "0")?;
+                    Ok::<_, anyhow::Error>((environment_id, agent_id, provider_id))
+                })
+                .unwrap();
+            let orchestrator = Arc::new(Orchestrator::new(
+                Arc::clone(&db),
+                data_dir,
+                OrchestratorConfig::default(),
+            ));
+            let scheduler = Arc::new(Scheduler::new(
+                Arc::clone(&db),
+                Arc::clone(&orchestrator),
+                scheduler_config(Arc::clone(&clock)),
+            ));
+            Self {
+                db,
+                clock,
+                orchestrator,
+                scheduler,
+                environment_id,
+                agent_id,
+                provider_id,
+                _temp: temp,
+            }
+        }
+
+        /// Insert a finished result row for the fixture cell. `created_at` is
+        /// the row creation time; the conclusion is pass with matching agent
+        /// version, so the row is fresh unless its age or version says otherwise.
+        fn insert_result(&self, created_at: i64, status: &str, agent_version: &str) {
+            let run_id = self.insert_run(created_at, "manual");
+            self.insert_result_for_run(run_id, created_at, status, agent_version);
+        }
+
+        fn insert_run(&self, created_at: i64, trigger: &str) -> i64 {
+            let environment_id = self.environment_id;
+            let trigger = trigger.to_string();
+            self.db
+                .with(move |conn| {
+                    conn.execute(
+                        "INSERT INTO runs (environment_id, scope, scenarios, trigger, status, total, completed, router_version, note, created_at, started_at, finished_at)
+                         VALUES (?1, 'all', 'basic', ?2, 'done', 1, 1, '', '', ?3, ?3, ?3)",
+                        params![environment_id, trigger, created_at],
+                    )?;
+                    Ok(conn.last_insert_rowid())
+                })
+                .unwrap()
+        }
+
+        fn insert_result_for_run(
+            &self,
+            run_id: i64,
+            created_at: i64,
+            status: &str,
+            agent_version: &str,
+        ) {
+            let environment_id = self.environment_id;
+            let agent_id = self.agent_id;
+            let provider_id = self.provider_id;
+            let status = status.to_string();
+            let agent_version = agent_version.to_string();
+            self.db
+                .with(move |conn| {
+                    conn.execute(
+                        "INSERT INTO cell_results (
+                           run_id, environment_id, agent_id, provider_id, status, summary,
+                           agent_version, binary_sha256, protocol, model, base_host, share_id,
+                           router_version, started_at, finished_at, created_at
+                         ) VALUES (?1,?2,?3,?4,?5,'',?6,'sha','chat','m','host','','',?7,?7,?7)",
+                        params![
+                            run_id,
+                            environment_id,
+                            agent_id,
+                            provider_id,
+                            status,
+                            agent_version,
+                            created_at
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        fn key(&self) -> CellKey {
+            (self.environment_id, self.agent_id, self.provider_id)
+        }
+
+        fn pending_contains(&self) -> bool {
+            self.scheduler.pending_contains(&self.key())
+        }
+
+        fn audit_details(&self) -> Vec<(String, String)> {
+            self.db
+                .with(|conn| {
+                    let mut stmt =
+                        conn.prepare("SELECT action, detail FROM audit_log ORDER BY id")?;
+                    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        }
+    }
+
+    // ---------- pure time/interval computation ----------
+
+    #[test]
+    fn parses_daily_schedule() {
+        assert_eq!(parse_daily_schedule("daily@03:00"), Some((3, 0)));
+        assert_eq!(parse_daily_schedule("daily@3:30"), Some((3, 30)));
+        assert_eq!(parse_daily_schedule("daily@23:59"), Some((23, 59)));
+        assert_eq!(parse_daily_schedule("daily@00:00"), Some((0, 0)));
+        assert_eq!(parse_daily_schedule("off"), None);
+        assert_eq!(parse_daily_schedule(""), None);
+        assert_eq!(parse_daily_schedule("daily@24:00"), None);
+        assert_eq!(parse_daily_schedule("daily@12:60"), None);
+        assert_eq!(parse_daily_schedule("daily@12"), None);
+        assert_eq!(parse_daily_schedule("daily@12:5"), None);
+        assert_eq!(parse_daily_schedule("daily@12:5x"), None);
+        assert_eq!(parse_daily_schedule("hourly@12:00"), None);
+        assert_eq!(parse_daily_schedule("daily@1a:00"), None);
+    }
+
+    #[test]
+    fn diagonal_order_interleaves_agents_and_providers() {
+        let positions = diagonal_positions(3, 3);
+        assert_eq!(
+            positions,
+            vec![
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (0, 2),
+                (1, 1),
+                (2, 0),
+                (1, 2),
+                (2, 1),
+                (2, 2),
+            ]
+        );
+        // Rectangular grids enumerate every position exactly once.
+        let positions = diagonal_positions(2, 4);
+        assert_eq!(positions.len(), 8);
+        let unique: HashSet<_> = positions.iter().collect();
+        assert_eq!(unique.len(), 8);
+        // Degenerate grids produce nothing rather than panicking.
+        assert!(diagonal_positions(0, 3).is_empty());
+        assert!(diagonal_positions(3, 0).is_empty());
+    }
+
+    #[test]
+    fn invocation_estimate_counts_multi_turn_double_and_retries() {
+        let all = Scenario::ALL.to_vec();
+        // (1 + 1 + 2) × (1 + 1 retry) = 8 with the §5 defaults.
+        assert_eq!(estimate_cell_invocations(&all, 1), 8);
+        assert_eq!(estimate_cell_invocations(&all, 0), 4);
+        assert_eq!(estimate_cell_invocations(&[Scenario::Basic], 2), 3);
+        assert_eq!(estimate_cell_invocations(&[Scenario::MultiTurn], 0), 2);
+    }
+
+    #[test]
+    fn local_time_math_uses_machine_local_day() {
+        // T0 is exactly midnight UTC. At offset +480 the local day is already
+        // 08:00 of the SAME epoch millis — and one millisecond before T0 the
+        // local day is still the previous UTC day.
+        let clock = ManualClock::new(T0, 480);
+        let (day, minute) = clock.local_time(T0);
+        assert_eq!(minute, 8 * 60);
+        let (previous_day, _) = clock.local_time(T0 - 1);
+        assert_eq!(previous_day, day - 1);
+        assert_eq!(clock.local_day_start_millis(T0), T0);
+        // With offset 0, day start is exactly the UTC midnight.
+        let utc_clock = ManualClock::new(T0, 0);
+        assert_eq!(utc_clock.local_day_start_millis(T0 + 1234), T0);
+        assert_eq!(
+            utc_clock.local_time(T0 + 3 * 60 * MILLIS_PER_MINUTE + 42 * MILLIS_PER_MINUTE).1,
+            3 * 60 + 42
+        );
+    }
+
+    // ---------- tick behavior over the real enqueue interface ----------
+
+    #[tokio::test]
+    async fn never_run_cell_is_enqueued_as_stale() {
+        let fixture = Fixture::new();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 1);
+        assert!(fixture.pending_contains());
+        let audits = fixture.audit_details();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].0, "schedule_batch");
+        assert!(audits[0].1.contains("\"kind\":\"stale\""));
+        assert!(audits[0].1.contains("\"cells\":1"));
+    }
+
+    #[tokio::test]
+    async fn fresh_result_is_not_due() {
+        let fixture = Fixture::new();
+        // Result from one hour ago with matching agent version: fresh.
+        fixture.insert_result(fixture.clock.now_millis() - 3_600_000, "pass", "1.0.0");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn aged_result_becomes_due_after_stale_after_days() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        fixture.db
+            .with(|conn| store::set_setting(conn, "stale_after_days", "60"))
+            .unwrap();
+        // 59 days old: not yet stale (strict age, per matrix::is_stale_result).
+        fixture.insert_result(now - 59 * MILLIS_PER_DAY, "pass", "1.0.0");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        // 61 days old: stale. The cooldown (24 h) expired long ago as well.
+        fixture.clock.set(now + 2 * MILLIS_PER_DAY);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn version_mismatch_makes_result_stale_and_due() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        // Fresh by age, but recorded with an agent version that no longer
+        // matches the row — exactly the §3.3/§6.10 expiry semantics.
+        fixture.insert_result(now - MILLIS_PER_DAY - 1, "pass", "0.9.0");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn active_result_blocks_scheduling() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        // A running row is never stale and never re-enqueued, even when very old.
+        fixture.insert_result(now - 90 * MILLIS_PER_DAY, "running", "0.0.1");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        // Queued rows get the same avoidance.
+        fixture.db
+            .with(|conn| {
+                conn.execute("UPDATE cell_results SET status = 'queued'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[tokio::test]
+    async fn cooldown_suppresses_immediate_refire_and_expires() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        // Pathological case: the newest row is 12 h old and stale by version
+        // mismatch. Without the cooldown every tick would re-enqueue it; the
+        // 24 h frequency guardrail suppresses it...
+        fixture.insert_result(now - 12 * 3_600_000, "error", "0.9.0");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        // ...and lets it fire once the window has passed.
+        fixture.clock.advance(13 * 3_600_000);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn paused_switch_blocks_the_whole_tick_and_hot_reload_picks_up_changes() {
+        let fixture = Fixture::new();
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "paused", "1"))
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(report.paused);
+        assert_eq!(report.enqueued, 0);
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 0);
+
+        // The setting is re-read every cycle: unpausing enables scheduling
+        // with no restart and no other intervention (hot config).
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "paused", "0"))
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(!report.paused);
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn read_only_environment_is_never_scheduled() {
+        let fixture = Fixture::with_options(false, true);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn daily_schedule_fires_once_per_local_day() {
+        let fixture = Fixture::new();
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "schedule", "daily@03:00"))
+            .unwrap();
+        let start = fixture.clock.now_millis(); // T0 = local midnight, offset 0
+        // 02:59 — too early.
+        fixture.clock.set(start + (2 * 60 + 59) * MILLIS_PER_MINUTE);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(!report.daily_fired);
+        assert_eq!(report.enqueued, 0);
+        // 03:00 — fires the full sweep: the never-run cell with the schedule trigger.
+        fixture.clock.set(start + 3 * 60 * MILLIS_PER_MINUTE);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(report.daily_fired);
+        assert_eq!(report.enqueued, 1);
+        assert!(fixture.audit_details().iter().any(|(action, detail)| {
+            action == "schedule_batch" && detail.contains("\"kind\":\"schedule\"")
+        }));
+        let queue_after_fire = fixture.orchestrator.queue_len().unwrap();
+        // 04:00 same day — must not fire again even though the cell is still
+        // sitting in the queue (the worker never drained it).
+        fixture.clock.set(start + 4 * 60 * MILLIS_PER_MINUTE);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(!report.daily_fired);
+        assert_eq!(report.enqueued, 0);
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), queue_after_fire);
+        // Next day 02:59 — still nothing.
+        fixture
+            .clock
+            .set(start + MILLIS_PER_DAY + (2 * 60 + 59) * MILLIS_PER_MINUTE);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(!report.daily_fired);
+        // Next day 03:00 — fires again, and the persisted fire date survives
+        // a brand-new scheduler built on the same database (restart safety).
+        let clock2 = Arc::clone(&fixture.clock);
+        clock2.set(start + MILLIS_PER_DAY + 3 * 60 * MILLIS_PER_MINUTE);
+        let scheduler2 = Scheduler::new(
+            Arc::clone(&fixture.db),
+            Arc::clone(&fixture.orchestrator),
+            scheduler_config(clock2),
+        );
+        let report = scheduler2.tick().await.unwrap();
+        assert!(report.daily_fired);
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn schedule_off_means_no_daily_fire_but_stale_scan_still_arms() {
+        let fixture = Fixture::new();
+        // Default settings: schedule is `off`. The never-run cell is still
+        // picked up — continuous revalidation is the sustainability mechanism,
+        // while `schedule` only controls the fixed-time full sweep.
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(!report.daily_fired);
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn queued_cells_are_not_double_enqueued_across_ticks() {
+        let fixture = Fixture::new();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+        // The cell waits in the queue (no worker drains it in this test); the
+        // next ticks must not pile up duplicates of the stale scan.
+        for _ in 0..3 {
+            let report = fixture.scheduler.tick().await.unwrap();
+            assert_eq!(report.enqueued, 0);
+        }
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_blocks_automatic_enqueueing() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        // Tiny budget: one cell already costs 8 worst-case invocations.
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "daily_invocation_budget", "4"))
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        assert!(report.budget_blocked > 0);
+        // Spend history counts too: fill today with scenario rows and even a
+        // generous budget no longer suffices. One multi_turn row = 2 invocations.
+        fixture
+            .db
+            .with(|conn| {
+                store::set_setting(conn, "daily_invocation_budget", "400")?;
+                let run_id: i64 = conn.query_row(
+                    "INSERT INTO runs (environment_id, scope, scenarios, trigger, status, total, completed, router_version, note, created_at)
+                     VALUES (1, 'all', 'basic', 'manual', 'done', 1, 1, '', '', ?1) RETURNING id",
+                    [now],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO cell_results (run_id, environment_id, agent_id, provider_id, status, created_at)
+                     VALUES (?1, 1, 1, 1, 'pass', ?2)",
+                    params![run_id, now],
+                )?;
+                let cell_id = conn.last_insert_rowid();
+                for scenario in ["multi_turn", "basic", "tool"] {
+                    conn.execute(
+                        "INSERT INTO scenario_results (cell_result_id, scenario, status, attempts, created_at)
+                         VALUES (?1, ?2, 'pass', 1, ?3)",
+                        params![cell_id, scenario, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // 1×2 + 1 + 1 = 4 invocations used; budget 4 leaves no room.
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "daily_invocation_budget", "4"))
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        // Yesterday's rows do not count: move the clock to the next day and
+        // the same budget admits the cell again.
+        fixture.clock.advance(MILLIS_PER_DAY);
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
+    }
+
+    #[tokio::test]
+    async fn disk_guardrail_blocks_when_free_space_is_low() {
+        let fixture = Fixture::new();
+        // Asking for more free disk than any machine has exercises the same
+        // comparison as a genuinely full disk.
+        fixture
+            .db
+            .with(|conn| store::set_setting(conn, "min_free_disk_mb", "999999999999"))
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert!(report.disk_blocked);
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[tokio::test]
+    async fn non_runnable_cells_are_never_due() {
+        let fixture = Fixture::new();
+        // Remove the model for the agent's protocol: the cell becomes
+        // not-applicable per §3.2, whatever its freshness.
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE targets SET model_chat = ''", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        // Same for a missing target entirely.
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("DELETE FROM targets", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[tokio::test]
+    async fn disabled_agent_or_provider_is_skipped() {
+        let fixture = Fixture::new();
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE agents SET enabled = 0", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE agents SET enabled = 1", [])?;
+                conn.execute("UPDATE providers SET enabled = 0", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[tokio::test]
+    async fn run_loop_exits_on_cancellation() {
+        let fixture = Fixture::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // Pre-cancelled token: the loop returns immediately without ticking.
+        fixture
+            .scheduler
+            .run(cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(fixture.orchestrator.queue_len().unwrap(), 0);
+
+        // A live loop exits promptly after cancellation rather than hanging.
+        let cancel = CancellationToken::new();
+        let scheduler = Arc::clone(&fixture.scheduler);
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move { scheduler.run(token).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(result.is_ok(), "scheduler loop did not exit after cancellation");
+    }
+
+    // ---------- version check ----------
+
+    #[cfg(unix)]
+    fn write_versioned_fake_cli(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf '%s\\n' 'fake {version}'; exit 0; fi\nexit 1\n"
+        );
+        std::fs::write(path, script).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_check_detects_change_and_fires_row_revalidation() {
+        let fixture = Fixture::new();
+        let script = fixture._temp.path().join("fake-agent");
+        write_versioned_fake_cli(&script, "1.0.0");
+        let script_text = script.to_string_lossy().into_owned();
+        fixture
+            .db
+            .with(move |conn| {
+                // Never checked before (NULL) → due at the first tick.
+                conn.execute(
+                    "UPDATE agents SET binary_path = ?1, version_checked_at = NULL",
+                    params![script_text],
+                )?;
+                store::set_setting(conn, "auto_run_on_version_change", "1")?;
+                // The stored fingerprint differs from what the binary reports…
+                conn.execute(
+                    "UPDATE agents SET last_version = '0.9.0', last_binary_sha256 = 'old'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Give the cell a recent, fresh-looking result so only the version
+        // edge can be responsible for any enqueueing.
+        let now = fixture.clock.now_millis();
+        fixture.insert_result(now - 3_600_000, "pass", "0.9.0");
+
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.version_checked, 1);
+        assert_eq!(report.version_changed, 1);
+        assert_eq!(report.enqueued, 1, "version-change revalidation of the row");
+        let audits = fixture.audit_details();
+        assert!(audits.iter().any(|(action, detail)| {
+            action == "schedule_batch" && detail.contains("\"kind\":\"version_change\"")
+        }));
+        // The fingerprint is persisted and the sighting recorded (§6.10).
+        fixture
+            .db
+            .with(|conn| {
+                let (version, checked): (String, Option<i64>) = conn.query_row(
+                    "SELECT last_version, version_checked_at FROM agents WHERE id = ?1",
+                    [fixture.agent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(version, "1.0.0");
+                assert!(checked.is_some());
+                let sightings: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM agent_versions WHERE agent_id = ?1 AND version = '1.0.0'",
+                    [fixture.agent_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(sightings, 1);
+                Ok(())
+            })
+            .unwrap();
+
+        // Same version again on the next tick: no new edge, no new enqueue.
+        fixture.clock.advance(61 * MILLIS_PER_MINUTE);
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE agents SET version_checked_at = NULL", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.version_checked, 1);
+        assert_eq!(report.version_changed, 0);
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_change_without_auto_run_does_not_enqueue() {
+        let fixture = Fixture::new();
+        let script = fixture._temp.path().join("fake-agent");
+        write_versioned_fake_cli(&script, "2.0.0");
+        let script_text = script.to_string_lossy().into_owned();
+        fixture
+            .db
+            .with(move |conn| {
+                conn.execute(
+                    "UPDATE agents SET binary_path = ?1, version_checked_at = NULL, last_version = '1.5.0'",
+                    params![script_text],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Fresh result so the stale scan stays quiet; auto_run_on_version_change
+        // keeps its default (off).
+        let now = fixture.clock.now_millis();
+        fixture.insert_result(now - 3_600_000, "pass", "1.5.0");
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.version_changed, 1);
+        assert_eq!(report.enqueued, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_version_detection_is_throttled_by_interval() {
+        let fixture = Fixture::new();
+        // The fixture binary path does not exist; detection must fail, but
+        // version_checked_at is still advanced so the probe is per-interval.
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE agents SET version_checked_at = NULL", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.version_checked, 1);
+        let checked: Option<i64> = fixture
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT version_checked_at FROM agents WHERE id = ?1",
+                    [fixture.agent_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(checked, Some(fixture.clock.now_millis()));
+    }
+
+    // ---------- ordering across a matrix ----------
+
+    #[tokio::test]
+    async fn batch_enqueues_multiple_due_cells_in_one_audit_row_per_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let clock = test_clock();
+        let now = clock.now_millis();
+        let db = Arc::new(Db::open_memory().unwrap());
+        let (environment_id, agent_a, agent_b, provider_a, provider_b) = db
+            .with(|conn| {
+                seed::seed_settings_if_empty(conn)?;
+                let environment_id =
+                    store::insert_environment(conn, &test_env("multi", true), now)?;
+                let agent_a = store::insert_agent(conn, &test_agent("agent-a", Some(now)), now)?;
+                let mut second = test_agent("agent-b", Some(now));
+                second.sort_order = 1;
+                let agent_b = store::insert_agent(conn, &second, now)?;
+                let provider_a =
+                    store::insert_provider(conn, &test_provider("prov-a"), now)?;
+                let mut second_p = test_provider("prov-b");
+                second_p.sort_order = 1;
+                let provider_b = store::insert_provider(conn, &second_p, now)?;
+                for provider in [provider_a, provider_b] {
+                    store::insert_target(conn, &test_target(provider, environment_id), now)?;
+                }
+                store::set_setting(conn, "min_free_disk_mb", "0")?;
+                Ok::<_, anyhow::Error>((environment_id, agent_a, agent_b, provider_a, provider_b))
+            })
+            .unwrap();
+        let orchestrator = Arc::new(Orchestrator::new(
+            Arc::clone(&db),
+            data_dir,
+            OrchestratorConfig::default(),
+        ));
+        let scheduler = Arc::new(Scheduler::new(
+            Arc::clone(&db),
+            Arc::clone(&orchestrator),
+            scheduler_config(clock),
+        ));
+
+        let report = scheduler.tick().await.unwrap();
+        // A 2×2 fully runnable, never-run matrix: all four cells in one batch.
+        assert_eq!(report.enqueued, 4);
+        assert_eq!(orchestrator.queue_len().unwrap(), 4);
+        let audits = db
+            .with(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT detail FROM audit_log WHERE action = 'schedule_batch'")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(audits.len(), 1, "one audit row for the single environment");
+        assert!(audits[0].contains("\"cells\":4"));
+        drop((agent_a, agent_b, provider_a, provider_b));
+        drop(temp);
+    }
+}
