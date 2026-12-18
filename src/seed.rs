@@ -123,7 +123,7 @@ const PI_FILES: &str = r#"@@ ~/.pi/agent/models.json
     "tokenswitch": {
       "baseUrl": "{{openai_base_url}}",
       "api": "openai-completions",
-      "apiKey": "PI_API_KEY",
+      "apiKey": "$PI_API_KEY",
       "models": [ { "id": "{{model}}" } ]
     }
   }
