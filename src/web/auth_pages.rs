@@ -11,24 +11,21 @@ use axum::{
     Form,
 };
 use serde::Deserialize;
-use subtle::ConstantTimeEq;
 
 use super::{
     audit, origin_check_passed, render, ClientIp, SessionToken, WebError, WebState, ASSET_VERSION,
 };
-use crate::auth;
+use crate::auth::{self, SessionInfo};
 use crate::store;
 use crate::util;
-use crate::SessionInfo;
 
-const PASSWORD_HASH_KEY: &str = "admin_password_hash";
 const TOTP_SECRET_KEY: &str = "admin_totp_secret";
 /// Holding pen for a TOTP secret the user has scanned but not yet confirmed.
 /// Login only honours `admin_totp_secret`, so an abandoned binding can never
 /// lock anyone out.
 const TOTP_PENDING_KEY: &str = "admin_totp_secret_pending";
 
-const MIN_PASSWORD_LEN: usize = 10;
+const MIN_PASSWORD_LEN: usize = auth::MIN_PASSWORD_LEN;
 
 // ---------------------------------------------------------------------------
 // Login
@@ -73,24 +70,34 @@ pub(crate) async fn login_post(
     let generic_error = "密码或验证码错误 / Invalid credentials".to_string();
 
     // Login throttle: per-IP 5/min, global 20/15min with a 15min lockout.
-    {
-        let throttle = state.throttle.read().await;
-        if throttle.is_blocked(ip.0, now_secs) {
-            audit(&state, ip, "login_throttled", "login attempt while throttled").await;
-            let page = LoginPage {
-                asset_version: ASSET_VERSION,
-                error: "尝试次数过多，请稍后再试 / Too many attempts".to_string(),
-                totp: totp_configured(&state).await?,
-            };
-            return Ok((StatusCode::TOO_MANY_REQUESTS, render(&page)?.0).into_response());
-        }
+    // The std-mutex guard must not live across an await (not Send), so the
+    // decision is taken in a tight scope first.
+    let blocked = {
+        let throttle = state
+            .app
+            .login_throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        throttle.blocked_for(ip.0, now_secs)
+    };
+    if let Some(retry_after) = blocked {
+        audit(&state, ip, "login_throttled", "login attempt while throttled").await;
+        let page = LoginPage {
+            asset_version: ASSET_VERSION,
+            error: format!(
+                "尝试次数过多，请 {} 秒后再试 / Too many attempts",
+                retry_after
+            ),
+            totp: totp_configured(&state).await?,
+        };
+        return Ok((StatusCode::TOO_MANY_REQUESTS, render(&page)?.0).into_response());
     }
 
     let totp_configured = totp_configured(&state).await?;
     let ok = verify_credentials(&state, &form.password, &form.totp, totp_configured, now_secs as u64).await?;
 
     if !ok {
-        state.throttle.write().await.record_failure(ip.0, now_secs);
+        state.app.login_throttle.lock().unwrap_or_else(|e| e.into_inner()).record_failure(ip.0, now_secs);
         audit(&state, ip, "login_failed", "password or TOTP rejected").await;
         let page = LoginPage {
             asset_version: ASSET_VERSION,
@@ -100,9 +107,12 @@ pub(crate) async fn login_post(
         return Ok((StatusCode::UNAUTHORIZED, render(&page)?.0).into_response());
     }
 
-    state.throttle.write().await.record_success(ip.0);
+    state.app.login_throttle.lock().unwrap_or_else(|e| e.into_inner()).record_success(ip.0);
 
-    let must_change_password = !password_hash_exists(&state).await?;
+    let must_change_password = state
+        .app
+        .db(|conn| auth::must_change_password(conn))
+        .await?;
     let totp_pending = !totp_configured;
     let token = auth::new_session();
     {
@@ -146,23 +156,13 @@ async fn verify_credentials(
     totp_configured: bool,
     now_secs: u64,
 ) -> Result<bool, WebError> {
-    let hash = load_setting(state, PASSWORD_HASH_KEY).await?;
-    let password_ok = match hash {
-        Some(h) => auth::verify_password(&h, password),
-        None => {
-            // Bootstrap path: the initial password is plaintext either in
-            // TSV_ADMIN_PASSWORD or data/admin-password.
-            let env_pw = std::env::var("TSV_ADMIN_PASSWORD").ok();
-            let initial = auth::ensure_initial_password(&state.app.config.data_dir, env_pw.as_deref())
-                .map_err(|e| WebError::internal(anyhow::anyhow!("initial password bootstrap: {e}")))?;
-            bool::from(
-                initial
-                    .password
-                    .as_bytes()
-                    .ct_eq(password.as_bytes()),
-            )
-        }
-    };
+    // bootstrap_admin_password runs at startup and hashes even the initial
+    // password into the settings table, so verification is uniform.
+    let password = password.to_string();
+    let password_ok = state
+        .app
+        .db(move |conn| auth::verify_login_password(conn, &password))
+        .await?;
     if !password_ok {
         return Ok(false);
     }
@@ -250,22 +250,21 @@ pub(crate) async fn password_post(
     };
 
     if form.new_password.len() < MIN_PASSWORD_LEN {
-        return reject("新密码至少 10 个字符。");
+        return reject("新密码至少 8 个字符。");
     }
     if form.new_password != form.confirm_password {
         return reject("两次输入不一致。");
     }
 
     // argon2id hashing is CPU-heavy by design; run it inside the blocking
-    // pool together with the settings write.
-    let hash = auth::hash_password(&form.new_password);
+    // pool together with the settings write. change_password also clears the
+    // must-change flag and deletes the plaintext bootstrap file.
+    let data_dir = state.app.config.data_dir.clone();
+    let new_password = form.new_password.clone();
     state
         .app
-        .db(move |conn| store::set_setting(conn, PASSWORD_HASH_KEY, &hash))
+        .db(move |conn| auth::change_password(conn, &data_dir, &new_password))
         .await?;
-
-    auth::remove_initial_password_file(&state.app.config.data_dir)
-        .map_err(|e| WebError::internal(anyhow::anyhow!("remove initial password file: {e}")))?;
 
     // Revoke every other session; the current one survives with the
     // bootstrap flag cleared so the forced TOTP flow can continue.
@@ -415,39 +414,25 @@ pub(crate) async fn totp_configured(state: &WebState) -> Result<bool, WebError> 
         .unwrap_or(false))
 }
 
-async fn password_hash_exists(state: &WebState) -> Result<bool, WebError> {
-    Ok(load_setting(state, PASSWORD_HASH_KEY)
-        .await?
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false))
-}
-
 /// Bootstrap the initial password material at router construction time so the
 /// `data/admin-password` file exists from first boot (PLAN §12), not only
 /// after the first login attempt. Never logs the password itself. Called once
 /// from `web::router`; best-effort and deliberately silent on error — the
 /// login flow repeats the same resolution lazily.
 pub(crate) fn bootstrap_initial_password(state: &Arc<crate::AppState>) {
-    let has_hash = state
-        .db
-        .with(|conn| store::get_setting(conn, PASSWORD_HASH_KEY))
-        .ok()
-        .flatten()
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    if has_hash {
-        return;
-    }
     let env_pw = std::env::var("TSV_ADMIN_PASSWORD").ok();
-    match auth::ensure_initial_password(&state.config.data_dir, env_pw.as_deref()) {
-        Ok(initial) => {
-            if initial.source == auth::InitialPasswordSource::Generated {
-                tracing::info!(
-                    path = %state.config.data_dir.join(auth::INITIAL_PASSWORD_FILE).display(),
-                    "initial admin password generated (not logged); change it after first login"
-                );
-            }
+    let data_dir = state.config.data_dir.clone();
+    let result = state
+        .db
+        .with(|conn| auth::bootstrap_admin_password(conn, &data_dir, env_pw.as_deref()));
+    match result {
+        Ok(auth::BootstrapStatus::Initialized(_)) => {
+            tracing::info!(
+                path = %state.config.data_dir.join(auth::INITIAL_PASSWORD_FILE).display(),
+                "initial admin password installed (never logged); change it after first login"
+            );
         }
+        Ok(auth::BootstrapStatus::Existing) => {}
         Err(e) => {
             tracing::warn!(error = %e, "initial password bootstrap failed");
         }

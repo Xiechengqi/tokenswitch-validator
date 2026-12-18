@@ -1,4 +1,5 @@
 mod auth;
+mod matrix;
 mod db;
 mod embed;
 mod models;
@@ -6,6 +7,7 @@ mod runner;
 mod seed;
 mod store;
 mod util;
+mod web;
 
 use anyhow::{Context, Result};
 use axum::{extract::State, routing::get, Json, Router};

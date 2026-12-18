@@ -324,7 +324,11 @@ impl MatrixSnapshot {
             .filter(|cell| row_ids.contains(&cell.agent_id) && col_ids.contains(&cell.provider_id))
         {
             counts.add(cell.status);
-            if let Some(result) = &cell.result {
+            if let Some(result) = cell
+                .result
+                .as_ref()
+                .filter(|_| cell.availability.is_runnable())
+            {
                 let tested_at = result.tested_at();
                 latest_tested_at = Some(match latest_tested_at {
                     Some(current) => current.max(tested_at),
@@ -351,8 +355,11 @@ impl MatrixSnapshot {
     }
 }
 
-/// Decide whether a cell can run, implementing §3.2 in order:
-/// target presence, resolvable endpoint/key, then protocol/model support.
+/// Decide the target/protocol availability of one already visible cell,
+/// implementing the target part of §3.2 in order: target presence, resolvable
+/// endpoint/key, then protocol/model support. The first §3.2 condition
+/// (enabled agent and provider) is handled by hiding the row or column before
+/// cells are built, so a disabled pair never reaches this function.
 ///
 /// The §8.2 `{{agent_key}}` case is `NotApplicable`: an agent with no Router
 /// agent key cannot use a unified-entry URL parameterized by that key.
@@ -438,8 +445,7 @@ fn resolve_base_url(raw: &str, agent_key: &str) -> BaseUrlResolution {
     if out.contains("{{") || out.contains("}}") {
         return BaseUrlResolution::Unresolvable;
     }
-    let resolved = out.trim().trim_end_matches('/').to_string();
-    if resolved.is_empty() {
+    if out.trim().trim_end_matches('/').is_empty() {
         BaseUrlResolution::Unresolvable
     } else {
         BaseUrlResolution::Resolved
@@ -994,7 +1000,10 @@ impl PublicCell {
             }
         }
 
-        let summary = if result.is_some() {
+        let result_is_final = result
+            .map(|cell_result| !cell_result.status.is_active())
+            .unwrap_or(false);
+        let summary = if result_is_final {
             build_cell_summary(&cell.scenarios)
         } else {
             String::new()
@@ -1237,6 +1246,24 @@ mod tests {
             CellAvailability::Runnable
         );
 
+        let mut other_environment = target.clone();
+        other_environment.environment_id = 2;
+        assert_eq!(
+            cell_availability(&env, &agent, Some(&other_environment)),
+            CellAvailability::NotConfigured
+        );
+
+        let mut sparse_env = environment();
+        sparse_env.default_base_url.clear();
+        sparse_env.default_api_key.clear();
+        let mut own_endpoint = target.clone();
+        own_endpoint.base_url = "https://target.example/".to_string();
+        own_endpoint.api_key = "target-key".to_string();
+        assert_eq!(
+            cell_availability(&sparse_env, &agent, Some(&own_endpoint)),
+            CellAvailability::Runnable
+        );
+
         let mut no_key_env = environment();
         no_key_env.default_api_key.clear();
         assert_eq!(
@@ -1284,6 +1311,13 @@ mod tests {
             cell_availability(&env, &agent, Some(&target)),
             CellAvailability::Runnable
         );
+
+        let mut unknown_placeholder = target.clone();
+        unknown_placeholder.base_url = "https://router.test/{{unknown}}".to_string();
+        assert_eq!(
+            cell_availability(&env, &agent, Some(&unknown_placeholder)),
+            CellAvailability::NotConfigured
+        );
     }
 
     #[test]
@@ -1298,7 +1332,8 @@ mod tests {
         let targets = vec![target(1), target(2)];
         let old = cell_result(1, CellStatus::Pass, NOW - 10_000);
         let new = cell_result(2, CellStatus::Fail, NOW - 1_000);
-        let results = vec![old, new];
+        // Deliberately unordered: result IDs, not input order, define recency.
+        let results = vec![new, old];
         let scenarios = vec![scenario_result(
             2,
             Scenario::Basic,
@@ -1559,10 +1594,11 @@ mod tests {
         let agent = agent(1);
         let provider = provider(1);
         let target = target(1);
-        let result = cell_result(1, CellStatus::Pass, NOW - 1000);
+        let mut result = cell_result(1, CellStatus::Partial, NOW - 1000);
+        result.summary = "secret-stored-summary".to_string();
         let scenarios = vec![
             scenario_result(1, Scenario::Basic, StepStatus::Pass, "ok", 1),
-            scenario_result(1, Scenario::Tool, StepStatus::Pass, "ok", 1),
+            scenario_result(1, Scenario::Tool, StepStatus::Fail, "answer_missing", 2),
         ];
         let settings = Settings::default();
 
@@ -1584,14 +1620,29 @@ mod tests {
             "base_host",
             "share_id",
             "api_key",
+            "baseHost",
+            "shareId",
+            "apiKey",
+            "binarySha256",
+            "routerAgentKey",
+            "runId",
+            "inputTokens",
+            "outputTokens",
+            "reconcileDetail",
+            "artifactPath",
+            "stdoutExcerpt",
+            "stderrExcerpt",
             "secret-base-host",
             "secret-share-id",
             "target-secret-api-key",
             "secret-command",
             "secret-stdout",
             "secret-stderr",
+            "secret-artifact",
+            "secret-detail",
             "secret-notes",
             "secret-reconcile-detail",
+            "secret-stored-summary",
             "secret-model-name",
         ] {
             assert!(
@@ -1600,10 +1651,14 @@ mod tests {
             );
         }
         assert!(json.contains("tokenswitch-validator/matrix@1"));
+        assert!(json.contains("\"agents\""));
+        assert!(json.contains("\"providers\""));
         assert!(json.contains("\"agentVersion\":\"1.2.3\""));
         assert!(json.contains("\"reconcileMatched\":true"));
         assert!(json.contains("\"basic\":\"pass\""));
+        assert!(json.contains("\"tool\":\"fail\""));
         assert!(json.contains("\"scenarioReasons\""));
+        assert!(json.contains("工具调用失败：回答中没有口令（2 次尝试）"));
 
         let show_models = Settings {
             public_show_models: true,
@@ -1612,6 +1667,47 @@ mod tests {
         let public_with_models = snapshot.to_public(&env, &show_models);
         let json_with_models = serde_json::to_string(&public_with_models).unwrap();
         assert!(json_with_models.contains("secret-model-name"));
+    }
+
+    #[test]
+    fn unavailable_public_cell_does_not_publish_stale_historical_evidence() {
+        let env = environment();
+        let agent = agent(1);
+        let provider = provider(1);
+        let result = cell_result(1, CellStatus::Pass, NOW - 1000);
+        let scenarios = vec![scenario_result(
+            1,
+            Scenario::Basic,
+            StepStatus::Pass,
+            "ok",
+            1,
+        )];
+        let settings = Settings::default();
+
+        // The target was removed after the result was recorded. The internal
+        // snapshot retains the historical row, but the public cell is only
+        // `not_configured`; it must not present that old evidence as current.
+        let snapshot = build_matrix_snapshot(
+            &env,
+            std::slice::from_ref(&agent),
+            std::slice::from_ref(&provider),
+            &[],
+            std::slice::from_ref(&result),
+            &scenarios,
+            &settings,
+            "router-1",
+            NOW,
+        );
+        assert_eq!(snapshot.cells[0].status, MatrixCellStatus::NotConfigured);
+        assert!(snapshot.cells[0].result.is_some());
+
+        let public = snapshot.to_public(&env, &settings);
+        let public_cell = &public.cells[0];
+        assert_eq!(public_cell.status, MatrixCellStatus::NotConfigured);
+        assert!(public_cell.scenarios.is_empty());
+        assert!(public_cell.agent_version.is_empty());
+        assert!(public_cell.tested_at.is_none());
+        assert!(!public_cell.reconcile_matched);
     }
 
     #[test]

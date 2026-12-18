@@ -24,20 +24,19 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use tokio::sync::RwLock;
-
-use crate::auth::{self, LoginThrottle};
+use askama::Template;
+use crate::auth;
 use crate::{util, AppState};
 
 /// Crate version stamped onto asset URLs so deploys bust caches.
 pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// State for the whole web subtree. Wraps the shared [`AppState`] and adds
-/// web-only state (login throttle) that does not belong in `main.rs`.
+/// State for the whole web subtree. The login throttle lives on [`AppState`]
+/// itself, so this wrapper exists only to give the subtree its own axum state
+/// type without touching `main.rs`.
 #[derive(Clone)]
 pub struct WebState {
     pub app: Arc<AppState>,
-    pub throttle: Arc<RwLock<LoginThrottle>>,
 }
 
 /// Session token of the authenticated admin request, inserted into request
@@ -53,10 +52,7 @@ pub struct SessionToken(pub String);
 /// public surface is outside this module.
 pub fn router(state: Arc<AppState>) -> Router {
     auth_pages::bootstrap_initial_password(&state);
-    let web = WebState {
-        app: state,
-        throttle: Arc::new(RwLock::new(LoginThrottle::new())),
-    };
+    let web = WebState { app: state };
 
     // Authenticated admin area. `route_layer` is scoped to exactly these
     // routes; everything merged in later stays public.
@@ -519,5 +515,373 @@ pub(crate) fn step_dot_class(status: crate::models::StepStatus) -> &'static str 
         Error => "dot-error",
         Skipped => "dot-skip",
         Cancelled => "dot-skip",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render + flow smoke tests: memory database, seeded presets, full auth flow
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::{seed, Config};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    struct Harness {
+        router: Router,
+        state: Arc<AppState>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn harness() -> Harness {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_memory().expect("memory db");
+        let now = util::now_millis();
+        db.with(|conn| {
+            seed::seed_if_empty(conn, now)?;
+            crate::store::insert_environment(
+                conn,
+                &crate::models::Environment {
+                    id: 0,
+                    slug: "test".to_string(),
+                    name: "测试环境".to_string(),
+                    router_url: "https://router.example.com".to_string(),
+                    default_base_url: String::new(),
+                    default_api_key: String::new(),
+                    read_token: String::new(),
+                    allow_inference: true,
+                    public: false,
+                    public_title: String::new(),
+                    public_title_en: String::new(),
+                    revision: 0,
+                    notes: String::new(),
+                    sort_order: 0,
+                },
+                now,
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        let config = Config {
+            listen: "127.0.0.1:0".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            public_base_url: String::new(),
+            trusted_proxies: String::new(),
+            client_ip_header: String::new(),
+        };
+        let state = AppState::new(db, config);
+        let router = router(state.clone());
+        Harness {
+            router,
+            state,
+            _dir: dir,
+        }
+    }
+
+    async fn body_string(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body bytes");
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    fn get(router: &Router, path: &str, cookie: Option<&str>) -> impl std::future::Future<Output = Response> {
+        let mut builder = Request::builder().method("GET").uri(path);
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        let request = builder.body(Body::empty()).expect("request");
+        let router = router.clone();
+        async move { router.oneshot(request).await.expect("response") }
+    }
+
+    async fn post_form(router: &Router, path: &str, form: &str, cookie: Option<&str>) -> Response {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        let request = builder.body(Body::from(form.to_string())).expect("request");
+        router.clone().oneshot(request).await.expect("response")
+    }
+
+    fn cookie_from(response: &Response) -> String {
+        let raw = response
+            .headers()
+            .get("set-cookie")
+            .expect("set-cookie header")
+            .to_str()
+            .expect("utf8 cookie");
+        raw.split(';').next().expect("cookie pair").to_string()
+    }
+
+    fn initial_password(dir: &PathBuf) -> String {
+        std::fs::read_to_string(dir.join(auth::INITIAL_PASSWORD_FILE))
+            .expect("initial password file")
+            .trim()
+            .to_string()
+    }
+
+    /// Drive the entire first-run story through the real middleware and
+    /// handlers: redirect → login → forced password change → forced TOTP
+    /// binding → dashboard, then spot-check every other page renders.
+    #[tokio::test]
+    async fn full_first_run_flow_and_page_smoke() {
+        let h = harness();
+        let data_dir = h.state.config.data_dir.clone();
+
+        // 1. Unauthenticated /admin redirects to /login.
+        let response = get(&h.router, "/admin", None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+
+        // 2. The login page renders.
+        let response = get(&h.router, "/login", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("password"), "login form renders: {}", &body[..200.min(body.len())]);
+
+        // 3. Wrong password is a generic 401.
+        let response = post_form(&h.router, "/login", "password=wrong-password", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Correct initial password sets the cookie and forces the change.
+        let password = initial_password(&data_dir);
+        let form = format!("password={}", urlencoding(&password));
+        let response = post_form(&h.router, "/login", &form, None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "login redirects");
+        let cookie = cookie_from(&response);
+        assert!(cookie.starts_with(auth::SESSION_COOKIE_NAME));
+        let location = response.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(location, "/admin/password");
+
+        // 5. The session is confined to the forced flow until finished.
+        let response = get(&h.router, "/admin", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/admin/password")
+        );
+
+        // 6. Change the password; next stop is TOTP binding.
+        let response = post_form(
+            &h.router,
+            "/admin/password",
+            "new_password=correct-horse-battery&confirm_password=correct-horse-battery",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "password change redirects");
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/admin/totp")
+        );
+
+        // 7. TOTP page renders a QR code svg.
+        let response = get(&h.router, "/admin/totp", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("<svg"), "qr svg renders");
+
+        // 8. Verify with the real current TOTP code.
+        let secret = h
+            .state
+            .db
+            .with(|conn| crate::store::get_setting(conn, "admin_totp_secret_pending"))
+            .expect("setting")
+            .expect("pending secret");
+        let now_secs = util::now_millis() / 1000;
+        let code = auth::totp_now(&secret, now_secs as u64);
+        let response = post_form(&h.router, "/admin/totp", &format!("code={}", code), Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "totp verify redirects: {}", response.status());
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/admin")
+        );
+
+        // 9. Fully authenticated: every page renders. Assert status and that
+        // the HTML shell actually made it out.
+        let pages = [
+            "/admin",
+            "/admin/matrix",
+            "/admin/runs",
+            "/admin/audits",
+            "/admin/agents",
+            "/admin/agents/new",
+            "/admin/providers",
+            "/admin/providers/new",
+            "/admin/targets",
+            "/admin/targets/new",
+            "/admin/environments",
+            "/admin/environments/new",
+            "/admin/settings",
+        ];
+        for path in pages {
+            let response = get(&h.router, path, Some(&cookie)).await;
+            let status = response.status();
+            let body = body_string(response).await;
+            assert!(
+                status == StatusCode::OK,
+                "{} renders 200, got {} — {}",
+                path,
+                status,
+                &body[..200.min(body.len())]
+            );
+            assert!(body.contains("<html"), "{} renders the html shell", path);
+        }
+
+        // 10. Edit pages render for the seeded rows.
+        let (agent_id, provider_id) = h
+            .state
+            .db
+            .with(|conn| {
+                let agent = crate::store::list_agents(conn)?.into_iter().next().expect("seeded agent");
+                let provider = crate::store::list_providers(conn)?.into_iter().next().expect("seeded provider");
+                Ok((agent.id, provider.id))
+            })
+            .expect("ids");
+        for path in [
+            format!("/admin/agents/{}", agent_id),
+            format!("/admin/providers/{}", provider_id),
+            "/admin/environments/1".to_string(),
+        ] {
+            let response = get(&h.router, &path, Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{} renders", path);
+        }
+
+        // 11. Static assets serve with the right content type.
+        let response = get(&h.router, "/assets/style.css", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let ct = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("text/css"), "css content type: {}", ct);
+        let response = get(&h.router, "/assets/htmx.min.js", None).await;
+        assert_eq!(response.status(), StatusCode::OK, "htmx asset serves");
+    }
+
+    /// `url` crate form-encoding for the password, enough for the generated
+    /// alphanumeric alphabet but correct for anything.
+    fn urlencoding(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                    (b as char).to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn logout_clears_session_and_cookie() {
+        let h = harness();
+        let data_dir = h.state.config.data_dir.clone();
+        let password = initial_password(&data_dir);
+        let form = format!("password={}", urlencoding(&password));
+        let response = post_form(&h.router, "/login", &form, None).await;
+        let cookie = cookie_from(&response);
+
+        let response = post_form(&h.router, "/logout", "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cleared = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(cleared.contains("Max-Age=0"), "cookie cleared: {}", cleared);
+
+        // The old cookie no longer authenticates.
+        let response = get(&h.router, "/admin", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+    }
+
+    #[tokio::test]
+    async fn crud_roundtrip_smoke() {
+        let h = harness();
+        let data_dir = h.state.config.data_dir.clone();
+        let password = initial_password(&data_dir);
+        let form = format!("password={}", urlencoding(&password));
+        let response = post_form(&h.router, "/login", &form, None).await;
+        let cookie = cookie_from(&response);
+
+        // Environment creation validates slugs and lands back on the edit page.
+        let response = post_form(
+            &h.router,
+            "/admin/environments/new",
+            "name=x&slug=BAD_SLUG&sort_order=0",
+            Some(&cookie),
+        )
+        .await;
+        let body = body_string(response).await;
+        assert!(body.contains("slug"), "invalid slug re-renders with an error");
+
+        let response = post_form(
+            &h.router,
+            "/admin/environments/new",
+            "name=生产&slug=prod&sort_order=1&allow_inference=on&router_url=https%3A%2F%2Fr.example.com",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "environment created");
+
+        // Settings round-trip: post the whole form, then the values stick.
+        let response = post_form(
+            &h.router,
+            "/admin/settings",
+            "concurrency=2&daily_invocation_budget=200&retry_on_error=1&retry_backoff_secs=300\
+             &s_basic=on&s_tool=on&paused=off&stale_after_days=7&keep_sandboxes=failed\
+             &artifact_retention_days=14&min_free_disk_mb=1024&public_base_url=\
+             &default_public_env=test&display_utc_offset_minutes=480&public_rate_limit_per_min=30\
+             &embed_default_lang=zh&embed_frame_ancestors=&schedule=off&version_check_interval_mins=60\
+             &webhook_url=&contract_source_url=",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "settings saved");
+        let stored: String = h
+            .state
+            .db
+            .with(|conn| Ok(crate::store::get_setting(conn, "concurrency")?.unwrap_or_default()))
+            .expect("read back");
+        assert_eq!(stored, "2");
+
+        // Audit rows exist for everything the flow did.
+        let audits: i64 = h
+            .state
+            .db
+            .with(|conn| {
+                let n: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+                Ok(n)
+            })
+            .expect("audit count");
+        assert!(audits >= 2, "login + settings writes audited, got {}", audits);
+    }
+
+    #[test]
+    fn error_page_renders() {
+        let page = ErrorPage {
+            asset_version: ASSET_VERSION,
+            status: 404,
+            heading: "没找到".to_string(),
+            message: "测试".to_string(),
+        };
+        let html = page.render().expect("error page renders");
+        assert!(html.contains("404"));
+        assert!(html.contains("测试"));
     }
 }
