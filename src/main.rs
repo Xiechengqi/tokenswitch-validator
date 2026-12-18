@@ -2,6 +2,7 @@ mod db;
 mod models;
 mod runner;
 mod seed;
+mod store;
 mod util;
 
 use anyhow::{Context, Result};
