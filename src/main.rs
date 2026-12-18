@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
     let state = AppState::new(db, config.clone(), orchestrator, events_tx);
 
     let cancel = runner::orchestrator::CancellationToken::new();
-    state.orchestrator.spawn_worker(cancel.clone());
+    let worker_handle = state.orchestrator.spawn_worker(cancel.clone());
 
     let scheduler = Arc::new(scheduler::Scheduler::new(
         state.db.clone(),
@@ -197,7 +197,6 @@ async fn main() -> Result<()> {
     scheduler.start(cancel.clone());
 
     let (reconcile_stop_tx, reconcile_stop_rx) = tokio::sync::watch::channel(false);
-    let _reconcile_stop_tx = reconcile_stop_tx; // held to keep the channel alive
     reconcile::spawn_worker(state.db.clone(), reconcile_stop_rx);
 
     let app = build_router(state);
@@ -207,28 +206,50 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-    Ok(())
+
+    // Shutdown cascade. HTTP connections have drained; now stop the machinery
+    // behind them. The cancellation token reaches the orchestrator worker
+    // (killing any in-flight agent CLI child processes) and the scheduler.
+    // Everything is bounded: a wedged blocking task must not turn Ctrl+C into
+    // an immortal process, so after the grace window we exit explicitly rather
+    // than trusting runtime drop to finish every orphan.
+    info!("shutdown signal received; stopping workers");
+    cancel.cancel();
+    let _ = reconcile_stop_tx.send(true);
+    if tokio::time::timeout(std::time::Duration::from_secs(10), worker_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("orchestrator worker did not stop within 10s; forcing exit");
+    }
+    std::process::exit(0);
 }
 
 async fn shutdown_signal() {
-    use tokio::signal;
-    let ctrl_c = async {
-        let _ = signal::ctrl_c().await;
-    };
+    // Each signal source lives in its own task: a registration problem in one
+    // (e.g. SIGINT inherited as SIG_IGN from a shell background job, which
+    // tokio will not override) must never take the others down with it.
+    let fired = std::sync::Arc::new(tokio::sync::Notify::new());
+
+    let ctrl_c_armed = fired.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        ctrl_c_armed.notify_one();
+    });
+
     #[cfg(unix)]
-    let terminate = async {
-        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
+    {
+        let term_armed = fired.clone();
+        tokio::spawn(async move {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut stream) => {
+                    stream.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
             }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+            term_armed.notify_one();
+        });
     }
-    info!("shutdown signal received");
+
+    fired.notified().await;
 }
