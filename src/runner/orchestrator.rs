@@ -68,9 +68,12 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        // Receivers are never owned by the token itself; sending cannot fail
-        // because watch senders are allowed to send with zero receivers.
-        let _ = self.sender.send(true);
+        // `watch::Sender::send` drops the value entirely when no receiver is
+        // subscribed at that instant, which would make cancellation depend on
+        // a subscriber happening to listen right now. `send_replace` stores
+        // unconditionally, so later `is_cancelled`/`borrow` observers and
+        // future subscribers still see the cancelled state.
+        let _ = self.sender.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -83,18 +86,19 @@ impl CancellationToken {
 
     /// Wait until cancellation is requested.
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
         let mut receiver = self.receiver();
         loop {
+            // Check before waiting: a cancellation landing between token
+            // creation and this subscribe is already stored in the channel,
+            // and a fresh receiver treats the current value as seen, so
+            // `changed()` alone could miss it.
+            if *receiver.borrow() {
+                return;
+            }
             if receiver.changed().await.is_err() {
                 // The token itself keeps one sender alive, so this is only
                 // reachable after unusual external manipulation. Treat it as
                 // terminal rather than spinning.
-                return;
-            }
-            if *receiver.borrow() {
                 return;
             }
         }

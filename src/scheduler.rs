@@ -962,8 +962,9 @@ mod tests {
         }
     }
 
-    /// 2027-01-04 00:00:00 UTC — an arbitrary but fixed point in time.
-    const T0: i64 = 1_799_308_800_000;
+    /// 2027-01-04 00:00:00 UTC — an arbitrary but fixed point in time,
+    /// chosen to be exactly midnight so local-day maths is easy to follow.
+    const T0: i64 = 1_799_020_800_000;
 
     fn test_clock() -> Arc<ManualClock> {
         Arc::new(ManualClock::new(T0, 0))
@@ -1242,24 +1243,33 @@ mod tests {
 
     #[test]
     fn local_time_math_uses_machine_local_day() {
-        // T0 is exactly midnight UTC. At offset +480 the same epoch millis is
-        // already 08:00 local, and one millisecond before T0 it is still the
-        // previous local day.
-        let clock = ManualClock::new(T0, 480);
-        let (day, minute) = clock.local_time(T0);
-        assert_eq!(minute, 8 * 60);
-        let (previous_day, _) = clock.local_time(T0 - 1);
+        // T0 is exactly midnight UTC, so with offset 0 local time is UTC.
+        let utc = ManualClock::new(T0, 0);
+        let (day, minute) = utc.local_time(T0);
+        assert_eq!(minute, 0);
+        // One millisecond before midnight belongs to the previous local day.
+        let (previous_day, _) = utc.local_time(T0 - 1);
         assert_eq!(previous_day, day - 1);
-        assert_eq!(clock.local_day_start_millis(T0), T0);
-        // With offset 0, day start is exactly the UTC midnight.
-        let utc_clock = ManualClock::new(T0, 0);
-        assert_eq!(utc_clock.local_day_start_millis(T0 + 1234), T0);
+        assert_eq!(utc.local_day_start_millis(T0), T0);
+        assert_eq!(utc.local_day_start_millis(T0 + 1234), T0);
         assert_eq!(
-            utc_clock
-                .local_time(T0 + (3 * 60 + 42) * MILLIS_PER_MINUTE)
-                .1,
+            utc.local_time(T0 + (3 * 60 + 42) * MILLIS_PER_MINUTE).1,
             3 * 60 + 42
         );
+        // A positive offset shifts only the wall clock: at UTC+8 the same
+        // epoch instant is 08:00 local, and local midnight happened eight
+        // hours before T0.
+        let east = ManualClock::new(T0, 480);
+        assert_eq!(east.local_time(T0).1, 8 * 60);
+        assert_eq!(east.local_time(T0).0, day);
+        assert_eq!(east.local_day_start_millis(T0), T0 - 8 * 3_600_000);
+        // A negative offset puts the same instant at 19:00 of the previous
+        // local day, whose midnight began nineteen hours before T0.
+        let west = ManualClock::new(T0, -300);
+        let (west_day, west_minute) = west.local_time(T0);
+        assert_eq!(west_minute, 19 * 60);
+        assert_eq!(west_day, day - 1);
+        assert_eq!(west.local_day_start_millis(T0), T0 - 19 * 3_600_000);
     }
 
     // ---------- tick behavior over the real enqueue interface ----------
@@ -1487,12 +1497,20 @@ mod tests {
         assert_eq!(report.enqueued, 0);
         assert!(report.budget_blocked > 0);
 
-        // Spend history counts too. Write today's rows worth 4 invocations
-        // (multi_turn counts double per §6.2) and even a headroom budget of
-        // exactly 4 leaves no room; a budget of 4+8 does.
+        // Spend history counts too. The rows worth 4 invocations (multi_turn
+        // counts double per §6.2) belong to a *second* cell: written on the
+        // fixture cell itself they would be a fresh result suppressing its
+        // due-ness for a cooldown day, which is not what is under test here.
         let environment_id = fixture.environment_id;
         let agent_id = fixture.agent_id;
-        let provider_id = fixture.provider_id;
+        let provider_b = fixture
+            .db
+            .with(move |conn| {
+                let provider_b = store::insert_provider(conn, &test_provider("prov-b"), now)?;
+                store::insert_target(conn, &test_target(provider_b, environment_id), now)?;
+                Ok::<_, anyhow::Error>(provider_b)
+            })
+            .unwrap();
         fixture
             .db
             .with(move |conn| {
@@ -1505,7 +1523,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO cell_results (run_id, environment_id, agent_id, provider_id, status, created_at)
                      VALUES (?1, ?2, ?3, ?4, 'pass', ?5)",
-                    params![run_id, environment_id, agent_id, provider_id, now],
+                    params![run_id, environment_id, agent_id, provider_b, now],
                 )?;
                 let cell_id = conn.last_insert_rowid();
                 for scenario in ["multi_turn", "basic", "tool"] {
@@ -1653,14 +1671,21 @@ mod tests {
         let cancel = CancellationToken::new();
         let scheduler = Arc::clone(&fixture.scheduler);
         let token = cancel.clone();
-        let handle = tokio::spawn(async move { scheduler.run(token).await });
+        let mut handle = tokio::spawn(async move { scheduler.run(token).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         cancel.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        assert!(
-            result.is_ok(),
-            "scheduler loop did not exit after cancellation"
-        );
+        match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
+            Ok(joined) => {
+                joined.expect("scheduler task panicked").unwrap();
+            }
+            Err(_) => {
+                // Abort before panicking: an orphaned never-ending task would
+                // otherwise keep the test runtime alive at drop and turn a
+                // failure into a suite-wide hang.
+                handle.abort();
+                panic!("scheduler loop did not exit after cancellation");
+            }
+        }
     }
 
     // ---------- version check ----------
@@ -1827,14 +1852,6 @@ mod tests {
                 agent.sort_order = idx as i64;
                 store::insert_agent(conn, &agent, now)?;
             }
-            let agent_a: i64 =
-                conn.query_row("SELECT id FROM agents WHERE key = 'agent-a'", [], |r| {
-                    r.get(0)
-                })?;
-            let agent_b: i64 =
-                conn.query_row("SELECT id FROM agents WHERE key = 'agent-b'", [], |r| {
-                    r.get(0)
-                })?;
             for (idx, key) in ["prov-a", "prov-b"].iter().enumerate() {
                 let mut provider = test_provider(key);
                 provider.sort_order = idx as i64;
@@ -1852,7 +1869,6 @@ mod tests {
                 store::insert_target(conn, &test_target(provider, environment_id), now)?;
             }
             store::set_setting(conn, "min_free_disk_mb", "0")?;
-            std::mem::drop((agent_a, agent_b));
             Ok(())
         })
         .unwrap();

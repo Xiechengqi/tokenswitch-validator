@@ -650,7 +650,7 @@ fn evaluate_payload_chunks(
     let has_candidates = chunks
         .iter()
         .any(|chunk| chunk.get("candidates").and_then(|c| c.as_array()).is_some());
-    let finish = chunks.iter().any(|chunk| chunk_has_finish_reason(chunk));
+    let finish = chunks.iter().any(chunk_has_finish_reason);
     if !has_candidates {
         result.status = ProbeStatus::Fail;
         result.reason_code = "malformed_response".to_string();
