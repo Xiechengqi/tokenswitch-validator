@@ -1,0 +1,182 @@
+name: Publish latest validator release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/_build-release-assets.yml
+    with:
+      ref: ${{ github.sha }}
+
+  release:
+    name: Publish latest release
+    needs: build
+    runs-on: ubuntu-latest
+    # Builds for newer commits may run in parallel, but the mutable publication
+    # itself must be serialized. Never cancel after publication has started:
+    # cancellation after deleting the old Release could leave `latest` absent.
+    # The freshness check below makes queued stale jobs exit without publishing.
+    concurrency:
+      group: tokenswitch-validator-latest-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout published commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: tokenswitch-validator-linux-*
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release-files
+          find artifacts -maxdepth 2 -type f -exec cp {} release-files/ \;
+          for asset in \
+            tokenswitch-validator-linux-amd64 \
+            tokenswitch-validator-linux-amd64.sha256 \
+            tokenswitch-validator-linux-arm64 \
+            tokenswitch-validator-linux-arm64.sha256
+          do
+            test -s "release-files/${asset}" || {
+              echo "required release asset is missing or empty: ${asset}" >&2
+              exit 1
+            }
+          done
+          test "$(find release-files -maxdepth 1 -type f | wc -l)" -eq 4
+          (cd release-files && sha256sum -c tokenswitch-validator-linux-amd64.sha256)
+          (cd release-files && sha256sum -c tokenswitch-validator-linux-arm64.sha256)
+          ls -lh release-files/
+
+      - name: Confirm this is still the newest main commit
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+          if [[ "${current_main}" != "${GITHUB_SHA}" ]]; then
+            echo "${GITHUB_SHA} is no longer main HEAD (${current_main}); skip stale latest publication" >&2
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect release metadata
+        if: steps.freshness.outputs.fresh == 'true'
+        id: metadata
+        run: |
+          version="$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')"
+          commit_subject="$(git log -1 --format=%s)"
+          build_time="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+          echo "version=v${version}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${build_time}" >> "$GITHUB_OUTPUT"
+          {
+            echo "commit_subject<<EOF"
+            echo "${commit_subject}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # Update the reference before replacing the release so a tag failure
+      # leaves the existing downloads available.
+      - name: Set latest tag through GitHub API
+        if: steps.freshness.outputs.fresh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git_api="repos/${GITHUB_REPOSITORY}/git"
+          for attempt in 1 2 3; do
+            if tag_sha="$(gh api "${git_api}/matching-refs/tags/latest" \
+              --jq '.[] | select(.ref == "refs/tags/latest") | .object.sha')"; then
+              if [[ "${tag_sha}" == "${GITHUB_SHA}" ]]; then
+                exit 0
+              fi
+              if [[ -n "${tag_sha}" ]]; then
+                if gh api --silent --method PATCH "${git_api}/refs/tags/latest" \
+                  --raw-field "sha=${GITHUB_SHA}" --field force=true; then
+                  exit 0
+                fi
+              elif gh api --silent --method POST "${git_api}/refs" \
+                --raw-field ref=refs/tags/latest --raw-field "sha=${GITHUB_SHA}"; then
+                exit 0
+              fi
+            fi
+            if [[ "${attempt}" != 3 ]]; then
+              echo "Retrying latest tag update after attempt ${attempt}" >&2
+              sleep "${attempt}"
+            fi
+          done
+          echo "Could not set the latest tag to ${GITHUB_SHA}" >&2
+          exit 1
+
+      - name: Delete existing latest release
+        if: steps.freshness.outputs.fresh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases_api="repos/${GITHUB_REPOSITORY}/releases"
+          release_ids="$(gh api --paginate "${releases_api}?per_page=100" \
+            --jq '.[] | select(.tag_name == "latest") | .id')"
+          while IFS= read -r release_id; do
+            if [[ -n "${release_id}" ]]; then
+              gh api --silent --method DELETE "${releases_api}/${release_id}"
+            fi
+          done <<< "${release_ids}"
+
+      - name: Create complete latest draft
+        if: steps.freshness.outputs.fresh == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          name: Latest Build (${{ steps.metadata.outputs.version }})
+          body: |
+            ## Latest automatic build
+
+            **Version**: ${{ steps.metadata.outputs.version }}
+            **Commit**: `${{ github.sha }}`
+            **Commit subject**: ${{ steps.metadata.outputs.commit_subject }}
+            **Branch**: `${{ github.ref_name }}`
+            **Build time**: `${{ steps.metadata.outputs.build_time }}`
+
+            ### Downloads
+
+            - Linux AMD64: `tokenswitch-validator-linux-amd64`
+            - Linux ARM64: `tokenswitch-validator-linux-arm64`
+            - SHA256 files are published next to each binary.
+
+            <!-- tokenswitch-validator-latest-run:${{ github.run_id }}:${{ github.run_attempt }} -->
+          files: release-files/*
+          draft: true
+          prerelease: false
+          make_latest: false
+
+      - name: Publish complete latest release
+        id: publish
+        if: steps.freshness.outputs.fresh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit latest --draft=false --latest
+
+      - name: Clean up this run's failed latest draft
+        if: ${{ always() && steps.freshness.outputs.fresh == 'true' && steps.publish.outcome != 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          owned_draft="$(gh release view latest --json isDraft,body \
+            --jq ".isDraft and (.body | contains(\"tokenswitch-validator-latest-run:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}\"))" \
+            2>/dev/null || true)"
+          if [[ "${owned_draft}" == "true" ]]; then
+            gh release delete latest --yes || true
+          fi
