@@ -1607,6 +1607,7 @@ mod tests {
             mem_db(),
             test_config(),
             test_orchestrator(),
+            tokio::sync::broadcast::channel(16).0,
         )
     }
 

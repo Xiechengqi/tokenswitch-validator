@@ -81,8 +81,9 @@ impl AppState {
         db: db::Db,
         config: Config,
         orchestrator: Arc<runner::orchestrator::Orchestrator>,
+        events: broadcast::Sender<String>,
     ) -> Arc<Self> {
-        let (tx, _rx) = broadcast::channel(256);
+        let tx = events;
         Arc::new(AppState {
             db: Arc::new(db),
             config,
@@ -163,12 +164,17 @@ async fn main() -> Result<()> {
             );
         }
     }
+    let (events_tx, _rx) = broadcast::channel::<String>(256);
+    let orch_config = runner::orchestrator::OrchestratorConfig {
+        events: Some(events_tx.clone()),
+        ..runner::orchestrator::OrchestratorConfig::default()
+    };
     let orchestrator = Arc::new(runner::orchestrator::Orchestrator::new(
         Arc::new(db::Db::open(&config.data_dir.join("validator.db"))?),
         config.data_dir.clone(),
-        runner::orchestrator::OrchestratorConfig::default(),
+        orch_config,
     ));
-    let state = AppState::new(db, config.clone(), orchestrator);
+    let state = AppState::new(db, config.clone(), orchestrator, events_tx);
 
     let cancel = runner::orchestrator::CancellationToken::new();
     state.orchestrator.spawn_worker(cancel);

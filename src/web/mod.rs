@@ -70,6 +70,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/runs", get(pages::runs))
         .route("/admin/runs/{id}", get(pages::run_detail))
         .route("/admin/audits", get(pages::audits))
+        .route("/admin/events", get(sse_events))
         .route("/admin/password", get(auth_pages::password_page).post(auth_pages::password_post))
         .route("/admin/totp", get(auth_pages::totp_page).post(auth_pages::totp_post))
         .route("/admin/settings", get(crud::settings_page).post(crud::settings_post))
@@ -526,6 +527,24 @@ pub(crate) fn step_dot_class(status: crate::models::StepStatus) -> &'static str 
 // Render + flow smoke tests: memory database, seeded presets, full auth flow
 // ---------------------------------------------------------------------------
 
+
+/// SSE stream of run lifecycle events for live admin UI updates.
+pub(crate) async fn sse_events(
+    State(state): State<WebState>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::sse::{Event, Sse};
+    use futures_util::stream::StreamExt;
+    let rx = state.app.events.subscribe();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(|msg| async move { msg.ok() })
+        .map(|payload| Ok::<Event, std::convert::Infallible>(Event::default().data(payload)));
+    Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(std::time::Duration::from_secs(25))
+            .text("ping"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,7 +605,7 @@ mod tests {
             crate::runner::orchestrator::OrchestratorConfig::default(),
         ));
         std::mem::forget(orch_dir);
-        let state = AppState::new(db, config, orchestrator);
+        let state = AppState::new(db, config, orchestrator, tokio::sync::broadcast::channel(16).0);
         let router = router(state.clone());
         Harness {
             router,

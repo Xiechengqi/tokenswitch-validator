@@ -116,6 +116,8 @@ pub struct OrchestratorConfig {
     pub trigger: Trigger,
     /// Actor IP written to audit rows. Empty means an internal/scheduler actor.
     pub actor_ip: String,
+    /// Optional broadcast channel receiving JSON run lifecycle events.
+    pub events: Option<tokio::sync::broadcast::Sender<String>>,
 }
 
 impl Default for OrchestratorConfig {
@@ -125,6 +127,7 @@ impl Default for OrchestratorConfig {
             respect_paused: true,
             trigger: Trigger::Manual,
             actor_ip: String::new(),
+            events: None,
         }
     }
 }
@@ -1020,6 +1023,17 @@ impl Orchestrator {
             Ok(())
         })
         .await?;
+
+        if let Some(events) = &self.config.events {
+            let payload = serde_json::json!({
+                "type": "run_finished",
+                "run_id": run_id,
+                "cell_result_id": cell_result_id,
+                "conclusion": conclusion.as_str(),
+            })
+            .to_string();
+            let _ = events.send(payload);
+        }
 
         Ok(RunReport {
             run_id,
