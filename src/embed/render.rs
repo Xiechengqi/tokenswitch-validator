@@ -48,7 +48,10 @@ pub fn render_matrix(input: &EmbedInput, theme: Theme) -> String {
     ));
 
     // Accessibility summary (§10.3): one <title> for the whole graphic.
-    s.push_str(&format!("<title>{}</title>", xe(&summary_line(input, rows, cols))));
+    s.push_str(&format!(
+        "<title>{}</title>",
+        xe(&summary_line(input, rows, cols))
+    ));
 
     s.push_str(&style_block(theme));
     push_defs(&mut s);
@@ -173,7 +176,13 @@ fn push_column_headers(s: &mut String, input: &EmbedInput, cols: usize) {
         let text_w = text_width_px(&shown, HEADER_FONT);
         let group_w = icon_size as u32 + gap + text_w;
         let gx = center_x - group_w as f64 / 2.0;
-        push_icon(s, &col.provider_icon, gx, center_y - icon_size / 2.0, icon_size);
+        push_icon(
+            s,
+            &col.provider_icon,
+            gx,
+            center_y - icon_size / 2.0,
+            icon_size,
+        );
         let tx = gx + icon_size + gap as f64;
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-size=\"{HEADER_FONT}\" class=\"tfg\">",
@@ -195,7 +204,13 @@ fn push_rows(s: &mut String, input: &EmbedInput, rows: usize, cols: usize) {
         let center_y = row_y as f64 + ROW_H as f64 / 2.0;
 
         // Row header: 16px icon + agent name.
-        push_icon(s, &row.agent_icon, (MARGIN + 6) as f64, center_y - 8.0, 16.0);
+        push_icon(
+            s,
+            &row.agent_icon,
+            (MARGIN + 6) as f64,
+            center_y - 8.0,
+            16.0,
+        );
         let text_x = MARGIN + 6 + 16 + 6;
         let max_text = FIRST_COL_W.saturating_sub(6 + 16 + 6 + 6);
         let (shown, truncated) = truncate_to_width(&row.agent_name, AGENT_FONT, max_text);
@@ -220,17 +235,11 @@ fn push_rows(s: &mut String, input: &EmbedInput, rows: usize, cols: usize) {
 }
 
 fn cell_at(cell: Option<&EmbedCell>) -> EmbedCell {
-    cell.cloned().unwrap_or_else(|| EmbedCell::new(CellState::NotConfigured))
+    cell.cloned()
+        .unwrap_or_else(|| EmbedCell::new(CellState::NotConfigured))
 }
 
-fn push_cell(
-    s: &mut String,
-    cell: EmbedCell,
-    agent: &str,
-    provider: &str,
-    col_x: u32,
-    row_y: u32,
-) {
+fn push_cell(s: &mut String, cell: EmbedCell, agent: &str, provider: &str, col_x: u32, row_y: u32) {
     let rx = col_x + 3;
     let ry = row_y + 2;
     let rw = COL_W - 6;
@@ -249,7 +258,9 @@ fn push_cell(
     // (a paint-server attribute, since a fill class would override it); all
     // other states combine their fill and stroke classes in one attribute.
     let dashed = cell.state.is_stale() || matches!(cell.state, CellState::NotRun);
-    s.push_str(&format!("<rect x=\"{rx}\" y=\"{ry}\" width=\"{rw}\" height=\"{rh}\" rx=\"5\""));
+    s.push_str(&format!(
+        "<rect x=\"{rx}\" y=\"{ry}\" width=\"{rw}\" height=\"{rh}\" rx=\"5\""
+    ));
     if key == "na" {
         s.push_str(" fill=\"url(#na-stripes)\" class=\"nab\"");
     } else {
@@ -314,7 +325,9 @@ fn push_footer(s: &mut String, input: &EmbedInput, rows: usize, width: u32) {
             .saturating_sub(x0 + left_w + 12 + MARGIN + 4)
             .min(width / 2);
         let (shown, truncated) = truncate_to_width(&host, FOOTER_FONT, avail);
-        if !shown.is_empty() {
+        // In very narrow matrices even the ellipsis may not fit; drop the
+        // host rather than overflow into the freshness summary.
+        if text_width_px(&shown, FOOTER_FONT) <= avail && !shown.is_empty() {
             let end_x = width - MARGIN - 4;
             s.push_str(&format!(
                 "<text x=\"{end_x}\" y=\"{}\" text-anchor=\"end\" font-size=\"{FOOTER_FONT}\" class=\"mfg\">",

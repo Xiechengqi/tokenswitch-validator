@@ -1,0 +1,44 @@
+{% extends "web/layout.html" %}
+{% block title %}环境{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">环境</h1>
+  <span class="page-sub">Environments · 一套 Router 及其 Client</span>
+</div>
+
+<div class="toolbar">
+  <a class="btn" href="/admin/environments/new">新建环境</a>
+  <a class="btn btn-ghost" href="/admin">← 仪表盘</a>
+</div>
+
+{% if envs.is_empty() %}
+<div class="empty">
+  还没有环境
+  <span class="empty-hint">先建一个测试环境：填 Router 地址、默认推理地址和 Key，再到目标里配置各供应商的接入点。</span>
+</div>
+{% else %}
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>名称</th><th>slug</th><th>Router</th><th>推理</th><th>公开</th><th>修订</th><th></th></tr></thead>
+    <tbody>
+      {% for e in envs %}
+      <tr>
+        <td><a href="/admin/environments/{{ e.id }}"><strong>{{ e.name }}</strong></a></td>
+        <td class="mono small">{{ e.slug }}</td>
+        <td class="mono small muted" style="max-width:220px;overflow-wrap:anywhere;">{% if e.router_url.is_empty() %}<span class="faint">未配置</span>{% else %}{{ e.router_url }}{% endif %}</td>
+        <td>{% if e.allow_inference %}<span class="badge st-running">允许</span>{% else %}<span class="badge st-error">只读</span>{% endif %}</td>
+        <td>{% if e.public %}<span class="badge st-pass">公开</span>{% else %}<span class="badge st-muted">未公开</span>{% endif %}</td>
+        <td class="mono small muted">r{{ e.revision }}</td>
+        <td class="nowrap">
+          <a class="btn btn-sm" href="/admin/environments/{{ e.id }}">编辑</a>
+          <form method="post" action="/admin/environments/{{ e.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除环境「{{ e.name }}」会级联删掉它的目标和全部结果。确定删除？">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

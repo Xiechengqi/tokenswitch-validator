@@ -1,5 +1,6 @@
 mod auth;
 mod db;
+mod embed;
 mod models;
 mod runner;
 mod seed;

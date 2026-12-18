@@ -219,10 +219,17 @@ fn assert_svg_ok(svg: &str) {
     assert!(!svg.contains("href"), "no external links or references");
     assert!(!svg.contains("@import"), "no CSS imports");
     // The only absolute URL in the document is the SVG namespace itself.
-    assert_eq!(svg.matches("http").count(), 1, "only xmlns may contain a URL");
+    assert_eq!(
+        svg.matches("http").count(),
+        1,
+        "only xmlns may contain a URL"
+    );
     // url() paints are allowed only as internal fragment references.
     for part in svg.split("url(").skip(1) {
-        assert!(part.starts_with('#'), "url() must reference in-document ids");
+        assert!(
+            part.starts_with('#'),
+            "url() must reference in-document ids"
+        );
     }
 }
 
@@ -241,7 +248,11 @@ fn exact_dimensions_match_layout_spec() {
     let svg = render_matrix(&input, Theme::Light);
     // width = 10 + 132 + 3*96 + 10 = 440
     // height = 10 + 30 + 28 + 3*24 + 18 + 10 = 168
-    assert!(svg.contains("width=\"440\" height=\"168\""), "got: {}", &svg[..200]);
+    assert!(
+        svg.contains("width=\"440\" height=\"168\""),
+        "got: {}",
+        &svg[..200]
+    );
     assert!(svg.contains("viewBox=\"0 0 440 168\""));
 }
 
@@ -335,7 +346,10 @@ fn regression_draws_corner_triangle() {
     let input = sample_input();
     let svg = render_matrix(&input, Theme::Light);
     assert!(svg.contains("class=\"rgt\""), "regression triangle missing");
-    assert!(svg.contains("regression"), "cell title should mention regression");
+    assert!(
+        svg.contains("regression"),
+        "cell title should mention regression"
+    );
 }
 
 #[test]
@@ -356,7 +370,10 @@ fn footer_shows_time_revision_freshness_and_host_without_path() {
 #[test]
 fn host_extraction_strips_scheme_path_and_userinfo() {
     assert_eq!(host_of("https://example.com/x/y"), "example.com");
-    assert_eq!(host_of("http://user:pw@example.com:8443/x"), "example.com:8443");
+    assert_eq!(
+        host_of("http://user:pw@example.com:8443/x"),
+        "example.com:8443"
+    );
     assert_eq!(host_of("example.com"), "example.com");
     assert_eq!(host_of("example.com/"), "example.com");
 }
@@ -394,9 +411,21 @@ fn etag_is_stable_and_sensitive() {
     let base = etag_for(12, Theme::Light, &["2026-12-17"]);
     assert_eq!(base, etag_for(12, Theme::Light, &["2026-12-17"]));
     assert!(base.starts_with("W/\"") && base.ends_with('"'));
-    assert_ne!(base, etag_for(13, Theme::Light, &["2026-12-17"]), "revision must matter");
-    assert_ne!(base, etag_for(12, Theme::Dark, &["2026-12-17"]), "theme must matter");
-    assert_ne!(base, etag_for(12, Theme::Light, &["2026-12-18"]), "day must matter");
+    assert_ne!(
+        base,
+        etag_for(13, Theme::Light, &["2026-12-17"]),
+        "revision must matter"
+    );
+    assert_ne!(
+        base,
+        etag_for(12, Theme::Dark, &["2026-12-17"]),
+        "theme must matter"
+    );
+    assert_ne!(
+        base,
+        etag_for(12, Theme::Light, &["2026-12-18"]),
+        "day must matter"
+    );
     // Concatenation ambiguity guard: ["ab","c"] must differ from ["a","bc"].
     assert_ne!(
         etag_for(1, Theme::Light, &["ab", "c"]),

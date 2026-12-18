@@ -504,6 +504,7 @@ dialog.confirm .btn { height: 44px; padding: 0 18px; }
 .grow { flex: 1; }
 .mt6 { margin-top: 6px; } .mt10 { margin-top: 10px; } .mt18 { margin-top: 18px; } .mt28 { margin-top: 28px; }
 .mb8 { margin-bottom: 8px; } .mb14 { margin-bottom: 14px; }
+.tac { text-align: center; }
 .grid2 { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .kv { display: grid; grid-template-columns: minmax(110px, auto) 1fr; gap: 5px 16px; font-size: 13px; }
 .kv dt { color: var(--muted-fg); margin: 0; }

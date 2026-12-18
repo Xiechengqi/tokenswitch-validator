@@ -78,11 +78,6 @@ fn known_icon(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Keys that are simple geometric placeholders rather than brand-derived art.
-pub(crate) fn is_placeholder(key: &str) -> bool {
-    matches!(key, "opencode" | "pi" | "grok")
-}
-
 /// Push the icon for `key` at position (`x`, `y`), scaled to `size` px
 /// (native grid is 16x16). Unknown keys render as a first-letter circle.
 pub(crate) fn push_icon(out: &mut String, key: &str, x: f64, y: f64, size: f64) {
@@ -141,7 +136,10 @@ mod unit_tests {
         ] {
             let mut s = String::new();
             push_icon(&mut s, key, 0.0, 0.0, 16.0);
-            assert!(!s.contains("circle cx=\"8\" cy=\"8\" r=\"7.5\""), "{key} should not fall back");
+            assert!(
+                !s.contains("circle cx=\"8\" cy=\"8\" r=\"7.5\""),
+                "{key} should not fall back"
+            );
         }
     }
 
@@ -158,14 +156,6 @@ mod unit_tests {
         let mut s = String::new();
         push_icon(&mut s, "", 0.0, 0.0, 16.0);
         assert!(s.contains(">?</text>"));
-    }
-
-    #[test]
-    fn placeholders_are_flagged() {
-        assert!(is_placeholder("opencode"));
-        assert!(is_placeholder("pi"));
-        assert!(is_placeholder("grok"));
-        assert!(!is_placeholder("devin"));
     }
 
     #[test]

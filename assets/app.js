@@ -120,6 +120,14 @@
     wireNav();
     wireConfirm();
 
+    /* toggle switches submit their enclosing form immediately */
+    document.querySelectorAll("[data-autosubmit]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        var form = input.closest("form");
+        if (form) form.submit();
+      });
+    });
+
     document.querySelectorAll("[data-theme-toggle]").forEach(function (btn) {
       btn.addEventListener("click", toggleTheme);
     });

@@ -1819,7 +1819,7 @@ D1–D3 原来是部署拓扑、运行用户和构建发布，v4 起不在本文
   - 内容：`seed.rs`：6 个 Agent 预设（附录 B）和 6 个供应商预设（§8.1），只在空库时写入。
   - 依赖：S1.4
   - 完成标准：`cargo check --tests` 通过；测试已写，覆盖空库写入和非空库不覆盖。
-- [ ] **S1.6 认证**
+- [x] **S1.6 认证** — 2026-12-18
   - 内容：
     - 密码用 argon2id 哈希。初始密码生成到 `data/admin-password`，首次登录强制改密。
     - 会话，Cookie 用 `__Host-tsv_session`。
@@ -1875,7 +1875,7 @@ D1–D3 原来是部署拓扑、运行用户和构建发布，v4 起不在本文
   - 内容：模板 `admin/matrix.html`、`partials/cell.html`；行头和列头、筛选标签、计数、环境切换。
   - 依赖：S1.7、S1.13
   - 完成标准：`cargo check` 通过。
-- [ ] **S1.15 SVG 渲染**
+- [x] **S1.15 SVG 渲染** — 2026-12-18
   - 内容：
     - `embed/{layout,text_width}.rs`；模板 `matrix.svg`、`badge.svg`、`error.svg`。
     - 覆盖 §10.3 的要求：中英文、深浅色、紧凑布局、卡片底、名字截断、XML 转义。
