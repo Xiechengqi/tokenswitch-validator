@@ -1459,6 +1459,16 @@ mod tests {
 
     // -- password storage in settings --
 
+    fn test_orchestrator() -> std::sync::Arc<crate::runner::orchestrator::Orchestrator> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::db::Db::open(&dir.path().join("orch.db")).expect("db");
+        std::sync::Arc::new(crate::runner::orchestrator::Orchestrator::new(
+            std::sync::Arc::new(db),
+            dir.path().to_path_buf(),
+            crate::runner::orchestrator::OrchestratorConfig::default(),
+        ))
+    }
+
     fn mem_db() -> crate::db::Db {
         crate::db::Db::open_memory().unwrap()
     }
@@ -1593,7 +1603,11 @@ mod tests {
     }
 
     fn test_state() -> Arc<AppState> {
-        AppState::new(mem_db(), test_config())
+        AppState::new(
+            mem_db(),
+            test_config(),
+            test_orchestrator(),
+        )
     }
 
     #[tokio::test]

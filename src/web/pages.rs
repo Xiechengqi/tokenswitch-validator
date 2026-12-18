@@ -588,6 +588,9 @@ pub(crate) async fn matrix(
 #[derive(Template)]
 #[template(path = "web/cell_drawer.html")]
 struct CellDrawer {
+    env_slug: String,
+    agent_key: String,
+    provider_key: String,
     title: String,
     state_class: String,
     state_label: String,
@@ -623,6 +626,9 @@ pub(crate) async fn cell_drawer(
         scenarios: Vec<(String, String, String, Option<i64>, String)>, // scenario, status, reason, duration_ms, detail
         history: Vec<CellStatus>,
     }
+    let env_slug_outer = env_slug.clone();
+    let agent_key_outer = agent_key.clone();
+    let provider_key_outer = provider_key.clone();
     let data = state
         .app
         .db(move |conn| {
@@ -768,6 +774,9 @@ pub(crate) async fn cell_drawer(
         .unwrap_or_default();
 
     let tpl = CellDrawer {
+        env_slug: env_slug_outer,
+        agent_key: agent_key_outer,
+        provider_key: provider_key_outer,
         title: format!("{} × {}", data.agent.name, data.provider.name),
         state_class,
         state_label,
@@ -1233,3 +1242,42 @@ pub(crate) async fn audits(State(state): State<WebState>) -> Result<Response, We
     Ok(render(&page)?.into_response())
 }
 
+
+/// POST trigger: enqueue a full three-scenario run for one cell (M2 wiring).
+pub(crate) async fn cell_run(
+    State(state): State<WebState>,
+    Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
+) -> Result<Response, WebError> {
+    let ids = state
+        .app
+        .db(move |conn| {
+            let env = store::get_environment_by_slug(conn, &env_slug)?
+                .ok_or_else(|| anyhow::anyhow!("no such environment"))?;
+            let agent = store::list_agents(conn)?
+                .into_iter()
+                .find(|a| a.key == agent_key)
+                .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
+            let provider = store::list_providers(conn)?
+                .into_iter()
+                .find(|p| p.key == provider_key)
+                .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
+            Ok((env.id, agent.id, provider.id))
+        })
+        .await
+        .map_err(|e| WebError::not_found(e.to_string()))?;
+    state
+        .app
+        .orchestrator
+        .enqueue(ids.0, ids.1, ids.2, crate::models::Scenario::ALL.to_vec())
+        .map_err(|e| WebError::internal(anyhow::anyhow!(e)))?;
+    let mut response = (
+        axum::http::StatusCode::OK,
+        [("HX-Trigger", "run-queued")],
+        "已加入队列",
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("HX-Refresh", axum::http::HeaderValue::from_static("true"));
+    Ok(response)
+}

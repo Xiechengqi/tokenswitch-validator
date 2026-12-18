@@ -73,10 +73,15 @@ pub struct AppState {
     pub started_at: i64,
     pub last_run_finished_at: RwLock<Option<i64>>,
     pub active_runs: RwLock<i64>,
+    pub orchestrator: Arc<runner::orchestrator::Orchestrator>,
 }
 
 impl AppState {
-    pub fn new(db: db::Db, config: Config) -> Arc<Self> {
+    pub fn new(
+        db: db::Db,
+        config: Config,
+        orchestrator: Arc<runner::orchestrator::Orchestrator>,
+    ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(256);
         Arc::new(AppState {
             db: Arc::new(db),
@@ -87,6 +92,7 @@ impl AppState {
             started_at: util::now_millis(),
             last_run_finished_at: RwLock::new(None),
             active_runs: RwLock::new(0),
+            orchestrator,
         })
     }
 
@@ -157,7 +163,15 @@ async fn main() -> Result<()> {
             );
         }
     }
-    let state = AppState::new(db, config.clone());
+    let orchestrator = Arc::new(runner::orchestrator::Orchestrator::new(
+        Arc::new(db::Db::open(&config.data_dir.join("validator.db"))?),
+        config.data_dir.clone(),
+        runner::orchestrator::OrchestratorConfig::default(),
+    ));
+    let state = AppState::new(db, config.clone(), orchestrator);
+
+    let cancel = runner::orchestrator::CancellationToken::new();
+    state.orchestrator.spawn_worker(cancel);
 
     let app = build_router(state);
     let addr: SocketAddr = config.listen.parse().context("listen address")?;

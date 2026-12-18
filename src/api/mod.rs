@@ -90,10 +90,9 @@ async fn public_rate_limit_mw(
     if let Ok(value) = HeaderValue::from_str(&decision.retry_after_secs.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -171,7 +170,10 @@ async fn public_matrix_json(
     Ok(response)
 }
 
-fn json_etag(environment: &crate::models::Environment, settings: &crate::models::Settings) -> String {
+fn json_etag(
+    environment: &crate::models::Environment,
+    settings: &crate::models::Settings,
+) -> String {
     // Revision is the primary invalidator. The day and staleness threshold are
     // mixed in because stale flags can flip even when no write occurred;
     // public_show_models changes the JSON shape without a revision bump in the
@@ -200,7 +202,10 @@ async fn public_status(State(state): State<ApiState>) -> Result<Response, ApiErr
         .app
         .db(|conn| {
             let environments = store::list_environments(conn)?;
-            let public_count = environments.iter().filter(|environment| environment.public).count();
+            let public_count = environments
+                .iter()
+                .filter(|environment| environment.public)
+                .count();
             let latest: Option<i64> =
                 conn.query_row("SELECT MAX(finished_at) FROM runs", [], |row| row.get(0))?;
             Ok((environments.len() as i64, public_count as i64, latest))
@@ -224,10 +229,9 @@ async fn public_status(State(state): State<ApiState>) -> Result<Response, ApiErr
         "started_at": state.app.started_at,
     }))
     .into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     insert_public_cors_and_safety(&mut response);
     Ok(response)
 }
@@ -386,23 +390,23 @@ async fn public_index(State(state): State<ApiState>) -> Result<Response, ApiErro
                 })
                 .or_else(|| public_environments.first().copied());
 
-            let public_base_url = if settings.public_base_url.trim().is_empty() {
-                state_config_base_url_placeholder()
-            } else {
-                settings.public_base_url.trim().to_string()
-            };
-            Ok::<_, anyhow::Error>((selected.map(|environment| environment.slug.clone()), public_base_url))
+            let stored_public_base_url = store::get_setting(conn, "public_base_url")?
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            Ok::<_, anyhow::Error>((
+                selected.map(|environment| environment.slug.clone()),
+                stored_public_base_url,
+            ))
         })
         .await?;
 
     let (selected_slug, settings_base_url) = data;
-    let base_url = if settings_base_url == state_config_base_url_placeholder() {
-        state.app.config.public_base_url.trim().to_string()
-    } else {
-        settings_base_url
-    };
+    let base_url =
+        settings_base_url.unwrap_or_else(|| state.app.config.public_base_url.trim().to_string());
     let landing = LandingData {
-        env_slug: selected_slug.clone().unwrap_or_else(|| DEFAULT_ENV_SLUG.to_string()),
+        env_slug: selected_slug
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ENV_SLUG.to_string()),
         has_public_env: selected_slug.is_some(),
         public_base_url: base_url,
     };
@@ -412,10 +416,9 @@ async fn public_index(State(state): State<ApiState>) -> Result<Response, ApiErro
         .render()
         .map_err(|error| ApiError::Internal(error.into()))?;
     let mut response = Html(html).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(HTML_CSP),
@@ -428,17 +431,10 @@ async fn public_index(State(state): State<ApiState>) -> Result<Response, ApiErro
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    response.headers_mut().insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     Ok(response)
-}
-
-/// Marker used only inside the database closure because `state` cannot be
-/// borrowed for a fallback there without complicating the closure lifetime.
-fn state_config_base_url_placeholder() -> String {
-    "\u{0}use-config-public-base-url".to_string()
 }
 
 fn landing_template(data: &LandingData) -> PublicIndexTemplate {
@@ -456,9 +452,8 @@ fn landing_template(data: &LandingData) -> PublicIndexTemplate {
     let status_url = absolute_or_relative(&data.public_base_url, &status_path);
     let landing_url = absolute_or_relative(&data.public_base_url, "/");
 
-    let markdown_snippet = format!(
-        "[![TokenSwitch compatibility matrix]({matrix_url})]({landing_url})"
-    );
+    let markdown_snippet =
+        format!("[![TokenSwitch compatibility matrix]({matrix_url})]({landing_url})");
     let img_snippet = format!(
         "<a href=\"{landing_url}\">\n  <img src=\"{matrix_url}\" alt=\"TokenSwitch compatibility matrix\">\n</a>"
     );
@@ -473,9 +468,9 @@ fn landing_template(data: &LandingData) -> PublicIndexTemplate {
             data.public_base_url.clone()
         },
         env_slug: slug.clone(),
-        matrix_src: matrix_path,
-        matrix_light_src: matrix_light_path,
-        matrix_dark_src: matrix_dark_path,
+        matrix_src: matrix_url,
+        matrix_light_src: matrix_light_url,
+        matrix_dark_src: matrix_dark_url,
         json_url,
         status_url,
         markdown_snippet,
@@ -572,11 +567,9 @@ impl From<anyhow::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
-            ApiError::NotFound => (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "not_found" })),
-            )
-                .into_response(),
+            ApiError::NotFound => {
+                (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+            }
             ApiError::Internal(error) => {
                 tracing::error!(error = %error, "public api handler failed");
                 (
@@ -612,7 +605,10 @@ mod tests {
     #[test]
     fn etag_matching_supports_lists_wildcard_and_weak_comparison() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"abc\", \"def\""));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"abc\", \"def\""),
+        );
         assert!(etag_matches(&headers, "\"abc\""));
         assert!(etag_matches(&headers, "W/\"def\""));
         assert!(!etag_matches(&headers, "\"xyz\""));
@@ -623,6 +619,9 @@ mod tests {
     #[test]
     fn absolute_examples_fall_back_to_relative_paths() {
         assert_eq!(absolute_or_relative("", "/x"), "/x");
-        assert_eq!(absolute_or_relative("https://example.test/", "/x"), "https://example.test/x");
+        assert_eq!(
+            absolute_or_relative("https://example.test/", "/x"),
+            "https://example.test/x"
+        );
     }
 }

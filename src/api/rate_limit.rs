@@ -62,7 +62,7 @@ impl PublicRateLimiter {
     /// requests are not appended: doing so would make a burst self-penalizing
     /// for a full extra window.
     pub fn check_and_record(&mut self, ip: IpAddr, now_millis: i64) -> RateLimitDecision {
-        self.sweep_if_due();
+        self.sweep_if_due(now_millis);
         prune(self.per_ip.entry(ip).or_default(), now_millis);
         let queue = self
             .per_ip
@@ -79,15 +79,14 @@ impl PublicRateLimiter {
         RateLimitDecision::allow()
     }
 
-    fn sweep_if_due(&mut self) {
+    fn sweep_if_due(&mut self, now_millis: i64) {
         self.checks_since_sweep += 1;
         if self.checks_since_sweep < SWEEP_EVERY_CHECKS {
             return;
         }
         self.checks_since_sweep = 0;
-        let now = current_unix_millis();
         self.per_ip.retain(|_, queue| {
-            prune(queue, now);
+            prune(queue, now_millis);
             !queue.is_empty()
         });
     }
@@ -107,13 +106,6 @@ fn prune(queue: &mut VecDeque<i64>, now_millis: i64) {
             break;
         }
     }
-}
-
-fn current_unix_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

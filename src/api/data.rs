@@ -1,9 +1,10 @@
 //! Database-to-public-view assembly for the public API.
 //!
 //! The SQL readers in this file intentionally select only the columns needed
-//! by `matrix::build_matrix_snapshot`. Sensitive target columns (`base_url`,
-//! `api_key`, `share_id`, notes) and evidence columns (commands, output
-//! excerpts, artifact paths) are not read into the request path at all.
+//! by `matrix::build_matrix_snapshot`. Sensitive evidence columns (commands,
+//! output excerpts, artifact paths) are not read into the request path at all,
+//! and none of the target secret values that availability checks must inspect
+//! are copied into either public output type.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -45,7 +46,20 @@ pub(crate) async fn load_public_matrix_bundle(
                 Some(environment) if environment.public => environment,
                 _ => return Ok(None),
             };
-            let settings = store::load_settings(conn)?;
+            let mut settings = store::load_settings(conn)?;
+            // `Settings::default()` contains the production host. Treat an
+            // absent/blank stored value as unset so the CLI-configured public
+            // base URL can be used by the caller instead; §5 says the setting's
+            // initial value comes from TSV_PUBLIC_BASE_URL.
+            let stored_public_base_url = store::get_setting(conn, "public_base_url")?;
+            if stored_public_base_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                settings.public_base_url.clear();
+            }
             let agents = store::list_agents(conn)?;
             let providers = store::list_providers(conn)?;
             let targets = store::list_targets_for_environment(conn, environment.id)?;
@@ -128,7 +142,8 @@ pub(crate) fn embed_input(
                             if let Some(result) = cell.result.as_ref() {
                                 let tested_at = result.tested_at();
                                 latest_evidence_at = Some(
-                                    latest_evidence_at.map_or(tested_at, |current: i64| current.max(tested_at)),
+                                    latest_evidence_at
+                                        .map_or(tested_at, |current: i64| current.max(tested_at)),
                                 );
                             }
                         }

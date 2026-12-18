@@ -63,6 +63,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/cells/{env}/{agent}/{provider}",
             get(pages::cell_drawer),
         )
+        .route(
+            "/admin/cells/{env}/{agent}/{provider}/run",
+            post(pages::cell_run),
+        )
         .route("/admin/runs", get(pages::runs))
         .route("/admin/runs/{id}", get(pages::run_detail))
         .route("/admin/audits", get(pages::audits))
@@ -574,7 +578,15 @@ mod tests {
             trusted_proxies: String::new(),
             client_ip_header: String::new(),
         };
-        let state = AppState::new(db, config);
+        let orch_dir = tempfile::tempdir().expect("orch tempdir");
+        let orch_db = crate::db::Db::open(&orch_dir.path().join("orch.db")).expect("orch db");
+        let orchestrator = std::sync::Arc::new(crate::runner::orchestrator::Orchestrator::new(
+            std::sync::Arc::new(orch_db),
+            orch_dir.path().to_path_buf(),
+            crate::runner::orchestrator::OrchestratorConfig::default(),
+        ));
+        std::mem::forget(orch_dir);
+        let state = AppState::new(db, config, orchestrator);
         let router = router(state.clone());
         Harness {
             router,

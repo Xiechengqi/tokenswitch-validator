@@ -45,5 +45,8 @@
 {% endif %}
 
 <div class="form-actions mt18">
-  <span class="small faint">重新运行、复制诊断信息和回执导出在 M2 里程碑接入。</span>
+  <button type="button" class="btn"
+          hx-post="/admin/cells/{{ env_slug }}/{{ agent_key }}/{{ provider_key }}/run"
+          hx-swap="none">重新运行</button>
+  <span class="small faint">复制诊断信息和回执导出在后续里程碑接入。</span>
 </div>
