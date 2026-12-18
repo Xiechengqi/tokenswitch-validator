@@ -245,17 +245,45 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
 /// browsers always send it on cross-site form POSTs, and the SameSite=Strict
 /// session cookie never leaves the origin anyway, so a headerless POST can
 /// only come from a non-browser client. A present-but-mismatched Origin fails
-/// closed. When no public base URL is configured the check is skipped.
+/// closed. When no public base URL is configured the Origin authority is
+/// compared against the request's Host header instead.
 pub(crate) fn origin_check_passed(headers: &HeaderMap, public_base_url: &str) -> bool {
-    if public_base_url.trim().is_empty() {
-        return true;
-    }
     match headers.get(header::ORIGIN) {
         None => true,
         Some(v) => match v.to_str() {
-            Ok(origin) => auth::origin_allowed(origin, public_base_url),
+            Ok(origin) => {
+                if public_base_url.trim().is_empty() {
+                    // Unconfigured fallback: the browser derives both the Origin
+                    // and the Host header from the same URL, so their authority
+                    // must match on a same-site form POST. This keeps CSRF
+                    // protection active without requiring configuration.
+                    match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+                        Some(host) => origin_matches_host(origin, host),
+                        None => false,
+                    }
+                } else {
+                    auth::origin_allowed(origin, public_base_url)
+                }
+            }
             Err(_) => false,
         },
+    }
+}
+
+/// Compare the authority of an Origin header value with a Host header value.
+/// Both are browser-derived from the same URL, so a case-insensitive exact
+/// authority match is the correct strictness.
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let parsed = url::Url::parse(origin);
+    match parsed {
+        Ok(u) => {
+            let authority = match u.port() {
+                Some(port) => format!("{}:{}", u.host_str().unwrap_or(""), port),
+                None => u.host_str().unwrap_or("").to_string(),
+            };
+            !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim())
+        }
+        Err(_) => false,
     }
 }
 
@@ -547,6 +575,34 @@ pub(crate) async fn sse_events(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn origin_host_fallback_unconfigured() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
+        headers.insert(header::HOST, "100.117.184.61:8790".parse().unwrap());
+        assert!(origin_check_passed(&headers, ""));
+
+        // Cross-origin attack: Origin does not match Host.
+        headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
+        assert!(!origin_check_passed(&headers, ""));
+
+        // Missing Host with empty config fails closed when Origin present.
+        let mut bare = HeaderMap::new();
+        bare.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
+        assert!(!origin_check_passed(&bare, ""));
+
+        // Missing Origin still passes (non-browser client).
+        let empty = HeaderMap::new();
+        assert!(origin_check_passed(&empty, ""));
+    }
+
+    #[test]
+    fn origin_host_fallback_case_and_port() {
+        assert!(origin_matches_host("http://EXAMPLE.com:8790", "example.com:8790"));
+        assert!(!origin_matches_host("http://example.com:8790", "example.com:9999"));
+        assert!(!origin_matches_host("not a url", "example.com"));
+    }
+
     use super::*;
     use crate::db::Db;
     use crate::{seed, Config};

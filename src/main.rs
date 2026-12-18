@@ -30,13 +30,15 @@ use tracing::info;
 )]
 pub struct Config {
     /// HTTP listen address
-    #[arg(long, env = "TSV_LISTEN", default_value = "127.0.0.1:8790")]
+    #[arg(long, env = "TSV_LISTEN", default_value = "0.0.0.0:8790")]
     pub listen: String,
     /// Data directory
     #[arg(long, env = "TSV_DATA_DIR", default_value = "./data")]
     pub data_dir: PathBuf,
-    /// Public base URL of this service, e.g. https://validator.tokenswitch.org
-    #[arg(long, env = "TSV_PUBLIC_BASE_URL")]
+    /// Public base URL of this service, e.g. https://validator.tokenswitch.org.
+    /// Optional: when empty, embed URLs and the CSRF origin check derive the
+    /// service identity from each request's Host header instead.
+    #[arg(long, env = "TSV_PUBLIC_BASE_URL", default_value = "")]
     pub public_base_url: String,
     /// Trusted proxy IPs or CIDRs, comma separated
     #[arg(long, env = "TSV_TRUSTED_PROXIES", default_value = "")]
@@ -140,9 +142,6 @@ async fn main() -> Result<()> {
         )
         .init();
     let config = Config::parse();
-    if config.public_base_url.trim().is_empty() {
-        anyhow::bail!("--public-base-url / TSV_PUBLIC_BASE_URL is required");
-    }
     std::fs::create_dir_all(&config.data_dir)?;
     let db = db::Db::open(&config.data_dir.join("validator.db"))?;
     db.with(|c| seed::seed_if_empty(c, util::now_millis()))?;

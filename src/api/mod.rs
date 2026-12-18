@@ -366,7 +366,7 @@ struct LandingData {
     public_base_url: String,
 }
 
-async fn public_index(State(state): State<ApiState>) -> Result<Response, ApiError> {
+async fn public_index(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let data = state
         .app
         .db(|conn| {
@@ -401,8 +401,11 @@ async fn public_index(State(state): State<ApiState>) -> Result<Response, ApiErro
         .await?;
 
     let (selected_slug, settings_base_url) = data;
-    let base_url =
+    let mut base_url =
         settings_base_url.unwrap_or_else(|| state.app.config.public_base_url.trim().to_string());
+    if base_url.is_empty() {
+        base_url = host_derived_base(&headers);
+    }
     let landing = LandingData {
         env_slug: selected_slug
             .clone()
@@ -478,6 +481,27 @@ fn landing_template(data: &LandingData) -> PublicIndexTemplate {
         iframe_snippet,
         has_public_env: data.has_public_env,
     }
+}
+
+/// Derive an absolute base URL from the request when nothing is configured:
+/// the visitor reached the landing page through this very host, so snippets
+/// copied from it are correct for the same audience. `x-forwarded-proto`
+/// carries the public scheme through a TLS-terminating proxy.
+fn host_derived_base(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if host.is_empty() || host.len() > 255 || host.bytes().any(|b| b < 0x21 || b == b'/') {
+        return String::new();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let scheme = if proto.eq_ignore_ascii_case("https") { "https" } else { "http" };
+    format!("{scheme}://{host}")
 }
 
 fn absolute_or_relative(base_url: &str, path: &str) -> String {

@@ -1543,9 +1543,9 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 
 | 命令行 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--listen` | `TSV_LISTEN` | `127.0.0.1:8790` | HTTP 监听地址 |
+| `--listen` | `TSV_LISTEN` | `0.0.0.0:8790` | HTTP 监听地址 |
 | `--data-dir` | `TSV_DATA_DIR` | `./data` | 数据目录（§4.5） |
-| `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 无，必填 | 对外地址，比如 `https://validator.tokenswitch.org`；也是设置项 `public_base_url` 的初值（§5） |
+| `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 空 | 对外地址，比如 `https://validator.tokenswitch.org`；也是设置项 `public_base_url` 的初值（§5）。可缺省：未配置时嵌入链接按请求 Host 推导、CSRF 回退为 Origin 与 Host 权威部分比对 |
 | `--trusted-proxies` | `TSV_TRUSTED_PROXIES` | 空 | 可信代理的 IP 或网段，逗号分隔。为空时只用 TCP 对端地址 |
 | `--client-ip-header` | `TSV_CLIENT_IP_HEADER` | 空 | 对端属于可信代理时，从哪个请求头取客户端 IP，比如 `X-Forwarded-For` |
 | — | `TSV_ADMIN_PASSWORD` | 空 | 初始管理员密码；不设就在首次启动时生成到 `data/admin-password` |
