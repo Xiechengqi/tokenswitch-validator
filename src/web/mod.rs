@@ -196,8 +196,12 @@ async fn admin_auth_mw(
 
 /// Admin response headers. No cross-origin or embedding restriction is
 /// applied: the panel may be framed, proxied and reached through any number
-/// of names at once. `unsafe-inline` is granted to styles only: htmx is
-/// configured with `allowEval: false` and no inline scripts exist.
+/// of names at once. `nosniff` is deliberately absent too: when a proxy or
+/// tunnel strips Content-Type, the browser may still sniff `<!DOCTYPE` and
+/// render instead of falling back to plaintext — all responses are
+/// server-generated, so MIME-confusion hardening buys nothing here.
+/// `unsafe-inline` is granted to styles only: htmx is configured with
+/// `allowEval: false` and no inline scripts exist.
 async fn security_headers_mw(State(_state): State<WebState>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -207,10 +211,6 @@ async fn security_headers_mw(State(_state): State<WebState>, request: Request, n
          font-src 'self'; script-src 'self'; connect-src 'self'"
             .parse()
             .expect("static CSP header is valid"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        "nosniff".parse().expect("static header is valid"),
     );
     headers.insert(
         header::REFERRER_POLICY,
