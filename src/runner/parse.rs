@@ -1374,6 +1374,19 @@ mod tests {
     }
 
     #[test]
+    fn claude_stream_json_result_text_is_fallback_answer() {
+        let stdout = concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"592245","usage":{"input_tokens":7,"output_tokens":3}}"#,
+            "\n"
+        );
+        let parsed = parse_claude_stream_json(stdout);
+        assert_eq!(parsed.assistant_text, "592245");
+        assert_eq!(parsed.assistant_messages, vec!["592245"]);
+        assert!(parsed.has_terminal_event);
+        assert_eq!(parsed.usage.unwrap().output_tokens, Some(3));
+    }
+
+    #[test]
     fn codex_jsonl_normal_message_tool_and_usage() {
         let stdout = concat!(
             r#"{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}"#,
@@ -1502,6 +1515,57 @@ mod tests {
         assert_eq!(parsed.assistant_text, "592245");
         assert!(parsed.has_terminal_event);
         assert_eq!(parsed.usage.unwrap().input_tokens, Some(7));
+    }
+
+    #[test]
+    fn generic_json_pi_tool_lifecycle_dedupes_and_skips_tool_output() {
+        let stdout = concat!(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolcall","id":"call_1","toolName":"read","args":{"path":"validator-secret.txt"}}]}}"#,
+            "\n",
+            r#"{"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"validator-secret.txt"}}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","result":{"content":[{"type":"text","text":"SHOULD-NOT-APPEAR"}]},"isError":false}"#,
+            "\n",
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"DONE"}]}}"#,
+            "\n",
+            r#"{"type":"agent_settled","aborted":false}"#,
+            "\n"
+        );
+        let parsed = parse_generic_json(stdout);
+        assert_eq!(parsed.assistant_text, "DONE");
+        assert!(!parsed.assistant_text.contains("SHOULD-NOT-APPEAR"));
+        assert_eq!(parsed.tool_calls, 1);
+        assert_eq!(parsed.tool_results, 1);
+        assert!(parsed.has_terminal_event);
+    }
+
+    #[test]
+    fn generic_json_pi_stream_fallback_prefers_text_end_over_deltas() {
+        let stdout = concat!(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"OBSIDIAN-"}}"#,
+            "\n",
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"4"}}"#,
+            "\n",
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"OBSIDIAN-47"}}"#,
+            "\n",
+            r#"{"type":"agent_settled","aborted":false}"#,
+            "\n"
+        );
+        let parsed = parse_generic_json(stdout);
+        assert_eq!(parsed.assistant_text, "OBSIDIAN-47");
+        assert!(parsed.has_terminal_event);
+    }
+
+    #[test]
+    fn generic_json_error_event_is_diagnostic_not_answer() {
+        let stdout = concat!(
+            r#"{"type":"error","error":{"name":"APIError","data":{"message":"Rate limit exceeded","statusCode":429}}}"#,
+            "\n"
+        );
+        let parsed = parse_generic_json(stdout);
+        assert_eq!(parsed.errors, vec!["Rate limit exceeded"]);
+        assert!(parsed.assistant_text.is_empty());
+        assert!(parsed.has_terminal_event);
     }
 
     #[test]

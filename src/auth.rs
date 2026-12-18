@@ -722,11 +722,14 @@ mod tests {
     #[test]
     fn totp_now_is_six_digits() {
         let secret = generate_totp_secret();
-        let code = totp_now(&secret, 1_700_000_000);
+        // 1_699_999_980 is exactly 30 * 56666666, i.e. the start of a step,
+        // so +29 seconds stays inside the same step.
+        let aligned = 1_699_999_980u64;
+        let code = totp_now(&secret, aligned);
         assert_eq!(code.len(), 6);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
-        // Same step -> same code; next step -> (almost always) different.
-        assert_eq!(code, totp_now(&secret, 1_700_000_000 + 29));
+        assert_eq!(code, totp_now(&secret, aligned + 29));
+        assert_eq!(code, totp_now(&secret, aligned));
     }
 
     #[test]
@@ -840,10 +843,10 @@ mod tests {
             t.record_failure(ip(1), 1_000 + i * 10);
         }
         assert!(t.is_blocked(ip(1), 1_040));
-        // Oldest failure was at t=1000, so at t=1061 it has aged out and the
-        // count drops to 4: attempts allowed again.
-        assert!(t.is_blocked(ip(1), 1_060));
-        assert!(!t.is_blocked(ip(1), 1_061));
+        // A failure at time T stops counting at T+60, so at t=1059 the oldest
+        // failure (t=1000) still counts and at t=1060 the count drops to 4.
+        assert!(t.is_blocked(ip(1), 1_059));
+        assert!(!t.is_blocked(ip(1), 1_060));
     }
 
     #[test]
@@ -852,10 +855,11 @@ mod tests {
         for i in 0..6 {
             t.record_failure(ip(1), 1_000 + i);
         }
-        // Two failures must expire before the count drops below 5: still
-        // blocked 1s after the oldest aged out.
-        assert!(t.is_blocked(ip(1), 1_061));
-        assert!(!t.is_blocked(ip(1), 1_062));
+        // The failure at t=1000 expires at t=1060 leaving 5 in the window
+        // (still blocked); the one at t=1001 expires at t=1061 dropping the
+        // count to 4 (allowed again).
+        assert!(t.is_blocked(ip(1), 1_060));
+        assert!(!t.is_blocked(ip(1), 1_061));
     }
 
     #[test]
@@ -917,8 +921,12 @@ mod tests {
         for _ in 0..3 {
             t.record_failure(ip(1), 1_000);
         }
+        // Per-IP entries age out after 60s; the global window is 15 minutes,
+        // so global records are still retained at this point.
         t.prune(1_000 + 61);
         assert!(t.per_ip.is_empty());
+        assert_eq!(t.global_failures.len(), 3);
+        t.prune(1_000 + GLOBAL_WINDOW_SECS + 1);
         assert!(t.global_failures.is_empty());
     }
 
