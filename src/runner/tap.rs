@@ -349,4 +349,92 @@ mod tests {
         assert_eq!(token.len(), 32);
         tap.clear().await;
     }
+
+    #[tokio::test]
+    async fn end_to_end_forward_and_record() {
+        // Fake upstream: returns an SSE stream with a chat-style [DONE].
+        async fn sse_handler() -> Response {
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .header("x-tokenswitch-request-id", "req-test-1")
+                .body(Body::from(
+                    "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+                ))
+                .unwrap()
+        }
+        let upstream = Router::new().route("/v1/chat/completions", axum::routing::post(sse_handler));
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream).await;
+        });
+
+        let db = Arc::new(crate::db::Db::open_memory().unwrap());
+        // scenario_results row needs cell_results + parents for the FK chain.
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO environments (slug, name, created_at, updated_at) VALUES ('e', 'e', 0, 0);
+                 INSERT INTO agents (key, name, client_family, protocol, binary_path, args_template, output_format, created_at, updated_at)
+                   VALUES ('a', 'a', 'cf', 'chat', '/bin/true', '', 'text', 0, 0);
+                 INSERT INTO providers (key, name, created_at, updated_at) VALUES ('p', 'p', 0, 0);
+                 INSERT INTO targets (provider_id, environment_id, updated_at) VALUES (1, 1, 0);
+                 INSERT INTO runs (environment_id, scope, scenarios, trigger, status, created_at) VALUES (1, '', '', 'manual', 'running', 0);
+                 INSERT INTO cell_results (run_id, environment_id, agent_id, provider_id, status, created_at)
+                   VALUES (1, 1, 1, 1, 'running', 0);
+                 INSERT INTO scenario_results (cell_result_id, scenario, status, created_at) VALUES (1, 'basic', 'running', 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (tap, _handle) = Tap::start(db.clone()).await.unwrap();
+        let token = tap
+            .register(TapTarget {
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                protocol: "chat".into(),
+                scenario_result_id: 1,
+                turn: 1,
+                secrets: vec![],
+            })
+            .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/{token}/v1/chat/completions", tap.port()))
+            .header("authorization", "Bearer ccsk_test")
+            .json(&serde_json::json!({"model": "m", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("[DONE]"));
+
+        // The insert happens in spawn_blocking; give it a moment.
+        for _ in 0..50 {
+            let count: i64 = db
+                .with(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM http_exchanges", [], |r| r.get(0))?))
+                .unwrap();
+            if count == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (path, status, stream_done, req_id, sse): (String, i64, i64, String, String) = db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT path, status, stream_completed, request_id, sse_events FROM http_exchanges WHERE scenario_result_id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(status, 200);
+        assert_eq!(stream_done, 1);
+        assert_eq!(req_id, "req-test-1");
+        assert!(sse.contains("data") || sse.contains("{"));
+    }
+
 }

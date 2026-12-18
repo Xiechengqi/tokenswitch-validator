@@ -352,10 +352,7 @@ async fn probe_endpoint_inner(
 
     let mut request = client
         .post(&url)
-        .header(
-            "authorization",
-            format!("Bearer {}", target.api_key.trim()),
-        )
+        .header("authorization", format!("Bearer {}", target.api_key.trim()))
         .header("content-type", "application/json")
         .header("accept", "text/event-stream");
     if endpoint.protocol == Protocol::Messages {
@@ -378,10 +375,7 @@ async fn probe_endpoint_inner(
         Err(_) => {
             result.duration_ms = Some(started.elapsed().as_millis() as i64);
             result.reason_code = "timeout".to_string();
-            result.detail = format!(
-                "no response within {}s",
-                config.total_timeout.as_secs()
-            );
+            result.detail = format!("no response within {}s", config.total_timeout.as_secs());
             return result;
         }
     };
@@ -510,9 +504,7 @@ impl StreamCapture {
     }
 
     fn excerpt_trimmed(&self) -> String {
-        String::from_utf8_lossy(&self.excerpt)
-            .trim()
-            .to_string()
+        String::from_utf8_lossy(&self.excerpt).trim().to_string()
     }
 }
 
@@ -573,13 +565,11 @@ fn evaluate_stream(protocol: Protocol, capture: &StreamCapture, result: &mut Pro
         if capture.bytes_seen == 0 {
             result.status = ProbeStatus::Error;
             result.reason_code = "timeout".to_string();
-            result.detail =
-                "response headers received, but no body bytes ever arrived".to_string();
+            result.detail = "response headers received, but no body bytes ever arrived".to_string();
         } else {
             result.status = ProbeStatus::Fail;
             result.reason_code = "stream_unterminated".to_string();
-            result.detail =
-                "stream started but no termination event arrived in time".to_string();
+            result.detail = "stream started but no termination event arrived in time".to_string();
         }
         return;
     }
@@ -657,12 +647,9 @@ fn evaluate_payload_chunks(
     capture: &StreamCapture,
     result: &mut ProbeResult,
 ) {
-    let has_candidates = chunks.iter().any(|chunk| {
-        chunk
-            .get("candidates")
-            .and_then(|c| c.as_array())
-            .is_some()
-    });
+    let has_candidates = chunks
+        .iter()
+        .any(|chunk| chunk.get("candidates").and_then(|c| c.as_array()).is_some());
     let finish = chunks.iter().any(|chunk| chunk_has_finish_reason(chunk));
     if !has_candidates {
         result.status = ProbeStatus::Fail;
@@ -720,10 +707,7 @@ fn classify_non_stream_body(protocol: Protocol, body: &str) -> NonStreamBody {
         }
         return NonStreamBody::Malformed;
     }
-    let object_type = value
-        .get("object")
-        .and_then(|o| o.as_str())
-        .unwrap_or("");
+    let object_type = value.get("object").and_then(|o| o.as_str()).unwrap_or("");
     let is_plain_reply = match protocol {
         Protocol::Messages => value.get("type").and_then(|t| t.as_str()) == Some("message"),
         Protocol::Responses => {
@@ -975,8 +959,7 @@ fn has_valid_structure(protocol: Protocol, events: &[SseEvent]) -> bool {
             }
             event_json(event)
                 .map(|json| {
-                    json.get("object").and_then(|o| o.as_str())
-                        == Some("chat.completion.chunk")
+                    json.get("object").and_then(|o| o.as_str()) == Some("chat.completion.chunk")
                         || json.get("choices").and_then(|c| c.as_array()).is_some()
                 })
                 .unwrap_or(false)
@@ -1031,8 +1014,7 @@ fn stream_error(protocol: Protocol, capture: &StreamCapture) -> Option<(String, 
     }
     // Some backends answer 200 + plain JSON error without any SSE framing.
     if capture.events.is_empty() {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&capture.excerpt_trimmed())
-        {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&capture.excerpt_trimmed()) {
             if let Some(error) = value.get("error") {
                 let kind = error
                     .get("type")
@@ -1375,7 +1357,12 @@ mod tests {
         let report = run_probe(&target(&server, Protocol::Messages)).await;
         let result = &report.results[0];
 
-        assert_eq!(result.status, ProbeStatus::Pass, "detail: {}", result.detail);
+        assert_eq!(
+            result.status,
+            ProbeStatus::Pass,
+            "detail: {}",
+            result.detail
+        );
         assert_eq!(result.reason_code, "ok");
         assert!(result.stream_completed);
         assert_eq!(result.http_status, Some(200));
@@ -1403,7 +1390,11 @@ mod tests {
     #[tokio::test]
     async fn messages_missing_message_stop_is_unterminated() {
         let stream = MESSAGES_STREAM.replace(
-            concat!("event: message_stop\n", "data: {\"type\":\"message_stop\"}\n", "\n"),
+            concat!(
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n",
+                "\n"
+            ),
             "",
         );
         let server = MockServer::start(vec![Step::Write(sse_response(&stream))]).await;
@@ -1455,7 +1446,12 @@ mod tests {
         let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
 
-        assert_eq!(result.status, ProbeStatus::Pass, "detail: {}", result.detail);
+        assert_eq!(
+            result.status,
+            ProbeStatus::Pass,
+            "detail: {}",
+            result.detail
+        );
         assert!(result.stream_completed);
 
         let captured = server.captured().await;
@@ -1488,8 +1484,7 @@ mod tests {
     #[tokio::test]
     async fn chat_non_streaming_json_reply_is_not_event_stream() {
         let body = "{\"id\":\"c\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}";
-        let server =
-            MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
+        let server = MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
         let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "not_event_stream");
@@ -1572,8 +1567,7 @@ mod tests {
             "[{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]}}]},",
             "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}]}]"
         );
-        let server =
-            MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
+        let server = MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
         let report = run_probe(&target(&server, Protocol::GenerateContent)).await;
         assert_eq!(
             report.results[0].status,
@@ -1593,7 +1587,11 @@ mod tests {
             ("403 Forbidden", ProbeStatus::Error, "auth"),
             ("402 Payment Required", ProbeStatus::Error, "billing"),
             ("429 Too Many Requests", ProbeStatus::Error, "rate_limited"),
-            ("503 Service Unavailable", ProbeStatus::Error, "upstream_unavailable"),
+            (
+                "503 Service Unavailable",
+                ProbeStatus::Error,
+                "upstream_unavailable",
+            ),
             ("529 Unknown", ProbeStatus::Error, "upstream_unavailable"),
             ("400 Bad Request", ProbeStatus::Fail, "http_400"),
             ("404 Not Found", ProbeStatus::Fail, "http_404"),
@@ -1653,7 +1651,8 @@ mod tests {
         // trickle the first part, then stall
         let split = response.len() / 2;
         let rest = response.split_off(split);
-        let server = MockServer::start(vec![Step::Write(response), Step::Write(rest), Step::Stall]).await;
+        let server =
+            MockServer::start(vec![Step::Write(response), Step::Write(rest), Step::Stall]).await;
         let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
         assert_eq!(result.status, ProbeStatus::Fail);
@@ -1663,8 +1662,9 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_stream_without_any_bytes_is_timeout() {
-        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
-            .to_string();
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                .to_string();
         let server = MockServer::start(vec![Step::Write(head), Step::Stall]).await;
         let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
@@ -1711,10 +1711,10 @@ mod tests {
 
     #[tokio::test]
     async fn missing_key_or_base_url_fail_fast_without_http() {
-        let server =
-            MockServer::start(vec![Step::Write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
-                .to_string())])
-            .await;
+        let server = MockServer::start(vec![Step::Write(
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_string(),
+        )])
+        .await;
         let make_target = target;
         let mut target = make_target(&server, Protocol::Chat);
         target.api_key = String::new();
