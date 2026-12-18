@@ -952,7 +952,7 @@ impl<T> PublicScenarioMap<T> {
             Scenario::Tool => &mut self.tool,
             Scenario::MultiTurn => &mut self.multi_turn,
         };
-        std::mem::replace(slot, Some(value))
+        slot.replace(value)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1556,6 +1556,13 @@ mod tests {
             )]),
             CellStatus::Error
         );
+        assert_eq!(
+            aggregate_cell_status(&[
+                outcome(Scenario::Basic, StepStatus::Pass, "ok", 1),
+                outcome(Scenario::Tool, StepStatus::Cancelled, "cancelled", 1),
+            ]),
+            CellStatus::Cancelled
+        );
 
         assert_eq!(
             build_cell_summary(&[outcome(
@@ -1676,9 +1683,10 @@ mod tests {
         assert!(json.contains("\"agents\""));
         assert!(json.contains("\"providers\""));
         assert!(json.contains("\"agentVersion\":\"1.2.3\""));
+        assert!(json.contains("\"testedAt\":\"2027-01-15T07:59:59Z\""));
         assert!(json.contains("\"reconcileMatched\":true"));
         assert!(json.contains("\"scenarios\":{\"basic\":\"pass\",\"tool\":\"fail\"}"));
-        assert!(json.contains("\"scenarioReasons\""));
+        assert!(json.contains("\"scenarioReasons\":{\"basic\":\"ok\",\"tool\":\"answer_missing\"}"));
         assert!(json.contains("工具调用失败：回答中没有口令（2 次尝试）"));
 
         let show_models = Settings {

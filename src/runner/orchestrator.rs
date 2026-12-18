@@ -1,0 +1,2312 @@
+//! Run orchestration for one matrix cell.
+//!
+//! This module is the M2 closed loop between configuration rows, command
+//! templates, the process executor, judging and SQLite persistence. It is
+//! deliberately independent from the web layer: manual run actions and future
+//! schedulers both use the same in-memory queue and `run_cell` path.
+//!
+//! Scope notes matching the current M2 codebase:
+//!
+//! - HTTP evidence is read from agent stdout/stderr because the M3 tap does not
+//!   exist yet. `use_tap` is therefore accepted but does not change the base URL.
+//! - Router health/version probing and reconciliation are M3 concerns; the
+//!   corresponding snapshot fields are empty rather than invented here.
+//! - Retries and daily invocation budgets belong to the scheduler/planner layer.
+//!   Every scenario execution is persisted with the exact number of attempts it
+//!   used (currently one for a started attempt, zero for one never started).
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rusqlite::{params, Connection};
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+
+use crate::db::Db;
+use crate::matrix::{self, CellAvailability, ScenarioOutcome};
+use crate::models::{
+    Agent, CellStatus, Environment, Protocol, RunStatus, Scenario, Settings, StepStatus, Target,
+    Trigger,
+};
+use crate::runner::executor::{
+    ArtifactInput, CancellationReceiver, Executor, RunOutcome, ScenarioRun, ScenarioRunRequest,
+    Turn2Disposition,
+};
+use crate::runner::parse::{answer_contains_digits, answer_contains_token};
+use crate::runner::redact::{redact_text, safe_command_display};
+use crate::runner::template::{render_args, CommandTemplates, RenderedCommand, TemplateContext};
+use crate::runner::version::{detect_version, DetectedVersion};
+use crate::store;
+use crate::util::{self, head_tail_excerpt, truncate_chars};
+
+/// Cooperative cancellation token accepted by the orchestrator.
+///
+/// `tokio-util` is intentionally not a dependency of this crate, and the
+/// executor already speaks `watch::Receiver<bool>`. This small token therefore
+/// wraps a watch channel while exposing the familiar clone/cancel shape of a
+/// cancellation token. Clones share cancellation state.
+#[derive(Clone)]
+pub struct CancellationToken {
+    sender: Arc<watch::Sender<bool>>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self {
+            sender: Arc::new(sender),
+        }
+    }
+
+    pub fn cancel(&self) {
+        // Receivers are never owned by the token itself; sending cannot fail
+        // because watch senders are allowed to send with zero receivers.
+        let _ = self.sender.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    pub fn receiver(&self) -> CancellationReceiver {
+        self.sender.subscribe()
+    }
+
+    /// Wait until cancellation is requested.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut receiver = self.receiver();
+        loop {
+            if receiver.changed().await.is_err() {
+                // The token itself keeps one sender alive, so this is only
+                // reachable after unusual external manipulation. Treat it as
+                // terminal rather than spinning.
+                return;
+            }
+            if *receiver.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Static orchestrator configuration. Values loaded from the `settings` table
+/// (notably `paused`) are still read for every run so admin edits apply without
+/// rebuilding this object.
+#[derive(Clone, Debug)]
+pub struct OrchestratorConfig {
+    /// Global number of cells executing at once. The constructor clamps this to
+    /// the §5/§6.2 range of 1 through 8.
+    pub max_concurrent: usize,
+    /// Whether the `paused` settings switch rejects new direct cell runs.
+    pub respect_paused: bool,
+    /// Trigger recorded for runs started through `run_cell`/`enqueue` when the
+    /// job does not carry a more specific trigger.
+    pub trigger: Trigger,
+    /// Actor IP written to audit rows. Empty means an internal/scheduler actor.
+    pub actor_ip: String,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 2,
+            respect_paused: true,
+            trigger: Trigger::Manual,
+            actor_ip: String::new(),
+        }
+    }
+}
+
+impl From<usize> for OrchestratorConfig {
+    fn from(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent,
+            ..Self::default()
+        }
+    }
+}
+
+/// One queued cell execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellRunRequest {
+    pub environment_id: i64,
+    pub agent_id: i64,
+    pub provider_id: i64,
+    pub scenarios: Vec<Scenario>,
+    pub trigger: Trigger,
+}
+
+impl CellRunRequest {
+    pub fn new(
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        scenarios: Vec<Scenario>,
+    ) -> Self {
+        Self {
+            environment_id,
+            agent_id,
+            provider_id,
+            scenarios,
+            trigger: Trigger::Manual,
+        }
+    }
+
+    pub fn with_trigger(mut self, trigger: Trigger) -> Self {
+        self.trigger = trigger;
+        self
+    }
+}
+
+/// Public, non-secret outcome of one scenario inside a cell run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioReport {
+    pub scenario: Scenario,
+    pub status: StepStatus,
+    pub reason_code: String,
+    pub attempts: i64,
+    pub duration_ms: Option<i64>,
+    pub expected: String,
+    pub artifact_path: String,
+}
+
+/// Public report returned after `run_cell` has committed its final database
+/// state. `error` is reserved for orchestrator/infrastructure errors; normal
+/// incompatibilities are represented by `conclusion` and scenario statuses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunReport {
+    pub run_id: i64,
+    pub cell_result_id: i64,
+    pub scenarios: Vec<ScenarioReport>,
+    pub conclusion: CellStatus,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+/// Error returned when a second caller tries to execute a cell that is already
+/// active in this process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellAlreadyRunning {
+    pub environment_id: i64,
+    pub agent_id: i64,
+    pub provider_id: i64,
+}
+
+impl fmt::Display for CellAlreadyRunning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cell is already running: env={} agent={} provider={}",
+            self.environment_id, self.agent_id, self.provider_id
+        )
+    }
+}
+
+impl std::error::Error for CellAlreadyRunning {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CellKey {
+    environment_id: i64,
+    agent_id: i64,
+    provider_id: i64,
+}
+
+struct CellGuard {
+    key: CellKey,
+    active: Arc<StdMutex<HashSet<CellKey>>>,
+}
+
+impl Drop for CellGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.key);
+        }
+    }
+}
+
+/// Async orchestrator shared by manual runs, the in-memory queue worker and
+/// future scheduler code.
+#[derive(Clone)]
+pub struct Orchestrator {
+    db: Arc<Db>,
+    data_dir: PathBuf,
+    executor: Executor,
+    config: OrchestratorConfig,
+    concurrency: Arc<Semaphore>,
+    active_cells: Arc<StdMutex<HashSet<CellKey>>>,
+    queue: Arc<StdMutex<VecDeque<CellRunRequest>>>,
+}
+
+impl Orchestrator {
+    /// Construct an orchestrator. The third argument accepts either a plain
+    /// `usize` (global concurrency) or a full [`OrchestratorConfig`].
+    pub fn new(
+        db: impl Into<Arc<Db>>,
+        data_dir: impl Into<PathBuf>,
+        config: impl Into<OrchestratorConfig>,
+    ) -> Self {
+        let data_dir = data_dir.into();
+        let mut config = config.into();
+        config.max_concurrent = config.max_concurrent.clamp(1, 8);
+        Self {
+            db: db.into(),
+            executor: Executor::new(data_dir.clone()),
+            data_dir,
+            concurrency: Arc::new(Semaphore::new(config.max_concurrent)),
+            config,
+            active_cells: Arc::new(StdMutex::new(HashSet::new())),
+            queue: Arc::new(StdMutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Execute one cell with a fresh, uncancelled token.
+    pub async fn run_cell(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        scenarios: Vec<Scenario>,
+    ) -> Result<RunReport> {
+        self.run_cell_with_cancellation(
+            environment_id,
+            agent_id,
+            provider_id,
+            scenarios,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Execute one cell and propagate cooperative cancellation into every
+    /// executor invocation. Cancellation is a validation outcome, not an
+    /// orchestrator error: started scenarios become `cancelled` and the run row
+    /// is finished as `cancelled`.
+    pub async fn run_cell_with_cancellation(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        scenarios: Vec<Scenario>,
+        cancellation: CancellationToken,
+    ) -> Result<RunReport> {
+        self.run_cell_impl(
+            environment_id,
+            agent_id,
+            provider_id,
+            scenarios,
+            self.config.trigger,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Add a cell to the in-memory FIFO queue. This is intentionally only a
+    /// process-local skeleton; no durable scheduling state is implied.
+    pub fn enqueue(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        scenarios: Vec<Scenario>,
+    ) -> Result<()> {
+        self.enqueue_job(
+            CellRunRequest::new(environment_id, agent_id, provider_id, scenarios)
+                .with_trigger(self.config.trigger),
+        )
+    }
+
+    /// Add a fully-described job to the queue.
+    pub fn enqueue_job(&self, job: CellRunRequest) -> Result<()> {
+        ensure!(
+            !job.scenarios.is_empty(),
+            "cannot enqueue a cell with no scenarios"
+        );
+        let mut queue = self
+            .queue
+            .lock()
+            .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
+        queue.push_back(job);
+        Ok(())
+    }
+
+    pub fn queue_len(&self) -> Result<usize> {
+        let queue = self
+            .queue
+            .lock()
+            .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
+        Ok(queue.len())
+    }
+
+    /// Pop and execute one queued cell. Returns `Ok(None)` when the queue is
+    /// empty. A conflicting cell is put back at the end before the conflict
+    /// error is returned, so a worker does not silently drop queued work.
+    pub async fn run_next(&self) -> Result<Option<RunReport>> {
+        self.run_next_with_cancellation(CancellationToken::new())
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Orchestrator::run_next`].
+    pub async fn run_next_with_cancellation(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Option<RunReport>> {
+        let Some(job) = self.pop_queue()? else {
+            return Ok(None);
+        };
+        let result = self
+            .run_cell_impl(
+                job.environment_id,
+                job.agent_id,
+                job.provider_id,
+                job.scenarios.clone(),
+                job.trigger,
+                cancellation,
+            )
+            .await;
+        if let Err(error) = &result {
+            if error.downcast_ref::<CellAlreadyRunning>().is_some() {
+                self.enqueue_job(job)?;
+            }
+        }
+        result.map(Some)
+    }
+
+    /// Worker loop shared by manual trigger plumbing and the future scheduler.
+    /// It exits cleanly when `cancellation` is requested. Invalid jobs are
+    /// dropped after being logged; temporarily conflicting jobs are retried by
+    /// `run_next_with_cancellation` after a short pause.
+    pub async fn run_worker(&self, cancellation: CancellationToken) -> Result<()> {
+        loop {
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            match self.run_next_with_cancellation(cancellation.clone()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if sleep_or_cancel(&cancellation, Duration::from_millis(100)).await {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    if error.downcast_ref::<CellAlreadyRunning>().is_some() {
+                        if sleep_or_cancel(&cancellation, Duration::from_millis(75)).await {
+                            return Ok(());
+                        }
+                    } else {
+                        tracing::warn!(error = %error, "queued cell run failed");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spawn [`Orchestrator::run_worker`] on the current Tokio runtime.
+    pub fn spawn_worker(
+        self: &Arc<Self>,
+        cancellation: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let orchestrator = Arc::clone(self);
+        tokio::spawn(async move { orchestrator.run_worker(cancellation).await })
+    }
+
+    fn pop_queue(&self) -> Result<Option<CellRunRequest>> {
+        let mut queue = self
+            .queue
+            .lock()
+            .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
+        Ok(queue.pop_front())
+    }
+
+    fn try_enter_cell(&self, key: CellKey) -> Result<CellGuard> {
+        let mut active = self
+            .active_cells
+            .lock()
+            .map_err(|_| anyhow!("active-cell lock poisoned"))?;
+        ensure!(
+            active.insert(key),
+            CellAlreadyRunning {
+                environment_id: key.environment_id,
+                agent_id: key.agent_id,
+                provider_id: key.provider_id,
+            }
+        );
+        drop(active);
+        Ok(CellGuard {
+            key,
+            active: Arc::clone(&self.active_cells),
+        })
+    }
+
+    async fn db_call<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.with(f))
+            .await
+            .context("database task join")?
+    }
+
+    async fn run_cell_impl(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        scenarios: Vec<Scenario>,
+        trigger: Trigger,
+        cancellation: CancellationToken,
+    ) -> Result<RunReport> {
+        let scenarios = dedupe_scenarios(scenarios);
+        ensure!(!scenarios.is_empty(), "cannot run a cell with no scenarios");
+
+        let key = CellKey {
+            environment_id,
+            agent_id,
+            provider_id,
+        };
+        let _cell_guard = self.try_enter_cell(key)?;
+        let _permit: OwnedSemaphorePermit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .context("acquire orchestrator concurrency permit")?;
+
+        let assembly = self
+            .load_cell_assembly(environment_id, agent_id, provider_id)
+            .await?;
+        validate_assembly(&assembly, self.config.respect_paused)?;
+
+        let mut detected_version = None;
+        let mut version_error = None;
+        match detect_agent_version(&assembly.agent).await {
+            Ok(detected) => {
+                self.persist_detected_version(assembly.agent.id, &detected)
+                    .await?;
+                detected_version = Some(detected);
+            }
+            Err(error) => {
+                version_error = Some(error.to_string());
+            }
+        }
+
+        let snapshot = CellSnapshot::from_assembly(&assembly, detected_version.as_ref());
+        let initial = self
+            .insert_initial_rows(&assembly, &snapshot, &scenarios, trigger)
+            .await?;
+        let run_started_at = util::now_millis();
+        let mut execution_error = version_error.clone();
+
+        let mut evidence = if let Some(error) = version_error.clone() {
+            scenarios
+                .iter()
+                .copied()
+                .map(|scenario| {
+                    ScenarioEvidence::error_before_start(
+                        scenario,
+                        "spawn_failed",
+                        format!("version detection failed: {error}"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.execute_scenarios(
+                &assembly,
+                &snapshot,
+                initial.run_id,
+                initial.cell_result_id,
+                &scenarios,
+                &cancellation,
+                &mut execution_error,
+            )
+            .await
+        };
+
+        // Defensive invariant: every requested scenario has exactly one row,
+        // even if a future refactor exits the execution loop early.
+        if evidence.len() < scenarios.len() {
+            for scenario in scenarios.iter().copied().skip(evidence.len()) {
+                evidence.push(ScenarioEvidence::error_before_start(
+                    scenario,
+                    "interrupted",
+                    "scenario was not started".to_string(),
+                ));
+            }
+        }
+
+        let report = self
+            .finalize_cell(
+                &assembly,
+                &snapshot,
+                initial.run_id,
+                initial.cell_result_id,
+                run_started_at,
+                evidence,
+                execution_error,
+            )
+            .await?;
+        Ok(report)
+    }
+
+    async fn load_cell_assembly(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+    ) -> Result<CellAssembly> {
+        self.db_call(move |conn| {
+            let environment = store::get_environment(conn, environment_id)?
+                .ok_or_else(|| anyhow!("environment {environment_id} not found"))?;
+            let agent = store::get_agent(conn, agent_id)?
+                .ok_or_else(|| anyhow!("agent {agent_id} not found"))?;
+            let provider = store::get_provider(conn, provider_id)?
+                .ok_or_else(|| anyhow!("provider {provider_id} not found"))?;
+            let target = store::get_target_by_pair(conn, provider_id, environment_id)?;
+            let settings = store::load_settings(conn)?;
+            let availability = matrix::cell_availability(&environment, &agent, target.as_ref());
+            Ok(CellAssembly {
+                environment,
+                agent,
+                provider_enabled: provider.enabled,
+                target,
+                settings,
+                availability,
+            })
+        })
+        .await
+    }
+
+    async fn persist_detected_version(
+        &self,
+        agent_id: i64,
+        detected: &DetectedVersion,
+    ) -> Result<()> {
+        let detected = detected.clone();
+        let now = util::now_millis();
+        self.db_call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let (current_version, current_sha): (String, String) = tx.query_row(
+                "SELECT last_version, last_binary_sha256 FROM agents WHERE id = ?1",
+                [agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let changed = current_version != detected.version
+                || current_sha != detected.binary_sha256;
+            tx.execute(
+                "UPDATE agents SET last_version = ?2, last_binary_sha256 = ?3, \
+                 version_checked_at = ?4, updated_at = ?4 WHERE id = ?1",
+                params![agent_id, detected.version, detected.binary_sha256, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_versions (agent_id, version, binary_sha256, first_seen_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![agent_id, detected.version, detected.binary_sha256, now],
+            )?;
+            // Only a changed fingerprint alters freshness markers in public views;
+            // merely re-checking the same version must not invalidate embeds.
+            if changed {
+                store::bump_all_revisions(&tx)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn insert_initial_rows(
+        &self,
+        assembly: &CellAssembly,
+        snapshot: &CellSnapshot,
+        scenarios: &[Scenario],
+        trigger: Trigger,
+    ) -> Result<InitialRows> {
+        let now = util::now_millis();
+        let environment_id = assembly.environment.id;
+        let agent_id = assembly.agent.id;
+        let provider_id = assembly.target.as_ref().map(|t| t.provider_id).unwrap_or(0);
+        let scope = format!("cell:{agent_id}:{provider_id}");
+        let scenario_csv = Scenario::list_to_csv(scenarios);
+        let trigger = trigger.as_str().to_string();
+        let snapshot = snapshot.clone();
+        let actor_ip = self.config.actor_ip.clone();
+        let scenario_names = scenarios
+            .iter()
+            .map(|scenario| scenario.as_str())
+            .collect::<Vec<_>>();
+
+        self.db_call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO runs (
+                   environment_id, scope, scenarios, trigger, status, total, completed,
+                   router_version, note, created_at, started_at
+                 ) VALUES (?1,?2,?3,?4,?5,1,0,'','',?6,?6)",
+                params![
+                    environment_id,
+                    scope,
+                    scenario_csv,
+                    trigger,
+                    RunStatus::Running.as_str(),
+                    now,
+                ],
+            )?;
+            let run_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO cell_results (
+                   run_id, environment_id, agent_id, provider_id, status, summary,
+                   agent_version, binary_sha256, protocol, model, base_host, share_id,
+                   router_version, started_at, created_at
+                 ) VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,'',?12,?12)",
+                params![
+                    run_id,
+                    environment_id,
+                    agent_id,
+                    provider_id,
+                    CellStatus::Running.as_str(),
+                    snapshot.agent_version,
+                    snapshot.binary_sha256,
+                    snapshot.protocol,
+                    snapshot.model,
+                    snapshot.base_host,
+                    snapshot.share_id,
+                    now,
+                ],
+            )?;
+            let cell_result_id = tx.last_insert_rowid();
+            store::bump_revision(&tx, environment_id)?;
+            let detail = json!({
+                "run_id": run_id,
+                "cell_result_id": cell_result_id,
+                "environment_id": environment_id,
+                "agent_id": agent_id,
+                "provider_id": provider_id,
+                "scenarios": scenario_names,
+                "trigger": trigger,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO audit_log (at, actor_ip, action, detail) VALUES (?1, ?2, 'run_started', ?3)",
+                params![now, actor_ip, detail],
+            )?;
+            tx.commit()?;
+            Ok(InitialRows {
+                run_id,
+                cell_result_id,
+            })
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_scenarios(
+        &self,
+        assembly: &CellAssembly,
+        snapshot: &CellSnapshot,
+        run_id: i64,
+        cell_result_id: i64,
+        scenarios: &[Scenario],
+        cancellation: &CancellationToken,
+        execution_error: &mut Option<String>,
+    ) -> Vec<ScenarioEvidence> {
+        let mut out = Vec::with_capacity(scenarios.len());
+        let mut secrets = collect_configured_secrets(assembly);
+        let templates = command_templates_from_agent(&assembly.agent);
+        let base_context = TemplateContext {
+            model: snapshot.model.clone(),
+            base_url: snapshot.base_url.clone(),
+            api_key: snapshot.api_key.clone(),
+            agent_key: assembly.agent.router_agent_key.trim().to_string(),
+            ..TemplateContext::default()
+        };
+        let binary_path = PathBuf::from(&assembly.agent.binary_path);
+        let timeout = if assembly.agent.timeout_secs > 0 {
+            Duration::from_secs(assembly.agent.timeout_secs as u64)
+        } else {
+            crate::runner::executor::DEFAULT_TIMEOUT
+        };
+
+        for &scenario in scenarios {
+            if cancellation.is_cancelled() {
+                out.push(ScenarioEvidence::cancelled_before_start(scenario));
+                continue;
+            }
+
+            match self
+                .execute_one_scenario(
+                    assembly,
+                    &base_context,
+                    &templates,
+                    &binary_path,
+                    timeout,
+                    run_id,
+                    cell_result_id,
+                    scenario,
+                    cancellation,
+                    &mut secrets,
+                )
+                .await
+            {
+                Ok(result) => out.push(result),
+                Err(error) => {
+                    let text = error.to_string();
+                    if execution_error.is_none() {
+                        *execution_error = Some(redact_text(&text, &secrets));
+                    }
+                    out.push(ScenarioEvidence::error_before_start(
+                        scenario,
+                        "interrupted",
+                        format!("orchestrator error: {text}"),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_one_scenario(
+        &self,
+        assembly: &CellAssembly,
+        base_context: &TemplateContext,
+        templates: &CommandTemplates,
+        binary_path: &Path,
+        timeout: Duration,
+        run_id: i64,
+        cell_result_id: i64,
+        scenario: Scenario,
+        cancellation: &CancellationToken,
+        secrets: &mut Vec<String>,
+    ) -> Result<ScenarioEvidence> {
+        let spec = ScenarioSpec::new(scenario);
+        let mut scenario_templates = templates.clone();
+        if scenario == Scenario::Tool {
+            append_tool_secret_file(&mut scenario_templates, &spec.expected);
+        }
+
+        // Render once before execution with the exact sandbox paths that
+        // Executor::run_scenario will apply. Besides validating the template,
+        // this lets us collect sensitive rendered environment values without
+        // changing the executor interface.
+        let sandbox = self.executor.scenario_sandbox_paths(run_id, scenario);
+        let mut pre_context = base_context.clone();
+        pre_context.prompt = spec.first_prompt.clone();
+        pre_context.home = sandbox.home.to_string_lossy().into_owned();
+        pre_context.workdir = sandbox.work.to_string_lossy().into_owned();
+        pre_context.cache = sandbox.cache.to_string_lossy().into_owned();
+        let pre_rendered = scenario_templates
+            .render(&pre_context)
+            .context("render scenario command template")?;
+        collect_rendered_env_secrets(&pre_rendered, secrets);
+
+        if scenario == Scenario::MultiTurn && pre_rendered.continue_argv.is_none() {
+            return Ok(ScenarioEvidence::skipped_no_continue(
+                scenario,
+                spec.expected,
+            ));
+        }
+
+        let mut context = base_context.clone();
+        context.prompt = spec.first_prompt.clone();
+        let request = ScenarioRunRequest {
+            run_id,
+            scenario,
+            binary_path: binary_path.to_path_buf(),
+            templates: scenario_templates,
+            context,
+            turn2_prompt: spec.second_prompt.clone(),
+            output_format: assembly.agent.output_format,
+            timeout,
+            cancel: Some(cancellation.receiver()),
+        };
+        let run = self
+            .executor
+            .run_scenario(request)
+            .await
+            .context("execute scenario process")?;
+
+        let mut artifact_paths = std::collections::HashMap::new();
+        for outcome in scenario_outcomes(&run) {
+            let artifact_key = format!(
+                "{}-{}-turn{}",
+                cell_result_id,
+                scenario.as_str(),
+                outcome.turn
+            );
+            let persisted = self
+                .executor
+                .persist_artifacts(
+                    ArtifactInput {
+                        run_id,
+                        artifact_key: &artifact_key,
+                        binary_path,
+                        outcome,
+                    },
+                    secrets.as_slice(),
+                )
+                .await
+                .context("persist scenario artifacts")?;
+            artifact_paths.insert(
+                outcome.turn,
+                relative_display_path(&self.data_dir, &persisted.stdout_public_excerpt),
+            );
+        }
+
+        let judgement = judge_scenario_run(scenario, &run, &spec.expected);
+        let outcome_status = judgement.status;
+        let evidence = ScenarioEvidence::from_execution(
+            scenario,
+            spec.expected,
+            &run,
+            judgement,
+            binary_path,
+            &artifact_paths,
+            secrets,
+        );
+
+        // Executor sandboxes are per-scenario working state, not evidence.
+        // Evidence has already been copied into artifacts and excerpts above,
+        // so apply the configured retention policy here. Cleanup is
+        // best-effort: a filesystem cleanup problem must not rewrite an
+        // otherwise valid validation outcome.
+        if !should_keep_sandbox(&assembly.settings.keep_sandboxes, outcome_status) {
+            if let Err(error) = tokio::fs::remove_dir_all(&run.turn1.sandbox.root).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %run.turn1.sandbox.root.display(),
+                        error = %error,
+                        "failed to clean scenario sandbox"
+                    );
+                }
+            }
+        }
+
+        Ok(evidence)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_cell(
+        &self,
+        assembly: &CellAssembly,
+        snapshot: &CellSnapshot,
+        run_id: i64,
+        cell_result_id: i64,
+        run_started_at: i64,
+        evidence: Vec<ScenarioEvidence>,
+        execution_error: Option<String>,
+    ) -> Result<RunReport> {
+        let outcomes = evidence
+            .iter()
+            .map(|item| {
+                ScenarioOutcome::new(
+                    item.scenario,
+                    item.status,
+                    item.reason_code.clone(),
+                    item.attempts,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (conclusion, summary) = matrix::summarize_scenarios(&outcomes);
+        let finished_at = util::now_millis();
+        let duration_ms = finished_at.saturating_sub(run_started_at);
+        let (input_tokens, output_tokens) = sum_usage(&evidence);
+        let run_status = if conclusion == CellStatus::Cancelled {
+            RunStatus::Cancelled
+        } else {
+            RunStatus::Done
+        };
+        let actor_ip = self.config.actor_ip.clone();
+        let environment_id = assembly.environment.id;
+        let agent_id = assembly.agent.id;
+        let provider_id = snapshot.provider_id;
+        let report_scenarios = evidence
+            .iter()
+            .map(ScenarioEvidence::report)
+            .collect::<Vec<_>>();
+        let report_error = execution_error.clone();
+        let snapshot = snapshot.clone();
+        let summary_for_db = summary.clone();
+        let report_error_for_db = report_error.clone();
+
+        self.db_call(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE cell_results SET
+                   status = ?2, summary = ?3, agent_version = ?4, binary_sha256 = ?5,
+                   protocol = ?6, model = ?7, base_host = ?8, share_id = ?9,
+                   input_tokens = ?10, output_tokens = ?11, finished_at = ?12,
+                   duration_ms = ?13
+                 WHERE id = ?1",
+                params![
+                    cell_result_id,
+                    conclusion.as_str(),
+                    summary_for_db,
+                    snapshot.agent_version,
+                    snapshot.binary_sha256,
+                    snapshot.protocol,
+                    snapshot.model,
+                    snapshot.base_host,
+                    snapshot.share_id,
+                    input_tokens,
+                    output_tokens,
+                    finished_at,
+                    duration_ms,
+                ],
+            )?;
+            let now = util::now_millis();
+            for item in &evidence {
+                tx.execute(
+                    "INSERT INTO scenario_results (
+                       cell_result_id, scenario, status, reason_code, detail, attempts,
+                       exit_code, duration_ms, command, expected, assistant_text, tool_calls,
+                       stdout_excerpt, stderr_excerpt, artifact_path, created_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    params![
+                        cell_result_id,
+                        item.scenario.as_str(),
+                        item.status.as_str(),
+                        item.reason_code,
+                        item.detail,
+                        item.attempts,
+                        item.exit_code,
+                        item.duration_ms,
+                        item.command,
+                        item.expected,
+                        item.assistant_text,
+                        item.tool_calls,
+                        item.stdout_excerpt,
+                        item.stderr_excerpt,
+                        item.artifact_path,
+                        now,
+                    ],
+                )?;
+            }
+            tx.execute(
+                "UPDATE runs SET status = ?2, completed = 1, finished_at = ?3 WHERE id = ?1",
+                params![run_id, run_status.as_str(), finished_at],
+            )?;
+            store::bump_revision(&tx, environment_id)?;
+            let detail = json!({
+                "run_id": run_id,
+                "cell_result_id": cell_result_id,
+                "environment_id": environment_id,
+                "agent_id": agent_id,
+                "provider_id": provider_id,
+                "conclusion": conclusion.as_str(),
+                "orchestrator_error": report_error_for_db.is_some(),
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO audit_log (at, actor_ip, action, detail) VALUES (?1, ?2, 'run_finished', ?3)",
+                params![finished_at, actor_ip, detail],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(RunReport {
+            run_id,
+            cell_result_id,
+            scenarios: report_scenarios,
+            conclusion,
+            summary,
+            error: report_error,
+        })
+    }
+}
+
+fn dedupe_scenarios(scenarios: Vec<Scenario>) -> Vec<Scenario> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for scenario in scenarios {
+        if seen.insert(scenario) {
+            out.push(scenario);
+        }
+    }
+    out
+}
+
+async fn sleep_or_cancel(cancellation: &CancellationToken, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = cancellation.cancelled() => true,
+    }
+}
+
+struct CellAssembly {
+    environment: Environment,
+    agent: Agent,
+    provider_enabled: bool,
+    target: Option<Target>,
+    settings: Settings,
+    availability: CellAvailability,
+}
+
+fn validate_assembly(assembly: &CellAssembly, respect_paused: bool) -> Result<()> {
+    ensure!(
+        assembly.environment.allow_inference,
+        "environment {} is read-only (allow_inference=0)",
+        assembly.environment.id
+    );
+    ensure!(
+        !(respect_paused && assembly.settings.paused),
+        "validator is paused"
+    );
+    ensure!(
+        assembly.agent.enabled,
+        "agent {} is disabled",
+        assembly.agent.id
+    );
+    ensure!(assembly.provider_enabled, "provider is disabled");
+    match assembly.availability {
+        CellAvailability::Runnable => Ok(()),
+        CellAvailability::NotConfigured => bail!("cell is not configured"),
+        CellAvailability::NotApplicable => bail!("cell is not applicable for this agent protocol"),
+    }
+}
+
+#[derive(Clone)]
+struct CellSnapshot {
+    provider_id: i64,
+    base_url: String,
+    api_key: String,
+    model: String,
+    base_host: String,
+    share_id: String,
+    protocol: String,
+    agent_version: String,
+    binary_sha256: String,
+}
+
+impl CellSnapshot {
+    fn from_assembly(assembly: &CellAssembly, detected: Option<&DetectedVersion>) -> Self {
+        let target = assembly
+            .target
+            .as_ref()
+            .expect("runnable cells always have a target");
+        let base_url = resolve_agent_base_url(
+            &target.effective_base_url(&assembly.environment),
+            assembly.agent.router_agent_key.trim(),
+        )
+        .expect("matrix availability already accepted the base URL");
+        let api_key = target.effective_api_key(&assembly.environment);
+        let model = target.model_for(assembly.agent.protocol).trim().to_string();
+        Self {
+            provider_id: target.provider_id,
+            base_host: base_host(&base_url),
+            base_url,
+            api_key,
+            model,
+            share_id: target.share_id.clone(),
+            protocol: assembly.agent.protocol.as_str().to_string(),
+            agent_version: detected.map(|d| d.version.clone()).unwrap_or_default(),
+            binary_sha256: detected
+                .map(|d| d.binary_sha256.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+struct InitialRows {
+    run_id: i64,
+    cell_result_id: i64,
+}
+
+fn command_templates_from_agent(agent: &Agent) -> CommandTemplates {
+    CommandTemplates {
+        args: agent.args_template.clone(),
+        continue_args: agent.continue_template.clone(),
+        env: agent.env_template.clone(),
+        files: agent.files_template.clone(),
+    }
+}
+
+async fn detect_agent_version(agent: &Agent) -> Result<DetectedVersion> {
+    let args = render_args(&agent.version_args, &TemplateContext::default())
+        .context("parse agent version_args")?;
+    let args = if args.is_empty() {
+        vec!["--version".to_string()]
+    } else {
+        args
+    };
+    detect_version(Path::new(&agent.binary_path), &args).await
+}
+
+/// Resolve the only documented target-base placeholder (`{{agent_key}}`).
+/// Matrix availability performs the accept/reject decision; this function
+/// produces the concrete URL used for execution.
+fn resolve_agent_base_url(raw: &str, agent_key: &str) -> Result<String> {
+    ensure!(!raw.trim().is_empty(), "target base URL is empty");
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let close = after_open
+            .find("}}")
+            .ok_or_else(|| anyhow!("unclosed placeholder in target base URL"))?;
+        let name = after_open[..close].trim();
+        ensure!(
+            name == "agent_key",
+            "unknown target base URL placeholder `{name}`"
+        );
+        ensure!(
+            !agent_key.is_empty(),
+            "target base URL requires an agent key, but this agent has none"
+        );
+        out.push_str(agent_key);
+        rest = &after_open[close + 2..];
+    }
+    out.push_str(rest);
+    ensure!(
+        !out.contains("{{") && !out.contains("}}"),
+        "malformed target base URL"
+    );
+    let resolved = out.trim().trim_end_matches('/').to_string();
+    ensure!(!resolved.is_empty(), "target base URL is empty");
+    Ok(resolved)
+}
+
+fn base_host(base_url: &str) -> String {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn collect_configured_secrets(assembly: &CellAssembly) -> Vec<String> {
+    let mut secrets = Vec::new();
+    push_secret(&mut secrets, &assembly.environment.default_api_key);
+    if let Some(target) = &assembly.target {
+        push_secret(&mut secrets, &target.api_key);
+        push_secret(
+            &mut secrets,
+            &target.effective_api_key(&assembly.environment),
+        );
+    }
+    secrets
+}
+
+fn push_secret(secrets: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() && !secrets.iter().any(|existing| existing == value) {
+        secrets.push(value.to_string());
+    }
+}
+
+fn collect_rendered_env_secrets(rendered: &RenderedCommand, secrets: &mut Vec<String>) {
+    for (key, value) in &rendered.env {
+        if is_sensitive_env_key(key) {
+            push_secret(secrets, value);
+        }
+    }
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+fn append_tool_secret_file(templates: &mut CommandTemplates, token: &str) {
+    if !templates.files.is_empty() && !templates.files.ends_with('\n') {
+        templates.files.push('\n');
+    }
+    templates.files.push_str("@@ ./validator-secret.txt\n");
+    templates.files.push_str(token);
+}
+
+fn should_keep_sandbox(setting: &str, status: StepStatus) -> bool {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "all" => true,
+        "none" => false,
+        // `failed` is the documented default. Inconclusive outcomes are kept
+        // as well because they are exactly the cases that need operator
+        // diagnosis; cancelled and skipped runs have no diagnostic value.
+        _ => matches!(status, StepStatus::Fail | StepStatus::Error),
+    }
+}
+
+fn scenario_outcomes(run: &ScenarioRun) -> Vec<&RunOutcome> {
+    let mut outcomes = vec![&run.turn1];
+    if let Some(turn2) = &run.turn2 {
+        outcomes.push(turn2);
+    }
+    outcomes
+}
+
+fn relative_display_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+struct ScenarioSpec {
+    first_prompt: String,
+    second_prompt: Option<String>,
+    expected: String,
+}
+
+impl ScenarioSpec {
+    fn new(scenario: Scenario) -> Self {
+        match scenario {
+            Scenario::Basic => {
+                let left = util::random_digits(6);
+                let right = util::random_digits(6);
+                let sum = left.parse::<u64>().unwrap_or(0) + right.parse::<u64>().unwrap_or(0);
+                Self {
+                    first_prompt: format!(
+                        "Compute {left} + {right}. Reply with the result only, digits only."
+                    ),
+                    second_prompt: None,
+                    expected: sum.to_string(),
+                }
+            }
+            Scenario::Tool => {
+                let token = format!("TSV-{}", util::random_hex(16));
+                Self {
+                    first_prompt: "Use your file reading tool to read ./validator-secret.txt and reply with its exact content only.".to_string(),
+                    second_prompt: None,
+                    expected: token,
+                }
+            }
+            Scenario::MultiTurn => {
+                let code = random_code_word();
+                Self {
+                    first_prompt: format!("Remember the code word {code}. Reply with OK only."),
+                    second_prompt: Some(
+                        "What is the code word I asked you to remember? Reply with the word only."
+                            .to_string(),
+                    ),
+                    expected: code,
+                }
+            }
+        }
+    }
+}
+
+fn random_code_word() -> String {
+    use rand::Rng;
+    const WORDS: &[&str] = &[
+        "OBSIDIAN", "CITRINE", "NEBULA", "QUARTZ", "EMBER", "HALCYON", "ZEPHYR",
+    ];
+    let mut rng = rand::thread_rng();
+    let word = WORDS[rng.gen_range(0..WORDS.len())];
+    format!("{}-{:02}", word, rng.gen_range(0..100))
+}
+
+#[derive(Clone, Debug)]
+struct Judgement {
+    status: StepStatus,
+    reason_code: String,
+    detail: String,
+}
+
+impl Judgement {
+    fn new(status: StepStatus, reason_code: &str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            reason_code: reason_code.to_string(),
+            detail: detail.into(),
+        }
+    }
+}
+
+fn judge_scenario_run(scenario: Scenario, run: &ScenarioRun, expected: &str) -> Judgement {
+    if scenario == Scenario::MultiTurn {
+        match run.turn2_disposition {
+            Turn2Disposition::SkippedNoContinueTemplate => {
+                return Judgement::new(
+                    StepStatus::Skipped,
+                    "skipped:no_continue_template",
+                    "continue template is empty",
+                );
+            }
+            Turn2Disposition::CancelledBeforeStart => {
+                return Judgement::new(
+                    StepStatus::Cancelled,
+                    "cancelled",
+                    "cancelled before the continuation turn started",
+                );
+            }
+            Turn2Disposition::Ran | Turn2Disposition::NotRequested => {}
+        }
+    }
+
+    let outcome = decisive_outcome(scenario, run);
+    judge_outcome(scenario, outcome, expected)
+}
+
+fn decisive_outcome<'a>(scenario: Scenario, run: &'a ScenarioRun) -> &'a RunOutcome {
+    if scenario == Scenario::MultiTurn {
+        if let Some(turn2) = &run.turn2 {
+            return turn2;
+        }
+    }
+    &run.turn1
+}
+
+/// Judge one invocation using the ordered table in PLAN §6.8. Since tap is M3,
+/// HTTP evidence is explicitly marked as coming only from agent output.
+fn judge_outcome(scenario: Scenario, outcome: &RunOutcome, expected: &str) -> Judgement {
+    if let Some(error) = &outcome.spawn_error {
+        return Judgement::new(
+            StepStatus::Error,
+            "spawn_failed",
+            format!("unable to start agent: {error}"),
+        );
+    }
+    if outcome.cancelled {
+        return Judgement::new(StepStatus::Cancelled, "cancelled", "cancelled");
+    }
+
+    let answer = outcome.parsed.final_answer();
+    let answer_matches = match scenario {
+        Scenario::Basic => answer_contains_digits(&answer, expected),
+        Scenario::Tool | Scenario::MultiTurn => answer_contains_token(&answer, expected),
+    };
+    if answer_matches {
+        let nonzero =
+            outcome.exit_code.map(|code| code != 0).unwrap_or(true) || outcome.signal.is_some();
+        return if nonzero {
+            Judgement::new(
+                StepStatus::Pass,
+                "ok_nonzero_exit",
+                "expected answer was present but the process exit code was non-zero",
+            )
+        } else {
+            Judgement::new(StepStatus::Pass, "ok", "")
+        };
+    }
+
+    let stdout = outcome.stdout_text();
+    let stderr = outcome.stderr_text();
+    if let Some((reason, detail)) = classify_http_evidence(&stdout, &stderr) {
+        let status = if reason.starts_with("http_") {
+            StepStatus::Fail
+        } else {
+            StepStatus::Error
+        };
+        return Judgement::new(status, &reason, detail);
+    }
+
+    if outcome.timed_out {
+        return Judgement::new(StepStatus::Error, "timeout", "invocation timed out");
+    }
+
+    if let Some(error) = &outcome.parsed.parse_error {
+        return Judgement::new(
+            StepStatus::Error,
+            "parse_error",
+            format!("output parse failed: {error}"),
+        );
+    }
+
+    if !answer.is_empty() && outcome.exit_code == Some(0) {
+        return Judgement::new(
+            StepStatus::Fail,
+            "answer_missing",
+            "agent answered, but the answer did not contain the expected value",
+        );
+    }
+
+    let detail = if let Some(error) = outcome.parsed.first_error() {
+        format!("agent reported an error: {error}")
+    } else if outcome.exit_code == Some(0) {
+        "agent exited successfully without an assistant answer".to_string()
+    } else {
+        "agent exited without a usable answer".to_string()
+    };
+    Judgement::new(StepStatus::Error, "agent_error", detail)
+}
+
+/// Rate-limit detector for agent stdout/stderr. This is the orchestrator-local
+/// fallback used until tap supplies authoritative HTTP evidence in M3.
+pub fn detect_rate_limit(text: &str) -> bool {
+    if detect_http_statuses(text).contains(&429) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+}
+
+fn classify_http_evidence(stdout: &str, stderr: &str) -> Option<(String, String)> {
+    let mut combined = String::with_capacity(stdout.len() + stderr.len() + 1);
+    combined.push_str(stdout);
+    combined.push('\n');
+    combined.push_str(stderr);
+    let statuses = detect_http_statuses(&combined);
+    if statuses.is_empty() {
+        return None;
+    }
+
+    let evidence = |code: u16| format!("HTTP {code} observed in agent output (no tap evidence)");
+    if statuses.iter().any(|code| matches!(*code, 401 | 403)) {
+        let code = statuses
+            .iter()
+            .copied()
+            .find(|code| matches!(code, 401 | 403))
+            .unwrap();
+        return Some(("auth".to_string(), evidence(code)));
+    }
+    if statuses.contains(&402) {
+        return Some(("billing".to_string(), evidence(402)));
+    }
+    if statuses.contains(&408) {
+        return Some(("timeout".to_string(), evidence(408)));
+    }
+    if statuses.contains(&429) || detect_rate_limit(&combined) {
+        return Some(("rate_limited".to_string(), evidence(429)));
+    }
+    if let Some(code) = statuses
+        .iter()
+        .copied()
+        .find(|code| matches!(*code, 502 | 503 | 504) || (520..530).contains(code))
+    {
+        return Some(("upstream_unavailable".to_string(), evidence(code)));
+    }
+    if let Some(code) = statuses
+        .iter()
+        .copied()
+        .find(|code| matches!(*code, 400 | 404 | 405 | 413 | 415 | 422))
+    {
+        return Some((format!("http_{code}"), evidence(code)));
+    }
+    if statuses.contains(&500) {
+        return Some(("http_500".to_string(), evidence(500)));
+    }
+    None
+}
+
+fn detect_http_statuses(text: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+
+    // Structured JSON evidence first. This catches `statusCode: 429` even when
+    // the human-readable error text no longer carries the number.
+    for value in json_values(text) {
+        collect_json_status_codes(&value, &mut out, 0);
+    }
+
+    // Textual fallback for common CLI renderings: "HTTP 429", "status: 429",
+    // "statusCode=429", and JSON snippets that were not complete JSON lines.
+    let regex = regex::Regex::new(
+        r#"(?ix)\bhttp(?:/\d(?:\.\d)?)?\s+([1-5][0-9]{2})\b|\b(?:status|status[_-]?code|statuscode|code)\b[\"']?\s*[:=]\s*[\"']?([1-5][0-9]{2})[\"']?"#,
+    )
+    .expect("HTTP status regex compiles");
+    for captures in regex.captures_iter(text) {
+        for index in 1..=2 {
+            if let Some(matched) = captures.get(index) {
+                if let Ok(code) = matched.as_str().parse::<u16>() {
+                    push_status(&mut out, code);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn json_values(text: &str) -> Vec<serde_json::Value> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str(line) {
+            values.push(value);
+        }
+    }
+    if values.is_empty() {
+        if let Ok(value) = serde_json::from_str(text) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn collect_json_status_codes(value: &serde_json::Value, out: &mut Vec<u16>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                let normalized = key.to_ascii_lowercase();
+                if matches!(
+                    normalized.as_str(),
+                    "status" | "statuscode" | "status_code" | "code" | "http_status" | "httpstatus"
+                ) {
+                    let code = value
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .or_else(|| value.as_str().and_then(|s| s.parse::<u16>().ok()));
+                    if let Some(code) = code {
+                        push_status(out, code);
+                    }
+                }
+                collect_json_status_codes(value, out, depth + 1);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_status_codes(item, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_status(out: &mut Vec<u16>, code: u16) {
+    if (100..=599).contains(&code) && !out.contains(&code) {
+        out.push(code);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScenarioEvidence {
+    scenario: Scenario,
+    status: StepStatus,
+    reason_code: String,
+    detail: String,
+    attempts: i64,
+    exit_code: Option<i32>,
+    duration_ms: Option<i64>,
+    command: String,
+    expected: String,
+    assistant_text: String,
+    tool_calls: Option<i64>,
+    stdout_excerpt: String,
+    stderr_excerpt: String,
+    artifact_path: String,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+}
+
+impl ScenarioEvidence {
+    fn report(&self) -> ScenarioReport {
+        ScenarioReport {
+            scenario: self.scenario,
+            status: self.status,
+            reason_code: self.reason_code.clone(),
+            attempts: self.attempts,
+            duration_ms: self.duration_ms,
+            expected: self.expected.clone(),
+            artifact_path: self.artifact_path.clone(),
+        }
+    }
+
+    fn error_before_start(scenario: Scenario, reason_code: &str, detail: String) -> Self {
+        Self::not_started(
+            scenario,
+            StepStatus::Error,
+            reason_code,
+            detail,
+            String::new(),
+        )
+    }
+
+    fn cancelled_before_start(scenario: Scenario) -> Self {
+        Self::not_started(
+            scenario,
+            StepStatus::Cancelled,
+            "cancelled",
+            "cancelled before the scenario started".to_string(),
+            String::new(),
+        )
+    }
+
+    fn skipped_no_continue(scenario: Scenario, expected: String) -> Self {
+        Self::not_started(
+            scenario,
+            StepStatus::Skipped,
+            "skipped:no_continue_template",
+            "continue template is empty".to_string(),
+            expected,
+        )
+    }
+
+    fn not_started(
+        scenario: Scenario,
+        status: StepStatus,
+        reason_code: &str,
+        detail: String,
+        expected: String,
+    ) -> Self {
+        Self {
+            scenario,
+            status,
+            reason_code: reason_code.to_string(),
+            detail,
+            attempts: 0,
+            exit_code: None,
+            duration_ms: None,
+            command: String::new(),
+            expected,
+            assistant_text: String::new(),
+            tool_calls: None,
+            stdout_excerpt: String::new(),
+            stderr_excerpt: String::new(),
+            artifact_path: String::new(),
+            input_tokens: None,
+            output_tokens: None,
+        }
+    }
+
+    fn from_execution(
+        scenario: Scenario,
+        expected: String,
+        run: &ScenarioRun,
+        judgement: Judgement,
+        binary_path: &Path,
+        artifact_paths: &std::collections::HashMap<u32, String>,
+        secrets: &[String],
+    ) -> Self {
+        let outcome = decisive_outcome(scenario, run);
+        let mut argv = Vec::with_capacity(outcome.argv.len() + 1);
+        argv.push(binary_path.to_string_lossy().into_owned());
+        argv.extend(outcome.argv.iter().cloned());
+        let command = safe_command_display(&argv, secrets);
+        let stdout_text = outcome.stdout_text();
+        let stderr_text = outcome.stderr_text();
+        let stdout_excerpt = head_tail_excerpt(&redact_text(&stdout_text, secrets), 32);
+        let stderr_excerpt = head_tail_excerpt(&redact_text(&stderr_text, secrets), 32);
+        let assistant_text =
+            head_tail_excerpt(&redact_text(&outcome.parsed.assistant_text, secrets), 32);
+        let detail = truncate_chars(&redact_text(&judgement.detail, secrets), 500);
+        let (input_tokens, output_tokens) = usage_for_run(run);
+        Self {
+            scenario,
+            status: judgement.status,
+            reason_code: judgement.reason_code,
+            detail,
+            attempts: 1,
+            exit_code: outcome.exit_code,
+            duration_ms: Some(run.duration_ms.min(i64::MAX as u64) as i64),
+            command,
+            expected,
+            assistant_text,
+            tool_calls: Some(outcome.parsed.tool_calls.min(i64::MAX as u64) as i64),
+            stdout_excerpt,
+            stderr_excerpt,
+            artifact_path: artifact_paths
+                .get(&outcome.turn)
+                .cloned()
+                .unwrap_or_default(),
+            input_tokens,
+            output_tokens,
+        }
+    }
+}
+
+fn usage_for_run(run: &ScenarioRun) -> (Option<i64>, Option<i64>) {
+    let mut input: Option<u64> = None;
+    let mut output: Option<u64> = None;
+    for outcome in scenario_outcomes(run) {
+        if let Some(usage) = outcome.usage {
+            if let Some(value) = usage.input_tokens {
+                input = Some(input.unwrap_or(0).saturating_add(value));
+            }
+            if let Some(value) = usage.output_tokens {
+                output = Some(output.unwrap_or(0).saturating_add(value));
+            }
+        }
+    }
+    (
+        input.map(|v| v.min(i64::MAX as u64) as i64),
+        output.map(|v| v.min(i64::MAX as u64) as i64),
+    )
+}
+
+fn sum_usage(evidence: &[ScenarioEvidence]) -> (Option<i64>, Option<i64>) {
+    let input = evidence
+        .iter()
+        .filter_map(|item| item.input_tokens)
+        .fold(None::<i64>, |acc, value| {
+            Some(acc.unwrap_or(0).saturating_add(value))
+        });
+    let output = evidence
+        .iter()
+        .filter_map(|item| item.output_tokens)
+        .fold(None::<i64>, |acc, value| {
+            Some(acc.unwrap_or(0).saturating_add(value))
+        });
+    (input, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::seed;
+    use rusqlite::params;
+    use std::fs;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    const ENV_SECRET: &str = "env-default-secret-abcdef";
+    const TARGET_SECRET: &str = "target-secret-1234567890";
+
+    struct Fixture {
+        db: Arc<Db>,
+        data_dir: PathBuf,
+        _temp: tempfile::TempDir,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+    }
+
+    #[cfg(unix)]
+    impl Fixture {
+        fn new(mode: &str) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path().join("data");
+            let script = temp.path().join("fake-claude");
+            write_fake_cli(&script);
+            let db = Arc::new(Db::open_memory().unwrap());
+            let now = util::now_millis();
+            let script_text = script.to_string_lossy().into_owned();
+            let env_template = format!("ANTHROPIC_AUTH_TOKEN={{{{api_key}}}}\nFAKE_MODE={mode}\n");
+            let (environment_id, agent_id, provider_id) = db
+                .with(|conn| {
+                    assert!(seed::seed_if_empty(conn, now)?);
+                    conn.execute(
+                        "UPDATE agents SET
+                           binary_path = ?1, version_args = '--version',
+                           args_template = ?2, continue_template = ?3,
+                           env_template = ?4, files_template = '', timeout_secs = 8,
+                           use_tap = 0
+                         WHERE key = 'claude-code'",
+                        params![
+                            script_text,
+                            "-p {{prompt}}\n--output-format stream-json\n",
+                            "--continue\n-p {{prompt}}\n--output-format stream-json\n",
+                            env_template,
+                        ],
+                    )?;
+                    let agent_id: i64 = conn.query_row(
+                        "SELECT id FROM agents WHERE key = 'claude-code'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let provider_id: i64 = conn.query_row(
+                        "SELECT id FROM providers WHERE key = 'devin'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let environment = Environment {
+                        id: 0,
+                        slug: "test".to_string(),
+                        name: "Test".to_string(),
+                        router_url: "https://router.example".to_string(),
+                        default_base_url: "https://env-default.example".to_string(),
+                        default_api_key: ENV_SECRET.to_string(),
+                        read_token: String::new(),
+                        allow_inference: true,
+                        public: true,
+                        public_title: String::new(),
+                        public_title_en: String::new(),
+                        revision: 0,
+                        notes: String::new(),
+                        sort_order: 0,
+                    };
+                    let environment_id = store::insert_environment(conn, &environment, now)?;
+                    let target = Target {
+                        id: 0,
+                        provider_id,
+                        environment_id,
+                        base_url: "https://share.example".to_string(),
+                        api_key: TARGET_SECRET.to_string(),
+                        share_id: "share-test".to_string(),
+                        protocols: vec![Protocol::Messages],
+                        model_messages: "fake-model".to_string(),
+                        model_responses: String::new(),
+                        model_chat: String::new(),
+                        model_generate_content: String::new(),
+                        min_interval_secs: 0,
+                        last_check_status: String::new(),
+                        last_check_at: None,
+                        notes: String::new(),
+                        updated_at: 0,
+                    };
+                    store::insert_target(conn, &target, now)?;
+                    Ok::<_, anyhow::Error>((environment_id, agent_id, provider_id))
+                })
+                .unwrap();
+            Self {
+                db,
+                data_dir,
+                _temp: temp,
+                environment_id,
+                agent_id,
+                provider_id,
+            }
+        }
+
+        fn revision(&self) -> i64 {
+            self.db
+                .with(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT revision FROM environments WHERE id = ?1",
+                        [self.environment_id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap()
+        }
+
+        fn orchestrator(&self) -> Orchestrator {
+            Orchestrator::new(
+                Arc::clone(&self.db),
+                self.data_dir.clone(),
+                OrchestratorConfig {
+                    max_concurrent: 1,
+                    ..OrchestratorConfig::default()
+                },
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_fake_cli(path: &Path) {
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'fake-claude 1.2.3'
+  exit 0
+fi
+
+prompt=""
+take_prompt=0
+for arg in "$@"; do
+  if [ "$take_prompt" = "1" ]; then
+    prompt="$arg"
+    take_prompt=0
+  fi
+  if [ "$arg" = "-p" ]; then
+    take_prompt=1
+  fi
+done
+
+printf 'diagnostic target=%s env=__ENV_SECRET__\n' "$ANTHROPIC_AUTH_TOKEN" >&2
+
+emit_answer() {
+  answer="$1"
+  tool="$2"
+  printf '%s\n' '{"type":"system","subtype":"init","model":"fake-model","session_id":"fake-session"}'
+  if [ "$tool" = "1" ]; then
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"./validator-secret.txt"}},{"type":"text","text":"%s"}]}}\n' "$answer"
+    printf '{"type":"user","message":{"content":[{"type":"tool_result","content":"%s"}]}}\n' "$answer"
+  else
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$answer"
+  fi
+  printf '{"type":"result","is_error":false,"result":"%s","usage":{"input_tokens":11,"output_tokens":3},"num_turns":1}\n' "$answer"
+}
+
+if [ "$FAKE_MODE" = "sleep" ]; then
+  sleep 30
+  exit 0
+fi
+
+if [ "$FAKE_MODE" = "rate" ]; then
+  printf '%s\n' '{"type":"error","error":{"message":"Rate limit exceeded","statusCode":429}}'
+  printf '%s\n' 'HTTP 429 too many requests' >&2
+  exit 1
+fi
+
+if [ "$FAKE_MODE" = "fail" ]; then
+  emit_answer WRONG 0
+  exit 0
+fi
+
+answer=""
+tool=0
+case "$prompt" in
+  Compute\ *\ +\ *)
+    pair=$(printf '%s\n' "$prompt" | sed -n 's/^Compute \([0-9][0-9]*\) + \([0-9][0-9]*\)\..*/\1 \2/p')
+    set -- $pair
+    if [ "$#" -eq 2 ]; then
+      answer=$(( $1 + $2 ))
+    fi
+    ;;
+  Use\ your\ file\ reading\ tool*)
+    answer=$(cat ./validator-secret.txt 2>/dev/null)
+    tool=1
+    ;;
+  Remember\ the\ code\ word\ *)
+    code=$(printf '%s\n' "$prompt" | sed -n 's/^Remember the code word \([A-Z0-9-]*\)\..*/\1/p')
+    printf '%s' "$code" > "$HOME/.fake-agent-memory"
+    answer="OK"
+    ;;
+  *code\ word*)
+    answer=$(cat "$HOME/.fake-agent-memory" 2>/dev/null)
+    ;;
+  *)
+    answer="OK"
+    ;;
+esac
+
+emit_answer "$answer" "$tool"
+exit 0
+"#;
+        let script = script.replace("__ENV_SECRET__", ENV_SECRET);
+        fs::write(path, script).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cell_end_to_end_pass_persists_redacted_evidence() {
+        let fixture = Fixture::new("pass");
+        let revision_before = fixture.revision();
+        let orchestrator = fixture.orchestrator();
+
+        let report = orchestrator
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                Scenario::ALL.to_vec(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.conclusion, CellStatus::Pass);
+        assert!(report.error.is_none(), "report error: {:?}", report.error);
+        assert_eq!(report.scenarios.len(), 3);
+        assert!(report
+            .scenarios
+            .iter()
+            .all(|scenario| scenario.status == StepStatus::Pass));
+        assert!(report
+            .scenarios
+            .iter()
+            .all(|scenario| !scenario.artifact_path.is_empty()));
+        assert!(fixture.revision() > revision_before);
+        assert!(!fixture
+            .data_dir
+            .join("sandboxes")
+            .join(report.run_id.to_string())
+            .join("basic")
+            .exists());
+
+        #[derive(Debug)]
+        struct Row {
+            status: String,
+            reason: String,
+            command: String,
+            stdout: String,
+            stderr: String,
+            artifact_path: String,
+            tool_calls: Option<i64>,
+        }
+
+        let (run_status, run_completed, cell_status, summary, version, input_tokens, rows, audits) =
+            fixture
+                .db
+                .with({
+                    let run_id = report.run_id;
+                    let cell_result_id = report.cell_result_id;
+                    move |conn| {
+                        let (run_status, run_completed): (String, i64) = conn.query_row(
+                            "SELECT status, completed FROM runs WHERE id = ?1",
+                            [run_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        let (cell_status, summary, version, input_tokens): (
+                            String,
+                            String,
+                            String,
+                            Option<i64>,
+                        ) = conn.query_row(
+                            "SELECT status, summary, agent_version, input_tokens FROM cell_results WHERE id = ?1",
+                            [cell_result_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )?;
+                        let mut stmt = conn.prepare(
+                            "SELECT status, reason_code, command, stdout_excerpt, stderr_excerpt, artifact_path, tool_calls
+                             FROM scenario_results WHERE cell_result_id = ?1 ORDER BY id",
+                        )?;
+                        let rows = stmt
+                            .query_map([cell_result_id], |row| {
+                                Ok(Row {
+                                    status: row.get(0)?,
+                                    reason: row.get(1)?,
+                                    command: row.get(2)?,
+                                    stdout: row.get(3)?,
+                                    stderr: row.get(4)?,
+                                    artifact_path: row.get(5)?,
+                                    tool_calls: row.get(6)?,
+                                })
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        let audits: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM audit_log WHERE action IN ('run_started', 'run_finished')",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        Ok::<_, anyhow::Error>((
+                            run_status,
+                            run_completed,
+                            cell_status,
+                            summary,
+                            version,
+                            input_tokens,
+                            rows,
+                            audits,
+                        ))
+                    }
+                })
+                .unwrap();
+
+        assert_eq!(run_status, "done");
+        assert_eq!(run_completed, 1);
+        assert_eq!(cell_status, "pass");
+        assert_eq!(summary, "");
+        assert_eq!(version, "1.2.3");
+        assert!(input_tokens.unwrap_or(0) >= 33);
+        assert_eq!(rows.len(), 3);
+        assert!(audits >= 2);
+        assert!(rows.iter().all(|row| row.status == "pass"));
+        assert!(rows.iter().all(|row| row.reason == "ok"));
+        assert!(rows.iter().any(|row| row.tool_calls.unwrap_or(0) > 0));
+
+        let public_dir = fixture
+            .data_dir
+            .join("artifacts")
+            .join("public")
+            .join(report.run_id.to_string());
+        assert!(public_dir.is_dir(), "public artifact dir missing");
+        let mut public_text = String::new();
+        let mut file_count = 0;
+        for entry in fs::read_dir(&public_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                file_count += 1;
+                public_text.push_str(&fs::read_to_string(&path).unwrap());
+                public_text.push('\n');
+            }
+        }
+        assert!(file_count >= 9, "expected command/stdout/stderr artifacts");
+        assert!(!public_text.contains(TARGET_SECRET));
+        assert!(!public_text.contains(ENV_SECRET));
+        assert!(public_text.contains("***"));
+        assert!(rows.iter().all(|row| {
+            !row.command.contains(TARGET_SECRET)
+                && !row.stdout.contains(TARGET_SECRET)
+                && !row.stderr.contains(TARGET_SECRET)
+                && !row.command.contains(ENV_SECRET)
+                && !row.stdout.contains(ENV_SECRET)
+                && !row.stderr.contains(ENV_SECRET)
+        }));
+        for row in &rows {
+            assert!(
+                fixture.data_dir.join(&row.artifact_path).is_file(),
+                "artifact path {} does not exist",
+                row.artifact_path
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrong_answer_is_a_compatibility_failure() {
+        let fixture = Fixture::new("fail");
+        let report = fixture
+            .orchestrator()
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.conclusion, CellStatus::Fail);
+        assert_eq!(report.scenarios[0].status, StepStatus::Fail);
+        assert_eq!(report.scenarios[0].reason_code, "answer_missing");
+        assert!(fixture
+            .data_dir
+            .join("sandboxes")
+            .join(report.run_id.to_string())
+            .join("basic")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rate_limit_is_inconclusive_not_a_failure() {
+        let fixture = Fixture::new("rate");
+        let report = fixture
+            .orchestrator()
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.conclusion, CellStatus::Error);
+        assert_eq!(report.scenarios[0].status, StepStatus::Error);
+        assert_eq!(report.scenarios[0].reason_code, "rate_limited");
+        assert_ne!(report.conclusion, CellStatus::Fail);
+
+        let (cell_status, summary): (String, String) = fixture
+            .db
+            .with(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT status, summary FROM cell_results WHERE id = ?1",
+                    [report.cell_result_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(cell_status, "error");
+        assert!(summary.contains("HTTP 429"), "summary: {summary}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_reaches_the_executor_and_is_persisted() {
+        let fixture = Fixture::new("sleep");
+        let orchestrator = fixture.orchestrator();
+        let token = CancellationToken::new();
+        let runner = orchestrator.clone();
+        let cancel = token.clone();
+        let handle = tokio::spawn(async move {
+            runner
+                .run_cell_with_cancellation(
+                    fixture.environment_id,
+                    fixture.agent_id,
+                    fixture.provider_id,
+                    vec![Scenario::Basic],
+                    cancel,
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        token.cancel();
+        let report = tokio::time::timeout(Duration::from_secs(6), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conclusion, CellStatus::Cancelled);
+        assert_eq!(report.scenarios[0].status, StepStatus::Cancelled);
+        assert_eq!(report.scenarios[0].reason_code, "cancelled");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_detection_failure_is_persisted_as_an_error_result() {
+        let fixture = Fixture::new("pass");
+        fixture
+            .db
+            .with(move |conn| {
+                conn.execute(
+                    "UPDATE agents SET binary_path = '/definitely/missing/fake-claude' WHERE key = 'claude-code'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = fixture
+            .orchestrator()
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.conclusion, CellStatus::Error);
+        assert!(report.error.is_some());
+        assert_eq!(report.scenarios[0].status, StepStatus::Error);
+        assert_eq!(report.scenarios[0].reason_code, "spawn_failed");
+        assert_eq!(report.scenarios[0].attempts, 0);
+        let cell_status: String = fixture
+            .db
+            .with(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM cell_results WHERE id = ?1",
+                    [report.cell_result_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(cell_status, "error");
+    }
+
+    #[test]
+    fn duplicate_cell_guard_conflict_is_typed_and_released() {
+        let db = Arc::new(Db::open_memory().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let orchestrator = Orchestrator::new(db, temp.path().join("data"), 1);
+        let key = CellKey {
+            environment_id: 1,
+            agent_id: 2,
+            provider_id: 3,
+        };
+        let guard = orchestrator.try_enter_cell(key).unwrap();
+        let conflict = match orchestrator.try_enter_cell(key) {
+            Ok(_) => panic!("duplicate cell guard unexpectedly acquired"),
+            Err(error) => error,
+        };
+        assert!(conflict.downcast_ref::<CellAlreadyRunning>().is_some());
+        drop(guard);
+        assert!(orchestrator.try_enter_cell(key).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queue_run_next_executes_one_job() {
+        let fixture = Fixture::new("pass");
+        let orchestrator = fixture.orchestrator();
+        orchestrator
+            .enqueue(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .unwrap();
+        assert_eq!(orchestrator.queue_len().unwrap(), 1);
+        let report = orchestrator.run_next().await.unwrap().unwrap();
+        assert_eq!(report.conclusion, CellStatus::Pass);
+        assert_eq!(orchestrator.queue_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn rate_limit_detection_covers_numeric_and_textual_signals() {
+        assert!(detect_rate_limit(r#"{"error":{"statusCode":429}}"#));
+        assert!(detect_rate_limit("HTTP/1.1 429 Too Many Requests"));
+        assert!(detect_rate_limit("Rate limit exceeded"));
+        assert!(!detect_rate_limit("ordinary output"));
+    }
+}
