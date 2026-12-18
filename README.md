@@ -41,14 +41,17 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 ./tokenswitch-validator
 ```
 
-零配置即可运行：默认监听 `0.0.0.0:8790`，数据写入 `./data/`。首次启动生成随机管理员密码到 `data/admin-password`（0600 权限）并打印日志提示。
+零配置即可运行：默认监听 `0.0.0.0:8790`，数据写入 `./data/`。**默认没有登录认证——`/admin` 直接可用**。需要密码保护时启动加 `--admin-password`：
 
-### 首次登录
+```sh
+./tokenswitch-validator --admin-password 'your-secret-password'
+```
 
-1. 浏览器打开 `http://<服务器地址>:8790/login`
-2. 用 `data/admin-password` 里的初始密码登录
-3. 系统强制立即修改密码（修改前无法访问任何其他页面）
-4. 在「设置 → TOTP」扫码绑定二次认证——绑定后登录需要密码 + 动态码
+### 访问面板
+
+1. 浏览器打开 `http://<服务器地址>:8790/admin`——免密模式下直接进入
+2. 启用认证时：用启动指定的密码登录，首次登录强制绑定 TOTP 二次认证（扫码 + 验证一次动态码）
+3. 面板无任何跨域/域名限制：LAN IP、tailscale、端口转发、反向代理、iframe 嵌入，任意路径可达即可用
 
 ## 配置
 
@@ -61,7 +64,7 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 | `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 空 | 对外地址，如 `https://validator.example.org` |
 | `--trusted-proxies` | `TSV_TRUSTED_PROXIES` | 空 | 可信代理 IP/CIDR，逗号分隔 |
 | `--client-ip-header` | `TSV_CLIENT_IP_HEADER` | 空 | 可信代理传递客户端 IP 的头名 |
-| — | `TSV_ADMIN_PASSWORD` | — | 仅首次启动生效的初始密码；不设则随机生成 |
+| `--admin-password` | `TSV_ADMIN_PASSWORD` | 空 | 管理员密码。**空 = 完全免密**；设置后每次启动以它为权威密码覆盖 |
 | — | `RUST_LOG` | `info` | 日志级别 |
 
 ### 关于 `--public-base-url`
@@ -153,8 +156,8 @@ server {
 
 注意三点：
 
-1. **`Host` 必须透传**——嵌入片段推导和 CSRF 校验都依赖它
-2. 会话 Cookie 带 `Secure` 和 `__Host-` 前缀，**HTTPS 下才能登录**；纯 HTTP 仅适合本机/内网测试
+1. **`Host` 建议透传**——嵌入片段按请求 Host 推导，透传后片段地址对访问者有效
+2. 会话 Cookie 不带 `Secure`，纯 HTTP 的 LAN/内网访问可正常登录
 3. 启动参数 `--trusted-proxies` 填代理 IP、`--client-ip-header X-Real-IP`，登录限速才能按真实客户端 IP 分组
 
 ### systemd 单元示例
@@ -178,10 +181,12 @@ WantedBy=multi-user.target
 
 ## 安全模型速览
 
-- 密码 argon2id 哈希；初始密码 0600 落盘，改密后删除
-- TOTP（RFC 6238）二次认证，绑定后强制
+**认证是显式选择加入的**：默认完全免密，任何能访问端口的人都能操作面板——请只在内网/可信网络这样跑，或用 `--admin-password` 启用认证。启用后：
+
+- 密码 argon2id 哈希存储；启动参数是权威来源，每次启动覆盖
+- 首次登录强制绑定 TOTP（RFC 6238）二次认证
 - 登录限速：单 IP 5 次/分，全局 20 次/15 分钟并锁定
-- CSRF：Origin/Host 权威比对 + `SameSite=Strict` Cookie 双层
+- 无 CSRF/跨域/域名限制（自托管多路径可达是常态，面板不设此类障碍）；会话 Cookie `HttpOnly; SameSite=Lax`
 - 沙箱执行：每个场景独立 HOME/work/tmp，进程组杀伤，超时强杀，产物脱敏（密钥永不落库摘录）
 - 数据库单文件 SQLite，0600；备份同理
 

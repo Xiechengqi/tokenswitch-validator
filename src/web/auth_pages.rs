@@ -12,9 +12,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{
-    audit, origin_check_passed, render, ClientIp, SessionToken, WebError, WebState, ASSET_VERSION,
-};
+use super::{audit, render, ClientIp, SessionToken, WebError, WebState, ASSET_VERSION};
 use crate::auth::{self, SessionInfo};
 use crate::store;
 use crate::util;
@@ -40,6 +38,9 @@ struct LoginPage {
 }
 
 pub(crate) async fn login_page(State(state): State<WebState>) -> Result<Response, WebError> {
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
+    }
     let totp_configured = totp_configured(&state).await?;
     let page = LoginPage {
         asset_version: ASSET_VERSION,
@@ -59,12 +60,10 @@ pub(crate) struct LoginForm {
 pub(crate) async fn login_post(
     State(state): State<WebState>,
     ip: ClientIp,
-    headers: axum::http::HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Result<Response, WebError> {
-    if !origin_check_passed(&headers) {
-        let body = crate::web::origin_rejection_body(&headers);
-        return Ok((StatusCode::FORBIDDEN, body).into_response());
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
     }
 
     let now_secs = util::now_millis() / 1000;
@@ -179,11 +178,9 @@ pub(crate) async fn logout_post(State(state): State<WebState>, headers: axum::ht
         let token = token.to_string();
         state.app.sessions.write().await.remove(&token);
     }
-    let mut response = Redirect::to("/login").into_response();
-    let expired = format!(
-        "{}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        auth::SESSION_COOKIE_NAME
-    );
+    let target = if state.app.config.auth_enabled() { "/login" } else { "/admin" };
+    let mut response = Redirect::to(target).into_response();
+    let expired = auth::clear_session_cookie();
     if let Ok(v) = expired.parse() {
         response
             .headers_mut()
@@ -219,6 +216,9 @@ pub(crate) async fn password_page(
     State(state): State<WebState>,
     axum::Extension(SessionToken(token)): axum::Extension<SessionToken>,
 ) -> Result<Response, WebError> {
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
+    }
     let (must_change, _) = session_flags(&state, &token).await;
     let page = PasswordPage {
         asset_version: ASSET_VERSION,
@@ -240,6 +240,9 @@ pub(crate) async fn password_post(
     axum::Extension(SessionToken(token)): axum::Extension<SessionToken>,
     Form(form): Form<PasswordForm>,
 ) -> Result<Response, WebError> {
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
+    }
     let (must_change, _) = session_flags(&state, &token).await;
     let reject = |error: &str| -> Result<Response, WebError> {
         let page = PasswordPage {
@@ -333,6 +336,9 @@ pub(crate) async fn totp_page(
     State(state): State<WebState>,
     axum::Extension(SessionToken(token)): axum::Extension<SessionToken>,
 ) -> Result<Response, WebError> {
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
+    }
     let (_, totp_pending) = session_flags(&state, &token).await;
     let secret = pending_totp_secret(&state).await?;
     let uri = auth::totp_uri(&secret, "TokenSwitch Validator", "admin");
@@ -357,6 +363,9 @@ pub(crate) async fn totp_post(
     axum::Extension(SessionToken(token)): axum::Extension<SessionToken>,
     Form(form): Form<TotpForm>,
 ) -> Result<Response, WebError> {
+    if !state.app.config.auth_enabled() {
+        return Ok(Redirect::to("/admin").into_response());
+    }
     let (_, totp_pending) = session_flags(&state, &token).await;
     let secret = pending_totp_secret(&state).await?;
     let now_secs = (util::now_millis() / 1000) as u64;
@@ -413,29 +422,4 @@ pub(crate) async fn totp_configured(state: &WebState) -> Result<bool, WebError> 
         .await?
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false))
-}
-
-/// Bootstrap the initial password material at router construction time so the
-/// `data/admin-password` file exists from first boot (PLAN §12), not only
-/// after the first login attempt. Never logs the password itself. Called once
-/// from `web::router`; best-effort and deliberately silent on error — the
-/// login flow repeats the same resolution lazily.
-pub(crate) fn bootstrap_initial_password(state: &Arc<crate::AppState>) {
-    let env_pw = std::env::var("TSV_ADMIN_PASSWORD").ok();
-    let data_dir = state.config.data_dir.clone();
-    let result = state
-        .db
-        .with(|conn| auth::bootstrap_admin_password(conn, &data_dir, env_pw.as_deref()));
-    match result {
-        Ok(auth::BootstrapStatus::Initialized(_)) => {
-            tracing::info!(
-                path = %state.config.data_dir.join(auth::INITIAL_PASSWORD_FILE).display(),
-                "initial admin password installed (never logged); change it after first login"
-            );
-        }
-        Ok(auth::BootstrapStatus::Existing) => {}
-        Err(e) => {
-            tracing::warn!(error = %e, "initial password bootstrap failed");
-        }
-    }
 }

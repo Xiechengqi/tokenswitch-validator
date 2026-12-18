@@ -46,6 +46,19 @@ pub struct Config {
     /// Header carrying the client IP when the peer is a trusted proxy
     #[arg(long, env = "TSV_CLIENT_IP_HEADER", default_value = "")]
     pub client_ip_header: String,
+    /// Admin password. When empty (the default) the admin panel is fully
+    /// open: no login, no sessions, no TOTP. When set, exactly this password
+    /// is required to sign in and it is re-installed as the authoritative
+    /// password on every boot.
+    #[arg(long, env = "TSV_ADMIN_PASSWORD", default_value = "")]
+    pub admin_password: String,
+}
+
+impl Config {
+    /// Authentication is opt-in: only an explicit startup password enables it.
+    pub fn auth_enabled(&self) -> bool {
+        !self.admin_password.trim().is_empty()
+    }
 }
 
 impl Config {
@@ -145,25 +158,17 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let db = db::Db::open(&config.data_dir.join("validator.db"))?;
     db.with(|c| seed::seed_if_empty(c, util::now_millis()))?;
-    // §12: on first boot install the initial admin password (env or generated
-    // into data/admin-password); later boots never reset a chosen password.
-    let env_password = std::env::var("TSV_ADMIN_PASSWORD").ok();
-    let bootstrap =
-        db.with(|c| auth::bootstrap_admin_password(c, &config.data_dir, env_password.as_deref()))?;
-    match bootstrap {
-        auth::BootstrapStatus::Existing => {}
-        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::Env) => {
-            info!("admin password initialized from TSV_ADMIN_PASSWORD; first login must change it");
-        }
-        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::File) => {
-            info!("admin password initialized from existing data/admin-password; first login must change it");
-        }
-        auth::BootstrapStatus::Initialized(auth::InitialPasswordSource::Generated) => {
-            info!(
-                path = %config.data_dir.join(auth::INITIAL_PASSWORD_FILE).display(),
-                "initial admin password generated; first login must change it"
-            );
-        }
+    // Authentication is opt-in (§12 revised): without --admin-password the
+    // admin panel is fully open and no credential material is created at all.
+    // With it, the given password is re-installed as authoritative on every
+    // boot (operator-supplied, so no forced change) and any previously chosen
+    // password is replaced.
+    if config.auth_enabled() {
+        let pw = config.admin_password.clone();
+        db.with(move |c| auth::install_startup_password(c, &pw))?;
+        info!("admin authentication enabled via --admin-password");
+    } else {
+        info!("admin authentication disabled; /admin is open (set --admin-password to enable)");
     }
     let (events_tx, _rx) = broadcast::channel::<String>(256);
     let orch_config = runner::orchestrator::OrchestratorConfig {

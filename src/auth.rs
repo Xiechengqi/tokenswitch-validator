@@ -228,6 +228,22 @@ pub fn bootstrap_admin_password(
     Ok(BootstrapStatus::Initialized(initial.source))
 }
 
+/// Install the operator-supplied startup password as authoritative: overwrite
+/// any existing hash and clear the must-change flag (the operator chose this
+/// password, so there is nothing to force). Re-applied on every boot while
+/// `--admin-password` is set, making the startup flag the single source of
+/// truth for authentication.
+pub fn install_startup_password(conn: &Connection, password: &str) -> Result<()> {
+    ensure!(
+        password.chars().count() >= MIN_PASSWORD_LEN,
+        "admin password must be at least {} characters",
+        MIN_PASSWORD_LEN
+    );
+    store::set_setting(conn, PASSWORD_HASH_KEY, &hash_password(password))?;
+    store::set_setting(conn, PASSWORD_MUST_CHANGE_KEY, "0")?;
+    Ok(())
+}
+
 /// Whether the current admin password is still the initial one and must be
 /// changed before the rest of the admin panel unlocks.
 pub fn must_change_password(conn: &Connection) -> Result<bool> {
@@ -745,15 +761,15 @@ fn parse_authority_url(url: &str) -> Option<UrlParts> {
 // ---------------------------------------------------------------------------
 
 /// Session cookie name. The `__Host-` prefix pins it to this host over HTTPS.
-pub const SESSION_COOKIE_NAME: &str = "__Host-tsv_session";
+pub const SESSION_COOKIE_NAME: &str = "tsv_session";
 
 /// Build the `Set-Cookie` value for a session token, in the fixed format
-/// `__Host-tsv_session=...; Secure; HttpOnly; SameSite=Strict; Path=/`.
+/// `tsv_session=...; HttpOnly; SameSite=Lax; Path=/`. No `Secure` flag: the
 /// Tokens are hex, so no encoding is needed. Deployments that need a
-/// non-Secure variant (plain HTTP development) build their own string.
+/// panel is served over plain HTTP on LANs and browsers refuse Secure cookies there.
 pub fn session_cookie(token: &str) -> String {
     format!(
-        "{}={}; Secure; HttpOnly; SameSite=Strict; Path=/",
+        "{}={}; HttpOnly; SameSite=Lax; Path=/",
         SESSION_COOKIE_NAME, token
     )
 }
@@ -763,7 +779,7 @@ pub fn session_cookie(token: &str) -> String {
 /// already-zero lifetime.
 pub fn clear_session_cookie() -> String {
     format!(
-        "{}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
         SESSION_COOKIE_NAME
     )
 }
@@ -1381,7 +1397,7 @@ mod tests {
         let cookie = session_cookie("abc123");
         assert_eq!(
             cookie,
-            "__Host-tsv_session=abc123; Secure; HttpOnly; SameSite=Strict; Path=/"
+            "tsv_session=abc123; HttpOnly; SameSite=Lax; Path=/"
         );
         assert!(cookie.starts_with(&format!("{}=", SESSION_COOKIE_NAME)));
     }
@@ -1391,7 +1407,7 @@ mod tests {
         let cookie = clear_session_cookie();
         assert_eq!(
             cookie,
-            "__Host-tsv_session=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            "tsv_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         );
     }
 
@@ -1405,7 +1421,7 @@ mod tests {
     fn cookie_parse_simple() {
         let t = token64();
         assert_eq!(
-            session_token_from_cookie_header(&format!("__Host-tsv_session={}", t)),
+            session_token_from_cookie_header(&format!("tsv_session={}", t)),
             Some(t.clone())
         );
     }
@@ -1413,10 +1429,10 @@ mod tests {
     #[test]
     fn cookie_parse_among_others() {
         let t = token64();
-        let header = format!("other=1; __Host-tsv_session={}; theme=dark", t);
+        let header = format!("other=1; tsv_session={}; theme=dark", t);
         assert_eq!(session_token_from_cookie_header(&header), Some(t.clone()));
         // Tight spacing and no spacing both work.
-        let header = format!("other=1;__Host-tsv_session={}", t);
+        let header = format!("other=1;tsv_session={}", t);
         assert_eq!(session_token_from_cookie_header(&header), Some(t));
     }
 
@@ -1428,15 +1444,15 @@ mod tests {
         assert_eq!(session_token_from_cookie_header(""), None);
         // Too short / too long / non-hex.
         assert_eq!(
-            session_token_from_cookie_header("__Host-tsv_session=abc123"),
+            session_token_from_cookie_header("tsv_session=abc123"),
             None
         );
         assert_eq!(
-            session_token_from_cookie_header(&format!("__Host-tsv_session={}ff", t)),
+            session_token_from_cookie_header(&format!("tsv_session={}ff", t)),
             None
         );
         assert_eq!(
-            session_token_from_cookie_header(&format!("__Host-tsv_session={}", "z".repeat(64))),
+            session_token_from_cookie_header(&format!("tsv_session={}", "z".repeat(64))),
             None
         );
         // A cookie merely prefixed by the name must not match.
@@ -1451,10 +1467,10 @@ mod tests {
         let t = token64();
         // A malformed name-only pair does not abort the scan: a later valid
         // pair is still found.
-        let header = format!("__Host-tsv_session; other=1; __Host-tsv_session={}", t);
+        let header = format!("tsv_session; other=1; tsv_session={}", t);
         assert_eq!(session_token_from_cookie_header(&header), Some(t.clone()));
         // A name-only pair alone yields nothing.
-        assert_eq!(session_token_from_cookie_header("__Host-tsv_session"), None);
+        assert_eq!(session_token_from_cookie_header("tsv_session"), None);
     }
 
     // -- password storage in settings --
@@ -1599,6 +1615,7 @@ mod tests {
             public_base_url: "https://validator.example".to_string(),
             trusted_proxies: String::new(),
             client_ip_header: String::new(),
+            admin_password: String::new(),
         }
     }
 
@@ -1686,7 +1703,7 @@ mod tests {
     }
 
     fn authed_cookie(token: &str) -> String {
-        format!("__Host-tsv_session={}", token)
+        format!("tsv_session={}", token)
     }
 
     #[tokio::test]

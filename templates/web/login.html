@@ -20,7 +20,7 @@
     </div>
     <div class="card">
       <h1 class="card-title">管理员登录 / Sign in</h1>
-      <p class="field-hint mt6 mb14">初始密码在数据目录的 <span class="mono">admin-password</span> 文件里，或由 <span class="mono">TSV_ADMIN_PASSWORD</span> 指定。</p>
+      <p class="field-hint mt6 mb14">密码即启动时 <span class="mono">--admin-password</span>（或 <span class="mono">TSV_ADMIN_PASSWORD</span>）指定的值。</p>
       {% if !error.is_empty() %}
       <div class="alert alert-err" role="alert">{{ error }}</div>
       {% endif %}

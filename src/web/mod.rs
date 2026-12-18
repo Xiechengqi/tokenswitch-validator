@@ -1,6 +1,7 @@
 //! Admin web layer (PLAN §9, S1.7–S1.14): server-rendered pages with askama,
-//! cookie-session authentication, Origin CSRF checks and embedded static
-//! assets.
+//! optional cookie-session authentication and embedded static assets.
+//! Authentication is opt-in: unless `--admin-password` is given at startup
+//! the admin panel is fully open and no origin/domain restriction applies.
 //!
 //! Everything is mounted by [`router`]; the integration in `main.rs` only
 //! needs `mod web;` plus `.merge(web::router(state.clone()))` before
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -51,7 +52,6 @@ pub struct SessionToken(pub String);
 /// everything under `/assets/`; the plan's `/api/v1`, `/embed` and `/healthz`
 /// public surface is outside this module.
 pub fn router(state: Arc<AppState>) -> Router {
-    auth_pages::bootstrap_initial_password(&state);
     let web = WebState { app: state };
 
     // Authenticated admin area. `route_layer` is scoped to exactly these
@@ -134,7 +134,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 // ---------------------------------------------------------------------------
 
 /// Admin authentication gate, per PLAN §12/S1.6:
-/// - POSTs with an `Origin` header must match the public base URL (CSRF);
+/// - fully open unless `--admin-password` was given at startup;
 /// - the session cookie must map to a live in-memory session;
 /// - sessions flagged `must_change_password` / `totp_pending` are confined to
 ///   the respective forced-flow pages;
@@ -145,10 +145,14 @@ async fn admin_auth_mw(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if request.method() == Method::POST && !origin_check_passed(request.headers()) {
-        let body = origin_rejection_body(request.headers());
-        tracing::warn!(body = %body.trim(), "POST rejected by origin check");
-        return (StatusCode::FORBIDDEN, body).into_response();
+    // Open mode: no startup password was given, so the admin panel is fully
+    // public. Handlers that extract a SessionToken receive a sentinel so the
+    // extractor never fails; the token is never validated against anything.
+    if !state.app.config.auth_enabled() {
+        request
+            .extensions_mut()
+            .insert(SessionToken(String::new()));
+        return next.run(request).await;
     }
 
     let htmx = request.headers().contains_key("hx-request");
@@ -190,17 +194,17 @@ async fn admin_auth_mw(
     next.run(request).await
 }
 
-/// PLAN §12 admin response headers. `unsafe-inline` is granted to styles only:
-/// htmx is configured with `allowEval: false` and no inline scripts exist, so
-/// script execution stays limited to same-origin files.
+/// Admin response headers. No cross-origin or embedding restriction is
+/// applied: the panel may be framed, proxied and reached through any number
+/// of names at once. `unsafe-inline` is granted to styles only: htmx is
+/// configured with `allowEval: false` and no inline scripts exist.
 async fn security_headers_mw(State(_state): State<WebState>, request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-         font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
-         base-uri 'none'; form-action 'self'"
+         font-src 'self'; script-src 'self'; connect-src 'self'"
             .parse()
             .expect("static CSP header is valid"),
     );
@@ -211,16 +215,6 @@ async fn security_headers_mw(State(_state): State<WebState>, request: Request, n
     headers.insert(
         header::REFERRER_POLICY,
         "no-referrer".parse().expect("static header is valid"),
-    );
-    headers.insert(
-        header::X_FRAME_OPTIONS,
-        "DENY".parse().expect("static header is valid"),
-    );
-    headers.insert(
-        header::STRICT_TRANSPORT_SECURITY,
-        "max-age=31536000; includeSubDomains"
-            .parse()
-            .expect("static header is valid"),
     );
     response
 }
@@ -241,103 +235,6 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
         }
     }
     None
-}
-
-/// CSRF origin check for POSTs. The invariant is Origin authority == Host
-/// authority: the browser only attaches the host-scoped session cookie when
-/// the request targets this service, and on a genuine same-site form POST it
-/// derives both headers from the same URL. A cross-site attacker's Origin can
-/// never match our Host. Comparing against the configured public base URL
-/// instead would break legitimate access for a self-hosted service that is
-/// naturally reachable through several names at once (LAN IP, tailscale IP,
-/// hostname, reverse-proxy domain) without buying any security. A missing
-/// Origin header passes: browsers always send it on cross-site form POSTs,
-/// and the SameSite=Strict session cookie never leaves the origin anyway, so
-/// a headerless POST can only come from a non-browser client.
-pub(crate) fn origin_check_passed(headers: &HeaderMap) -> bool {
-    origin_verdict(headers).passed()
-}
-
-#[derive(Debug)]
-pub(crate) enum OriginVerdict {
-    NoOriginHeader,
-    NullOrigin,
-    Matched,
-    Mismatch { origin: String, host: String },
-    NoHost,
-    BadOriginEncoding,
-}
-
-impl OriginVerdict {
-    pub(crate) fn passed(&self) -> bool {
-        match self {
-            // A missing Origin can only come from a non-browser client.
-            OriginVerdict::NoOriginHeader => true,
-            // Sandboxed frames and some privacy-preserving or proxying setups
-            // serialize the origin as `null`. SameSite=Strict is the primary
-            // CSRF control and already covers cookie-bearing browsers here.
-            OriginVerdict::NullOrigin => true,
-            OriginVerdict::Matched => true,
-            _ => false,
-        }
-    }
-}
-
-pub(crate) fn origin_verdict(headers: &HeaderMap) -> OriginVerdict {
-    let origin = match headers.get(header::ORIGIN) {
-        None => return OriginVerdict::NoOriginHeader,
-        Some(v) => match v.to_str() {
-            Ok(o) => o,
-            Err(_) => return OriginVerdict::BadOriginEncoding,
-        },
-    };
-    if origin == "null" {
-        return OriginVerdict::NullOrigin;
-    }
-    match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-        Some(host) => {
-            if origin_matches_host(origin, host) {
-                OriginVerdict::Matched
-            } else {
-                OriginVerdict::Mismatch {
-                    origin: origin.to_string(),
-                    host: host.to_string(),
-                }
-            }
-        }
-        None => OriginVerdict::NoHost,
-    }
-}
-
-/// 403 body for a failed origin check. Origin and Host are not secrets; echoing
-/// them makes access-path header rewrites (proxies, tunnels, panels) visible
-/// to the operator instead of undiagnosable.
-pub(crate) fn origin_rejection_body(headers: &HeaderMap) -> String {
-    match origin_verdict(headers) {
-        OriginVerdict::Mismatch { origin, host } => format!(
-            "origin not allowed\n\nserver received:\n  Origin: {origin}\n  Host:   {host}\n\n这两个值在合法同站请求中必须一致。如果你的访问链路经过代理/隧道/内网穿透面板改写了其中任何一个，请改用直连路径访问，或在反向代理中正确透传 Host 头。\n"
-        ),
-        OriginVerdict::NoHost => "origin not allowed (missing Host header)\n".to_string(),
-        OriginVerdict::BadOriginEncoding => "origin not allowed (invalid Origin header)\n".to_string(),
-        other => format!("origin not allowed ({other:?})\n"),
-    }
-}
-
-/// Compare the authority of an Origin header value with a Host header value.
-/// Both are browser-derived from the same URL, so a case-insensitive exact
-/// authority match is the correct strictness.
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    let parsed = url::Url::parse(origin);
-    match parsed {
-        Ok(u) => {
-            let authority = match u.port() {
-                Some(port) => format!("{}:{}", u.host_str().unwrap_or(""), port),
-                None => u.host_str().unwrap_or("").to_string(),
-            };
-            !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim())
-        }
-        Err(_) => false,
-    }
 }
 
 fn redirect_or_hx(htmx: bool, location: &str) -> Response {
@@ -628,58 +525,6 @@ pub(crate) async fn sse_events(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn origin_host_fallback_unconfigured() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
-        headers.insert(header::HOST, "100.117.184.61:8790".parse().unwrap());
-        assert!(origin_check_passed(&headers));
-
-        // Cross-origin attack: Origin does not match Host.
-        headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
-        assert!(!origin_check_passed(&headers));
-
-        // Missing Host with empty config fails closed when Origin present.
-        let mut bare = HeaderMap::new();
-        bare.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
-        assert!(!origin_check_passed(&bare));
-
-        // Missing Origin still passes (non-browser client).
-        let empty = HeaderMap::new();
-        assert!(origin_check_passed(&empty));
-    }
-
-    #[test]
-    fn origin_null_and_diagnostics() {
-        // null origin passes (sandboxed frames, privacy browsers); SameSite=Strict is primary.
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, "null".parse().unwrap());
-        headers.insert(header::HOST, "example.com:8790".parse().unwrap());
-        assert!(origin_check_passed(&headers));
-
-        // mismatch verdict carries both values for diagnosis.
-        headers.insert(header::ORIGIN, "http://localhost:8790".parse().unwrap());
-        headers.insert(header::HOST, "127.0.0.1:8790".parse().unwrap());
-        assert!(!origin_check_passed(&headers));
-        match origin_verdict(&headers) {
-            OriginVerdict::Mismatch { origin, host } => {
-                assert_eq!(origin, "http://localhost:8790");
-                assert_eq!(host, "127.0.0.1:8790");
-            }
-            other => panic!("expected mismatch, got {other:?}"),
-        }
-        let body = origin_rejection_body(&headers);
-        assert!(body.contains("http://localhost:8790"));
-        assert!(body.contains("127.0.0.1:8790"));
-    }
-
-    #[test]
-    fn origin_host_fallback_case_and_port() {
-        assert!(origin_matches_host("http://EXAMPLE.com:8790", "example.com:8790"));
-        assert!(!origin_matches_host("http://example.com:8790", "example.com:9999"));
-        assert!(!origin_matches_host("not a url", "example.com"));
-    }
-
     use super::*;
     use crate::db::Db;
     use crate::{seed, Config};
@@ -694,7 +539,20 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    const TEST_PASSWORD: &str = "test-startup-password";
+
     fn harness() -> Harness {
+        harness_with(None)
+    }
+
+    /// Harness with authentication enabled, as if `--admin-password` had been
+    /// given at startup: the password hash is installed exactly like main.rs
+    /// does it (no forced change, no bootstrap file).
+    fn authed_harness() -> Harness {
+        harness_with(Some(TEST_PASSWORD))
+    }
+
+    fn harness_with(admin_password: Option<&str>) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Db::open_memory().expect("memory db");
         let now = util::now_millis();
@@ -723,12 +581,17 @@ mod tests {
             Ok(())
         })
         .expect("seed");
+        if let Some(pw) = admin_password {
+            db.with(|conn| auth::install_startup_password(conn, pw).map_err(Into::into))
+                .expect("install startup password");
+        }
         let config = Config {
             listen: "127.0.0.1:0".to_string(),
             data_dir: dir.path().to_path_buf(),
             public_base_url: String::new(),
             trusted_proxies: String::new(),
             client_ip_header: String::new(),
+            admin_password: admin_password.unwrap_or_default().to_string(),
         };
         let orch_dir = tempfile::tempdir().expect("orch tempdir");
         let orch_db = crate::db::Db::open(&orch_dir.path().join("orch.db")).expect("orch db");
@@ -786,20 +649,13 @@ mod tests {
         raw.split(';').next().expect("cookie pair").to_string()
     }
 
-    fn initial_password(dir: &PathBuf) -> String {
-        std::fs::read_to_string(dir.join(auth::INITIAL_PASSWORD_FILE))
-            .expect("initial password file")
-            .trim()
-            .to_string()
-    }
-
-    /// Drive the entire first-run story through the real middleware and
-    /// handlers: redirect → login → forced password change → forced TOTP
-    /// binding → dashboard, then spot-check every other page renders.
+    /// Drive the authentication story through the real middleware and
+    /// handlers with a startup password: redirect → login → forced TOTP
+    /// binding → dashboard, then spot-check every other page renders. There
+    /// is no forced password change: the operator chose the password.
     #[tokio::test]
-    async fn full_first_run_flow_and_page_smoke() {
-        let h = harness();
-        let data_dir = h.state.config.data_dir.clone();
+    async fn auth_mode_flow_and_page_smoke() {
+        let h = authed_harness();
 
         // 1. Unauthenticated /admin redirects to /login.
         let response = get(&h.router, "/admin", None).await;
@@ -819,45 +675,31 @@ mod tests {
         let response = post_form(&h.router, "/login", "password=wrong-password", None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        // 4. Correct initial password sets the cookie and forces the change.
-        let password = initial_password(&data_dir);
-        let form = format!("password={}", urlencoding(&password));
+        // 4. Correct startup password sets the cookie and heads for TOTP
+        //    binding (no forced password change: the operator chose it).
+        let form = format!("password={}", urlencoding(TEST_PASSWORD));
         let response = post_form(&h.router, "/login", &form, None).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "login redirects");
         let cookie = cookie_from(&response);
         assert!(cookie.starts_with(auth::SESSION_COOKIE_NAME));
         let location = response.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert_eq!(location, "/admin/password");
+        assert_eq!(location, "/admin/totp");
 
-        // 5. The session is confined to the forced flow until finished.
+        // 5. The session is confined to the TOTP flow until finished.
         let response = get(&h.router, "/admin", Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
-            Some("/admin/password")
-        );
-
-        // 6. Change the password; next stop is TOTP binding.
-        let response = post_form(
-            &h.router,
-            "/admin/password",
-            "new_password=correct-horse-battery&confirm_password=correct-horse-battery",
-            Some(&cookie),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "password change redirects");
         assert_eq!(
             response.headers().get("location").and_then(|v| v.to_str().ok()),
             Some("/admin/totp")
         );
 
-        // 7. TOTP page renders a QR code svg.
+        // 6. TOTP page renders a QR code svg.
         let response = get(&h.router, "/admin/totp", Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
         assert!(body.contains("<svg"), "qr svg renders");
 
-        // 8. Verify with the real current TOTP code.
+        // 7. Verify with the real current TOTP code.
         let secret = h
             .state
             .db
@@ -873,7 +715,7 @@ mod tests {
             Some("/admin")
         );
 
-        // 9. Fully authenticated: every page renders. Assert status and that
+        // 8. Fully authenticated: every page renders. Assert status and that
         // the HTML shell actually made it out.
         let pages = [
             "/admin",
@@ -904,7 +746,7 @@ mod tests {
             assert!(body.contains("<html"), "{} renders the html shell", path);
         }
 
-        // 10. Edit pages render for the seeded rows.
+        // 9. Edit pages render for the seeded rows.
         let (agent_id, provider_id) = h
             .state
             .db
@@ -923,7 +765,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK, "{} renders", path);
         }
 
-        // 11. The cell drawer fragment and run detail render too.
+        // 10. The cell drawer fragment and run detail render too.
         let (agent_key, provider_key) = h
             .state
             .db
@@ -957,13 +799,63 @@ mod tests {
         let body = body_string(response).await;
         assert_eq!(status, StatusCode::OK, "run detail renders: {}", &body[..200.min(body.len())]);
 
-        // 12. Static assets serve with the right content type.
+        // 11. Static assets serve with the right content type.
         let response = get(&h.router, "/assets/style.css", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let ct = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(ct.starts_with("text/css"), "css content type: {}", ct);
         let response = get(&h.router, "/assets/htmx.min.js", None).await;
         assert_eq!(response.status(), StatusCode::OK, "htmx asset serves");
+    }
+
+    /// Open mode (no --admin-password): the whole panel — including POSTs —
+    /// is reachable with no cookie, no login and no Origin/Host requirements.
+    #[tokio::test]
+    async fn open_mode_full_access_without_credentials() {
+        let h = harness();
+
+        // /login itself is out of the way.
+        let response = get(&h.router, "/login", None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/admin")
+        );
+
+        // Every admin page renders without any cookie.
+        for path in ["/admin", "/admin/matrix", "/admin/runs", "/admin/settings", "/admin/agents"] {
+            let response = get(&h.router, path, None).await;
+            let status = response.status();
+            let body = body_string(response).await;
+            assert!(
+                status == StatusCode::OK,
+                "open mode {} renders 200, got {} — {}",
+                path, status, &body[..160.min(body.len())]
+            );
+        }
+
+        // POSTs sail through with no Origin header at all — and a foreign
+        // Origin makes no difference either, there is no domain restriction.
+        let response = post_form(&h.router, "/admin/settings",
+            "concurrency=2&daily_invocation_budget=200&retry_on_error=1&retry_backoff_secs=300&s_basic=on&s_tool=on&paused=off&stale_after_days=7&keep_sandboxes=failed&artifact_retention_days=14&min_free_disk_mb=1024&public_base_url=&default_public_env=test&display_utc_offset_minutes=480&public_rate_limit_per_min=30&embed_default_lang=zh&embed_frame_ancestors=&schedule=off&version_check_interval_mins=60&webhook_url=&contract_source_url=",
+            None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "open mode settings POST works");
+
+        let mut evil = Request::builder()
+            .method("POST")
+            .uri("/admin/settings")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", "http://evil.example")
+            .header("host", "anything-else:8790");
+        let request = evil.body(Body::from("concurrency=3&daily_invocation_budget=200&retry_on_error=1&retry_backoff_secs=300&s_basic=on&s_tool=on&paused=off&stale_after_days=7&keep_sandboxes=failed&artifact_retention_days=14&min_free_disk_mb=1024&public_base_url=&default_public_env=test&display_utc_offset_minutes=480&public_rate_limit_per_min=30&embed_default_lang=zh&embed_frame_ancestors=&schedule=off&version_check_interval_mins=60&webhook_url=&contract_source_url=")).expect("request");
+        let response = h.router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "no origin restriction in open mode");
+
+        // The forced-flow pages are meaningless and step aside.
+        let response = get(&h.router, "/admin/password", None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = get(&h.router, "/admin/totp", None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
     }
 
     /// `url` crate form-encoding for the password, enough for the generated
@@ -983,10 +875,8 @@ mod tests {
 
     #[tokio::test]
     async fn logout_clears_session_and_cookie() {
-        let h = harness();
-        let data_dir = h.state.config.data_dir.clone();
-        let password = initial_password(&data_dir);
-        let form = format!("password={}", urlencoding(&password));
+        let h = authed_harness();
+        let form = format!("password={}", urlencoding(TEST_PASSWORD));
         let response = post_form(&h.router, "/login", &form, None).await;
         let cookie = cookie_from(&response);
 
@@ -1008,20 +898,12 @@ mod tests {
         );
     }
 
-    /// Login plus the two forced flows, returning a cookie that reaches the
-    /// whole admin panel.
+    /// Login plus the forced TOTP flow, returning a cookie that reaches the
+    /// whole admin panel. Needs an authed harness.
     async fn fully_authenticated_cookie(h: &Harness) -> String {
-        let password = initial_password(&h.state.config.data_dir);
-        let form = format!("password={}", urlencoding(&password));
+        let form = format!("password={}", urlencoding(TEST_PASSWORD));
         let response = post_form(&h.router, "/login", &form, None).await;
         let cookie = cookie_from(&response);
-        post_form(
-            &h.router,
-            "/admin/password",
-            "new_password=correct-horse-battery&confirm_password=correct-horse-battery",
-            Some(&cookie),
-        )
-        .await;
         // The pending secret is minted lazily on the first render of the
         // binding page, so visit it before reading the setting back.
         get(&h.router, "/admin/totp", Some(&cookie)).await;
@@ -1039,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn crud_roundtrip_smoke() {
-        let h = harness();
+        let h = authed_harness();
         let cookie = fully_authenticated_cookie(&h).await;
 
         // Environment creation validates slugs and lands back on the edit page.

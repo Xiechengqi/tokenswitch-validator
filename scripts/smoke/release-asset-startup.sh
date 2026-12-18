@@ -29,11 +29,10 @@ trap cleanup EXIT
 # 1. CLI surface parses.
 "$BINARY" --help >/dev/null
 
-# 2. Boot with a throwaway data dir. --public-base-url is mandatory.
+# 2. Boot with a throwaway data dir. No auth flags: open mode is the default.
 "$BINARY" \
   --data-dir "$DATA_DIR" \
   --listen "127.0.0.1:${PORT}" \
-  --public-base-url "http://127.0.0.1:${PORT}" \
   >"$LOG_FILE" 2>&1 &
 PID=$!
 
@@ -58,9 +57,10 @@ if [[ -z "$ok" ]]; then
   exit 1
 fi
 
-# 4. Initial admin password must have been generated into the data dir
-#    (proves migrations + bootstrap ran end to end).
-test -s "${DATA_DIR}/admin-password"
+# 4. The admin panel must render in open mode (proves migrations, templates
+#    and the whole web stack ran end to end).
+curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/admin" | grep -q "<html" \
+  || { echo "/admin did not render HTML" >&2; exit 1; }
 
 # 5. Clean shutdown.
 kill "$PID" 2>/dev/null || true

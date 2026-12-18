@@ -1501,11 +1501,11 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 |---|---|
 | 暴露面 | 只提供 HTTP，监听地址由 `TSV_LISTEN` 指定，默认 `127.0.0.1:8790`。对外入口属于部署（§13.1）。tap 只监听 `127.0.0.1` 上的随机端口 |
 | 路径隔离 | 管理功能只在 `/admin` 下，便于审计，也方便部署时单独加访问控制。公开处理函数只读，接触不到任何密钥 |
-| 登录 | 密码以 argon2id 哈希保存；初始密码来自 `TSV_ADMIN_PASSWORD`，没设就在首次启动时生成到 `data/admin-password`（0600）；首次登录必须改密 |
+| 登录 | **修订：认证选择加入**。不设 `--admin-password` 则完全免密、无登录页；设置后以它为权威密码（argon2id 落哈希，每次启动覆盖），首次登录强制绑定 TOTP |
 | 两步验证 | TOTP（RFC 6238），始终强制：首次登录改密后必须扫码绑定，绑定前进不了管理端的其他页面（D13） |
 | 登录限速 | 同一 IP 每分钟最多失败 5 次；全局 15 分钟内失败 20 次就锁定登录 15 分钟，并推送 Webhook |
-| 会话 | 32 字节随机值，存在内存里，7 天过期，重启后需重新登录。Cookie 名为 `__Host-tsv_session`，带 `Secure`、`HttpOnly`、`SameSite=Strict`、`Path=/` |
-| CSRF | 修改类请求要求 `Origin` 权威部分等于请求 `Host` 头，再加上 SameSite=Strict |
+| 会话 | 32 字节随机值，存在内存里，7 天过期，重启后需重新登录。**修订**：Cookie 名为 `tsv_session`，带 `HttpOnly`、`SameSite=Lax`、`Path=/`——不带 `Secure`/`__Host-` 前缀，纯 HTTP 的 LAN/内网访问不再被浏览器丢 cookie |
+| CSRF | **修订：已移除**。自托管服务经 LAN/tailscale/反代/穿透多路径可达，Origin 校验只误杀合法请求买不到安全；面板不设任何跨域/域名限制，可被 iframe 嵌入 |
 | 审计 | 登录成功与失败、配置修改、发起与取消运行、公开与取消公开，都写入 `audit_log` |
 | 管理端响应头 | CSP `default-src 'self'`（字体只放行 Google Fonts）、`frame-ancestors 'none'`、HSTS、`nosniff`、`Referrer-Policy: no-referrer`。htmx 配置 `includeIndicatorStyles: false` 和 `allowEval: false`，不用 `hx-on`，这样 CSP 不需要放开 `unsafe-inline` 和 `unsafe-eval` |
 | 公开端 | 只输出 §10.5 白名单里的字段；防滥用见 §10.7；响应头见 §11 |
@@ -1528,7 +1528,7 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 | 要求 | 原因 |
 |---|---|
 | validator 和各 Agent CLI 装在同一台机器上 | Agent 是 validator 的子进程；tap 只监听 `127.0.0.1` |
-| 对外经 HTTPS 访问，地址与 `TSV_PUBLIC_BASE_URL` 一致 | validator 本身只提供 HTTP。会话 Cookie 带 `__Host-` 前缀和 `Secure`，只能在 HTTPS 下用；嵌入代码和绝对链接用它生成（CSRF 校验按请求 Host 头比对 Origin，多路径可达的自托管服务不被误杀） |
+| 对外经 HTTPS 访问，地址与 `TSV_PUBLIC_BASE_URL` 一致 | validator 本身只提供 HTTP。**修订**：会话 Cookie 不再要求 HTTPS，HTTP 部署可正常登录；嵌入代码和绝对链接用它生成 |
 | 前面有反向代理时，配置可信代理和客户端 IP 头（§13.2） | 公开接口限流和登录限速都按客户端 IP 计数（§10.7、§12） |
 | 中间的缓存层遵从源站的 `Cache-Control` | 公开的 SVG 和 JSON 带 `no-cache`，每次都要回源验证。被强制缓存的话，嵌入就不再实时（§10.4） |
 | 中间的代理不缓冲 `text/event-stream`，空闲超时长于 15 秒 | 管理端靠 SSE 实时更新，每 15 秒发一次心跳（§9.7） |
@@ -1545,7 +1545,7 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 |---|---|---|---|
 | `--listen` | `TSV_LISTEN` | `0.0.0.0:8790` | HTTP 监听地址 |
 | `--data-dir` | `TSV_DATA_DIR` | `./data` | 数据目录（§4.5） |
-| `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 空 | 对外地址，比如 `https://validator.tokenswitch.org`；也是设置项 `public_base_url` 的初值（§5）。可缺省：未配置时嵌入链接按请求 Host 推导、CSRF 回退为 Origin 与 Host 权威部分比对 |
+| `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 空 | 对外地址，比如 `https://validator.tokenswitch.org`；也是设置项 `public_base_url` 的初值（§5）。可缺省：未配置时嵌入链接按请求 Host 推导 |
 | `--trusted-proxies` | `TSV_TRUSTED_PROXIES` | 空 | 可信代理的 IP 或网段，逗号分隔。为空时只用 TCP 对端地址 |
 | `--client-ip-header` | `TSV_CLIENT_IP_HEADER` | 空 | 对端属于可信代理时，从哪个请求头取客户端 IP，比如 `X-Forwarded-For` |
 | — | `TSV_ADMIN_PASSWORD` | 空 | 初始管理员密码；不设就在首次启动时生成到 `data/admin-password` |
