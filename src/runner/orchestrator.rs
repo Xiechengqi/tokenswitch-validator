@@ -250,6 +250,7 @@ pub struct Orchestrator {
     concurrency: Arc<Semaphore>,
     active_cells: Arc<StdMutex<HashSet<CellKey>>>,
     queue: Arc<StdMutex<VecDeque<CellRunRequest>>>,
+    tap: Option<crate::runner::tap::Tap>,
 }
 
 impl Orchestrator {
@@ -271,6 +272,7 @@ impl Orchestrator {
             config,
             active_cells: Arc::new(StdMutex::new(HashSet::new())),
             queue: Arc::new(StdMutex::new(VecDeque::new())),
+            tap: None,
         }
     }
 
@@ -717,6 +719,11 @@ impl Orchestrator {
         .await
     }
 
+    /// Attach a running tap. Must be called before the worker starts.
+    pub fn set_tap(&mut self, tap: crate::runner::tap::Tap) {
+        self.tap = Some(tap);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_scenarios(
         &self,
@@ -754,6 +761,7 @@ impl Orchestrator {
             match self
                 .execute_one_scenario(
                     assembly,
+                    snapshot,
                     &base_context,
                     &templates,
                     &binary_path,
@@ -787,6 +795,7 @@ impl Orchestrator {
     async fn execute_one_scenario(
         &self,
         assembly: &CellAssembly,
+        snapshot: &CellSnapshot,
         base_context: &TemplateContext,
         templates: &CommandTemplates,
         binary_path: &Path,
@@ -825,8 +834,39 @@ impl Orchestrator {
             ));
         }
 
+        // Pre-insert the scenario_results row as running so the tap can
+        // attribute exchanges to it (http_exchanges.scenario_result_id is a
+        // strict foreign key). finalize_cell updates this row in place.
+        let expected_for_insert = spec.expected.clone();
+        let scenario_name = scenario.as_str().to_string();
+        let scenario_result_id = self
+            .db_call(move |conn| {
+                conn.execute(
+                    "INSERT INTO scenario_results (cell_result_id, scenario, status, expected, created_at)
+                     VALUES (?1, ?2, 'running', ?3, ?4)",
+                    params![cell_result_id, scenario_name, expected_for_insert, util::now_millis()],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .await
+            .context("pre-insert scenario_results row")?;
+
         let mut context = base_context.clone();
         context.prompt = spec.first_prompt.clone();
+        let mut tap_token = None;
+        if let Some(tap) = &self.tap {
+            let token = tap
+                .register(crate::runner::tap::TapTarget {
+                    base_url: base_context.base_url.clone(),
+                    protocol: snapshot.protocol.clone(),
+                    scenario_result_id,
+                    turn: 1,
+                    secrets: secrets.clone(),
+                })
+                .await;
+            context.base_url = format!("http://127.0.0.1:{}/{}", tap.port(), token);
+            tap_token = Some((tap.clone(), token));
+        }
         let request = ScenarioRunRequest {
             run_id,
             scenario,
@@ -843,6 +883,9 @@ impl Orchestrator {
             .run_scenario(request)
             .await
             .context("execute scenario process")?;
+        if let Some((tap, token)) = &tap_token {
+            tap.unregister(token).await;
+        }
 
         let mut artifact_paths = std::collections::HashMap::new();
         for outcome in scenario_outcomes(&run) {
@@ -974,12 +1017,13 @@ impl Orchestrator {
             )?;
             let now = util::now_millis();
             for item in &evidence {
-                tx.execute(
-                    "INSERT INTO scenario_results (
-                       cell_result_id, scenario, status, reason_code, detail, attempts,
-                       exit_code, duration_ms, command, expected, assistant_text, tool_calls,
-                       stdout_excerpt, stderr_excerpt, artifact_path, created_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                let updated = tx.execute(
+                    "UPDATE scenario_results SET
+                       status = ?3, reason_code = ?4, detail = ?5, attempts = ?6,
+                       exit_code = ?7, duration_ms = ?8, command = ?9, expected = ?10,
+                       assistant_text = ?11, tool_calls = ?12, stdout_excerpt = ?13,
+                       stderr_excerpt = ?14, artifact_path = ?15
+                     WHERE cell_result_id = ?1 AND scenario = ?2",
                     params![
                         cell_result_id,
                         item.scenario.as_str(),
@@ -996,9 +1040,35 @@ impl Orchestrator {
                         item.stdout_excerpt,
                         item.stderr_excerpt,
                         item.artifact_path,
-                        now,
                     ],
                 )?;
+                if updated == 0 {
+                    tx.execute(
+                        "INSERT INTO scenario_results (
+                           cell_result_id, scenario, status, reason_code, detail, attempts,
+                           exit_code, duration_ms, command, expected, assistant_text, tool_calls,
+                           stdout_excerpt, stderr_excerpt, artifact_path, created_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                        params![
+                            cell_result_id,
+                            item.scenario.as_str(),
+                            item.status.as_str(),
+                            item.reason_code,
+                            item.detail,
+                            item.attempts,
+                            item.exit_code,
+                            item.duration_ms,
+                            item.command,
+                            item.expected,
+                            item.assistant_text,
+                            item.tool_calls,
+                            item.stdout_excerpt,
+                            item.stderr_excerpt,
+                            item.artifact_path,
+                            now,
+                        ],
+                    )?;
+                }
             }
             tx.execute(
                 "UPDATE runs SET status = ?2, completed = 1, finished_at = ?3 WHERE id = ?1",

@@ -171,15 +171,35 @@ async fn main() -> Result<()> {
         events: Some(events_tx.clone()),
         ..runner::orchestrator::OrchestratorConfig::default()
     };
-    let orchestrator = Arc::new(runner::orchestrator::Orchestrator::new(
+    let tap_db = Arc::new(db::Db::open(&config.data_dir.join("validator.db"))?);
+    let (tap, _tap_handle) = runner::tap::Tap::start(tap_db).await?;
+    tracing::info!(port = tap.port(), "tap listener started");
+    let mut orch = runner::orchestrator::Orchestrator::new(
         Arc::new(db::Db::open(&config.data_dir.join("validator.db"))?),
         config.data_dir.clone(),
         orch_config,
-    ));
+    );
+    orch.set_tap(tap);
+    let orchestrator = Arc::new(orch);
     let state = AppState::new(db, config.clone(), orchestrator, events_tx);
 
     let cancel = runner::orchestrator::CancellationToken::new();
-    state.orchestrator.spawn_worker(cancel);
+    state.orchestrator.spawn_worker(cancel.clone());
+
+    let scheduler = Arc::new(scheduler::Scheduler::new(
+        state.db.clone(),
+        state.orchestrator.clone(),
+        scheduler::SchedulerConfig {
+            tick_interval: std::time::Duration::from_secs(60),
+            auto_cooldown: std::time::Duration::from_secs(24 * 3600),
+            clock: Arc::new(scheduler::SystemClock),
+        },
+    ));
+    scheduler.start(cancel.clone());
+
+    let (reconcile_stop_tx, reconcile_stop_rx) = tokio::sync::watch::channel(false);
+    let _reconcile_stop_tx = reconcile_stop_tx; // held to keep the channel alive
+    reconcile::spawn_worker(state.db.clone(), reconcile_stop_rx);
 
     let app = build_router(state);
     let addr: SocketAddr = config.listen.parse().context("listen address")?;

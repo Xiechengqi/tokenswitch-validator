@@ -276,3 +276,137 @@ mod tests {
         assert_eq!(next_recheck_delay_secs(&j, 2000), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Background worker: the database is the queue.
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Load cell results that need a reconciliation attempt right now.
+/// A row qualifies when it finished, has a share target, and its status is
+/// empty (never tried) or `pending` with the next recheck due.
+pub fn due_jobs(conn: &Connection, now: i64) -> Result<Vec<ReconcileJob>> {
+    let mut stmt = conn.prepare(
+        "SELECT cr.id, cr.environment_id, cr.share_id, e.router_url, e.read_token,
+                a.client_family, cr.agent_version, a.router_agent_key, cr.started_at, cr.finished_at
+         FROM cell_results cr
+         JOIN environments e ON e.id = cr.environment_id
+         JOIN agents a ON a.id = cr.agent_id
+         WHERE cr.finished_at IS NOT NULL
+           AND cr.share_id != ''
+           AND e.read_token != ''
+           AND e.router_url != ''
+           AND cr.reconcile_status IN ('', 'pending')
+         ORDER BY cr.id DESC
+         LIMIT 50",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ReconcileJob {
+            cell_result_id: row.get(0)?,
+            environment_id: row.get(1)?,
+            share_id: row.get(2)?,
+            router_url: row.get(3)?,
+            read_token: row.get(4)?,
+            client_family: row.get(5)?,
+            client_version: row.get::<_, String>(6)?,
+            router_agent_key: row.get(7)?,
+            started_at: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+            finished_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+            first_attempt_at: 0,
+            attempts: 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    // Drop rows whose recheck is not due yet.
+    let now_secs = now / 1000;
+    out.retain(|job| {
+        if job.started_at == 0 || job.finished_at == 0 {
+            return false;
+        }
+        // First attempt: 20 seconds after the cell finished (§6.13).
+        let first_due = job.finished_at / 1000 + 20;
+        if now_secs < first_due {
+            return false;
+        }
+        // Terminal window already elapsed rows still get one terminal pass.
+        true
+    });
+    Ok(out)
+}
+
+/// Run one reconciliation pass over all due jobs.
+pub async fn run_once(db: &Arc<crate::db::Db>, client: &reqwest::Client) -> Result<usize> {
+    let now = crate::util::now_millis();
+    let jobs = db.with(|conn| due_jobs(conn, now))?;
+    let mut processed = 0;
+    for mut job in jobs {
+        // Attempt metadata lives only in memory per pass; terminal state is what persists.
+        job.first_attempt_at = job.finished_at + 20_000;
+        job.attempts = 0;
+        let verdict = match query_logs(client, &job).await {
+            Ok(entries) => {
+                let v = judge(&entries, &job);
+                if v == ReconcileVerdict::Pending {
+                    let elapsed = now / 1000 - job.finished_at / 1000;
+                    if elapsed >= NOT_FOUND_AFTER_SECS {
+                        ReconcileVerdict::NotFound
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                }
+            }
+            Err(_) => ReconcileVerdict::Pending,
+        };
+        // Pending rows stay pending until the terminal window elapses.
+        let persist_as = match &verdict {
+            ReconcileVerdict::Pending => {
+                let elapsed = now / 1000 - job.finished_at / 1000;
+                if elapsed >= NOT_FOUND_AFTER_SECS {
+                    ReconcileVerdict::NotFound
+                } else {
+                    ReconcileVerdict::Pending
+                }
+            }
+            other => other.clone(),
+        };
+        let now2 = crate::util::now_millis();
+        db.with(|conn| persist_verdict(conn, &job, &persist_as, now2))?;
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+/// Spawn the periodic reconciliation worker.
+pub fn spawn_worker(db: Arc<crate::db::Db>, mut cancel: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_default();
+        loop {
+            if *cancel.borrow() {
+                return;
+            }
+            let db2 = db.clone();
+            let client2 = client.clone();
+            if let Err(error) = run_once(&db2, &client2).await {
+                tracing::warn!(error = %error, "reconcile pass failed");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}

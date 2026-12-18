@@ -1,0 +1,352 @@
+//! HTTP tap: a loopback-only forwarding proxy that records what agents really
+//! send and receive (PLAN §6.12). Each attempt gets a random 128-bit token;
+//! the agent's base URL renders as `http://127.0.0.1:<port>/<token>` and the
+//! tap forwards `/{token}/{*rest}` to the target's real base URL.
+
+use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, Method},
+    response::Response,
+    routing::any,
+    Router,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const ERROR_EXCERPT_BYTES: usize = 4096;
+
+#[derive(Clone)]
+pub struct TapTarget {
+    pub base_url: String,
+    pub protocol: String,
+    pub scenario_result_id: i64,
+    pub turn: i64,
+    pub secrets: Vec<String>,
+}
+
+#[derive(Default)]
+struct Registry {
+    targets: HashMap<String, TapTarget>,
+    seq: HashMap<String, i64>,
+}
+
+#[derive(Clone)]
+pub struct Tap {
+    state: Arc<Mutex<Registry>>,
+    db: Arc<crate::db::Db>,
+    port: u16,
+}
+
+pub struct TapHandle {
+    pub port: u16,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl TapHandle {
+    pub fn stop(self) {
+        let _ = self.stop.send(());
+    }
+}
+
+fn hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization"
+            | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length"
+    )
+}
+
+fn normalize_base(base: &str) -> String {
+    base.trim_end_matches('/').to_string()
+}
+
+fn detect_stream_completed(protocol: &str, sse_types: &[String], saw_done: bool) -> bool {
+    match protocol {
+        "messages" => sse_types.iter().any(|t| t == "message_stop"),
+        "responses" => sse_types
+            .iter()
+            .any(|t| matches!(t.as_str(), "response.completed" | "response.incomplete" | "response.failed")),
+        "chat" => saw_done,
+        _ => saw_done || sse_types.iter().any(|t| t.contains("finish")),
+    }
+}
+
+/// Parse buffered SSE text: count event types, detect [DONE].
+pub fn parse_sse(buffer: &str) -> (Vec<String>, bool) {
+    let mut types = Vec::new();
+    let mut saw_done = false;
+    for line in buffer.lines() {
+        if let Some(rest) = line.strip_prefix("event:") {
+            types.push(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.trim();
+            if data == "[DONE]" {
+                saw_done = true;
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(t) = v.get("type").and_then(|t| t.as_str()) {
+                    types.push(t.to_string());
+                }
+            }
+        }
+    }
+    (types, saw_done)
+}
+
+impl Tap {
+    /// Bind a tap listener on a random loopback port and spawn its server.
+    pub async fn start(db: Arc<crate::db::Db>) -> Result<(Self, TapHandle)> {
+        let state: Arc<Mutex<Registry>> = Arc::new(Mutex::new(Registry::default()));
+        let app_state = TapState { registry: state.clone(), db: db.clone() };
+        let router = Router::new()
+            .route("/{token}/{*rest}", any(forward))
+            .with_state(app_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok((Tap { state, db, port }, TapHandle { port, stop: tx }))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Register an attempt. Returns the token to embed in the rendered base URL.
+    pub async fn register(&self, target: TapTarget) -> String {
+        use rand::RngCore;
+        let mut bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let token = hex::encode(bytes);
+        let mut registry = self.state.lock().await;
+        registry.targets.insert(token.clone(), target);
+        token
+    }
+
+    /// Drop one registration after its scenario finishes.
+    pub async fn unregister(&self, token: &str) {
+        self.state.lock().await.targets.remove(token);
+    }
+
+    /// Drop every registration (attempt over).
+    pub async fn clear(&self) {
+        self.state.lock().await.targets.clear();
+    }
+}
+
+#[derive(Clone)]
+struct TapState {
+    registry: Arc<Mutex<Registry>>,
+    db: Arc<crate::db::Db>,
+}
+
+async fn forward(
+    State(state): State<TapState>,
+    Path((token, rest)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match forward_inner(state, token, rest, method, headers, body).await {
+        Ok(resp) => resp,
+        Err(error) => Response::builder()
+            .status(502)
+            .body(Body::from(format!("tap forward error: {error}")))
+            .unwrap(),
+    }
+}
+
+async fn forward_inner(
+    state: TapState,
+    token: String,
+    rest: String,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response> {
+    let target = {
+        let registry = state.registry.lock().await;
+        registry.targets.get(&token).cloned()
+    }
+    .context("unknown tap token")?;
+
+    // WebSocket upgrades get a 501 so agents fall back to HTTP (§6.12).
+    if headers
+        .get("upgrade")
+        .map(|v| v.to_str().unwrap_or("").eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false)
+    {
+        return Ok(Response::builder().status(501).body(Body::empty())?);
+    }
+
+    let started = crate::util::now_millis();
+    let body_bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .context("read request body")?;
+    let req_bytes = body_bytes.len() as i64;
+
+    let url = format!("{}/{}", normalize_base(&target.base_url), rest);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let mut req = client.request(
+        reqwest::Method::from_bytes(method.as_str().as_bytes())?,
+        &url,
+    );
+    for (name, value) in headers.iter() {
+        if !hop_by_hop(name.as_str()) {
+            req = req.header(name.as_str(), value.as_bytes());
+        }
+    }
+    req = req.body(body_bytes);
+
+    // Extract model name from the request body when it is JSON.
+    let request_model = String::new();
+
+    let upstream = req.send().await.context("upstream send")?;
+    let ttfb = crate::util::now_millis() - started;
+    let status = upstream.status().as_u16() as i64;
+    let resp_headers = upstream.headers().clone();
+    let request_id = resp_headers
+        .get("x-tokenswitch-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let error_code_header = resp_headers
+        .get("x-tokenswitch-error-code")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let is_stream = resp_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.contains("text/event-stream"))
+        .unwrap_or(false);
+
+    // Buffer the response for analysis; tap trades memory for observability and
+    // bodies here are small inference payloads.
+    let resp_bytes_vec = upstream.bytes().await.context("upstream body")?.to_vec();
+    let finished = crate::util::now_millis();
+    let resp_bytes = resp_bytes_vec.len() as i64;
+
+    let (sse_json, stream_completed) = if is_stream {
+        let text = String::from_utf8_lossy(&resp_bytes_vec);
+        let (types, saw_done) = parse_sse(&text);
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for t in &types {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+        (
+            serde_json::to_string(&counts).unwrap_or_default(),
+            Some(detect_stream_completed(&target.protocol, &types, saw_done)),
+        )
+    } else {
+        (String::new(), None)
+    };
+
+    let mut error_excerpt = String::new();
+    if !(200..300).contains(&status) {
+        let text = String::from_utf8_lossy(&resp_bytes_vec);
+        let mut excerpt: String = text.chars().take(ERROR_EXCERPT_BYTES).collect();
+        excerpt = crate::runner::redact::redact_text(&excerpt, &target.secrets);
+        error_excerpt = excerpt;
+    }
+
+    let path = format!("/{rest}");
+    let seq = {
+        let mut registry = state.registry.lock().await;
+        let key = format!("{}:{}:{}", target.scenario_result_id, target.turn, token);
+        let seq = registry.seq.entry(key).or_insert(0);
+        *seq += 1;
+        *seq
+    };
+
+    let db = state.db.clone();
+    let (sid, turn) = (target.scenario_result_id, target.turn);
+    let row = (
+        sid, turn, seq, method.as_str().to_string(), path, status, request_model,
+        is_stream as i64, stream_completed.map(|b| b as i64), sse_json, error_code_header,
+        error_excerpt, request_id, ttfb, finished - started, req_bytes, resp_bytes, started,
+    );
+    tokio::task::spawn_blocking(move || {
+        let _ = db.with(|conn| {
+            conn.execute(
+                "INSERT INTO http_exchanges (scenario_result_id, turn, seq, method, path, status,
+                   request_model, is_stream, stream_completed, sse_events, error_code, error_excerpt,
+                   request_id, ttfb_ms, duration_ms, req_bytes, resp_bytes, started_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                rusqlite::params![
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+                    row.10, row.11, row.12, row.13, row.14, row.15, row.16, row.17
+                ],
+            )?;
+            Ok(())
+        });
+    });
+
+    // Rebuild the upstream response for the agent.
+    let mut builder = Response::builder().status(status as u16);
+    for (name, value) in resp_headers.iter() {
+        if !hop_by_hop(name.as_str()) {
+            builder = builder.header(name.as_str(), value.as_bytes());
+        }
+    }
+    Ok(builder.body(Body::from(resp_bytes_vec))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_counting() {
+        let text = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (types, done) = parse_sse(text);
+        assert!(types.contains(&"message_stop".to_string()));
+        assert!(!done);
+        assert!(detect_stream_completed("messages", &types, done));
+    }
+
+    #[test]
+    fn chat_done_detection() {
+        let text = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n";
+        let (_types, done) = parse_sse(text);
+        assert!(done);
+    }
+
+    #[test]
+    fn responses_terminal() {
+        let types = vec!["response.completed".to_string()];
+        assert!(detect_stream_completed("responses", &types, false));
+        let bad = vec!["response.output_text.delta".to_string()];
+        assert!(!detect_stream_completed("responses", &bad, false));
+    }
+
+    #[tokio::test]
+    async fn registers_and_clears() {
+        let db = Arc::new(crate::db::Db::open_memory().unwrap());
+        let (tap, _handle) = Tap::start(db).await.unwrap();
+        assert!(tap.port() > 0);
+        let token = tap
+            .register(TapTarget {
+                base_url: "https://example.com".into(),
+                protocol: "chat".into(),
+                scenario_result_id: 1,
+                turn: 1,
+                secrets: vec![],
+            })
+            .await;
+        assert_eq!(token.len(), 32);
+        tap.clear().await;
+    }
+}

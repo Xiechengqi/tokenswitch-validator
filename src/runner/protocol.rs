@@ -326,6 +326,14 @@ async fn probe_endpoint_inner(
         result.detail = "target base URL is empty or not an http(s) URL".to_string();
         return result;
     }
+    if base.contains("{{") {
+        // §8.2: unified-entry URLs may carry {{agent_key}}. The baseline is
+        // agent-less by design, so such a target is not probe-able as-is;
+        // resolving the placeholder is the caller's decision.
+        result.reason_code = "invalid_target".to_string();
+        result.detail = "base URL contains an unresolved template placeholder".to_string();
+        return result;
+    }
     if target.api_key.trim().is_empty() {
         result.reason_code = "no_api_key".to_string();
         result.detail = "target has no API key".to_string();
@@ -543,23 +551,9 @@ fn evaluate_stream(protocol: Protocol, capture: &StreamCapture, result: &mut Pro
         result.stream_completed = termination.is_some() && capture.closed;
     }
 
-    if capture.timed_out && !result.stream_completed {
-        if capture.bytes_seen == 0 {
-            result.status = ProbeStatus::Error;
-            result.reason_code = "timeout".to_string();
-            result.detail =
-                "response headers received, but no body bytes ever arrived".to_string();
-        } else {
-            result.status = ProbeStatus::Fail;
-            result.reason_code = "stream_unterminated".to_string();
-            result.detail =
-                "stream started but no termination event arrived in time".to_string();
-        }
-        return;
-    }
-
     // Protocol-level error events (and their plain-JSON equivalents) are a
-    // verdict on their own and are evaluated before structure.
+    // verdict on their own and take precedence over timing shape: a server
+    // that typed its error has demonstrably spoken the protocol.
     if let Some((kind, excerpt)) = stream_error(protocol, capture) {
         let (status, reason) = classify_stream_error(&kind);
         result.status = status;
@@ -572,6 +566,21 @@ fn evaluate_stream(protocol: Protocol, capture: &StreamCapture, result: &mut Pro
                 util::truncate_chars(&excerpt, 300)
             )
         };
+        return;
+    }
+
+    if capture.timed_out && !result.stream_completed {
+        if capture.bytes_seen == 0 {
+            result.status = ProbeStatus::Error;
+            result.reason_code = "timeout".to_string();
+            result.detail =
+                "response headers received, but no body bytes ever arrived".to_string();
+        } else {
+            result.status = ProbeStatus::Fail;
+            result.reason_code = "stream_unterminated".to_string();
+            result.detail =
+                "stream started but no termination event arrived in time".to_string();
+        }
         return;
     }
 
@@ -1304,7 +1313,7 @@ mod tests {
         ])
     }
 
-    async fn run_probe(server: &MockServer, target: &ProbeTarget) -> ProbeReport {
+    async fn run_probe(target: &ProbeTarget) -> ProbeReport {
         probe_target(target, &fast_config()).await
     }
 
@@ -1363,7 +1372,7 @@ mod tests {
     #[tokio::test]
     async fn messages_wellformed_stream_passes() {
         let server = MockServer::start(vec![Step::Write(sse_response(MESSAGES_STREAM))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Messages)).await;
+        let report = run_probe(&target(&server, Protocol::Messages)).await;
         let result = &report.results[0];
 
         assert_eq!(result.status, ProbeStatus::Pass, "detail: {}", result.detail);
@@ -1398,7 +1407,7 @@ mod tests {
             "",
         );
         let server = MockServer::start(vec![Step::Write(sse_response(&stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Messages)).await;
+        let report = run_probe(&target(&server, Protocol::Messages)).await;
         let result = &report.results[0];
 
         assert_eq!(result.status, ProbeStatus::Fail);
@@ -1418,7 +1427,7 @@ mod tests {
             "\n"
         );
         let server = MockServer::start(vec![Step::Write(sse_response(stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Messages)).await;
+        let report = run_probe(&target(&server, Protocol::Messages)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "error_event");
         assert!(report.results[0].detail.contains("invalid_request_error"));
@@ -1432,7 +1441,7 @@ mod tests {
             "\n"
         );
         let server = MockServer::start(vec![Step::Write(sse_response(stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Messages)).await;
+        let report = run_probe(&target(&server, Protocol::Messages)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Error);
         assert_eq!(report.results[0].reason_code, "upstream_unavailable");
         server.join.abort();
@@ -1443,7 +1452,7 @@ mod tests {
     #[tokio::test]
     async fn chat_done_terminates_pass() {
         let server = MockServer::start(vec![Step::Write(sse_response(CHAT_STREAM))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
 
         assert_eq!(result.status, ProbeStatus::Pass, "detail: {}", result.detail);
@@ -1471,7 +1480,7 @@ mod tests {
             "\n"
         );
         let server = MockServer::start(vec![Step::Write(sse_response(stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Pass);
         server.join.abort();
     }
@@ -1481,7 +1490,7 @@ mod tests {
         let body = "{\"id\":\"c\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}";
         let server =
             MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "not_event_stream");
         server.join.abort();
@@ -1492,7 +1501,7 @@ mod tests {
     #[tokio::test]
     async fn responses_completed_passes() {
         let server = MockServer::start(vec![Step::Write(sse_response(RESPONSES_STREAM))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Responses)).await;
+        let report = run_probe(&target(&server, Protocol::Responses)).await;
         assert_eq!(
             report.results[0].status,
             ProbeStatus::Pass,
@@ -1515,7 +1524,7 @@ mod tests {
         // token cap makes incomplete-with-max_output_tokens a valid answer).
         let stream = RESPONSES_STREAM.replace("response.completed", "response.incomplete");
         let server = MockServer::start(vec![Step::Write(sse_response(&stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Responses)).await;
+        let report = run_probe(&target(&server, Protocol::Responses)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Pass);
         server.join.abort();
     }
@@ -1524,7 +1533,7 @@ mod tests {
     async fn responses_failed_event_is_error_event() {
         let stream = RESPONSES_STREAM.replace("response.completed", "response.failed");
         let server = MockServer::start(vec![Step::Write(sse_response(&stream))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Responses)).await;
+        let report = run_probe(&target(&server, Protocol::Responses)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "error_event");
         server.join.abort();
@@ -1535,7 +1544,7 @@ mod tests {
     #[tokio::test]
     async fn gemini_finish_reason_plus_close_passes() {
         let server = MockServer::start(vec![Step::Write(sse_response(GEMINI_STREAM))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::GenerateContent)).await;
+        let report = run_probe(&target(&server, Protocol::GenerateContent)).await;
         assert_eq!(
             report.results[0].status,
             ProbeStatus::Pass,
@@ -1565,7 +1574,7 @@ mod tests {
         );
         let server =
             MockServer::start(vec![Step::Write(status_response("200 OK", body))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::GenerateContent)).await;
+        let report = run_probe(&target(&server, Protocol::GenerateContent)).await;
         assert_eq!(
             report.results[0].status,
             ProbeStatus::Pass,
@@ -1593,7 +1602,7 @@ mod tests {
         ] {
             let response = status_response(status_line, "{\"error\":{\"message\":\"nope\"}}");
             let server = MockServer::start(vec![Step::Write(response)]).await;
-            let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+            let report = run_probe(&target(&server, Protocol::Chat)).await;
             let result = &report.results[0];
             assert_eq!(
                 (result.status, result.reason_code.as_str()),
@@ -1609,7 +1618,7 @@ mod tests {
         let response = "HTTP/1.1 302 Found\r\nlocation: http://evil.example/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             .to_string();
         let server = MockServer::start(vec![Step::Write(response)]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Error);
         assert_eq!(report.results[0].reason_code, "redirect");
         server.join.abort();
@@ -1621,7 +1630,7 @@ mod tests {
         let body = format!("{{\"error\":{{\"message\":\"denied for key {key}\"}}}}");
         let server =
             MockServer::start(vec![Step::Write(status_response("403 Forbidden", &body))]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
         assert_eq!(result.reason_code, "auth");
         assert!(
@@ -1645,7 +1654,7 @@ mod tests {
         let split = response.len() / 2;
         let rest = response.split_off(split);
         let server = MockServer::start(vec![Step::Write(response), Step::Write(rest), Step::Stall]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
         assert_eq!(result.status, ProbeStatus::Fail);
         assert_eq!(result.reason_code, "stream_unterminated");
@@ -1657,7 +1666,7 @@ mod tests {
         let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
             .to_string();
         let server = MockServer::start(vec![Step::Write(head), Step::Stall]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         let result = &report.results[0];
         assert_eq!(result.status, ProbeStatus::Error);
         assert_eq!(result.reason_code, "timeout");
@@ -1669,7 +1678,7 @@ mod tests {
         let response = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nthis is not sse at all"
             .to_string();
         let server = MockServer::start(vec![Step::Write(response)]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "malformed_response");
         server.join.abort();
@@ -1680,7 +1689,7 @@ mod tests {
         let response = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             .to_string();
         let server = MockServer::start(vec![Step::Write(response)]).await;
-        let report = run_probe(&server, &target(&server, Protocol::Chat)).await;
+        let report = run_probe(&target(&server, Protocol::Chat)).await;
         assert_eq!(report.results[0].status, ProbeStatus::Fail);
         assert_eq!(report.results[0].reason_code, "empty_stream");
         server.join.abort();
@@ -1725,7 +1734,7 @@ mod tests {
     async fn report_counts_passed_of_total() {
         let server = MockServer::start(vec![Step::Write(sse_response(CHAT_STREAM))]).await;
         let target = target(&server, Protocol::Chat);
-        let report = run_probe(&server, &target).await;
+        let report = run_probe(&target).await;
         assert_eq!(report.passed_of_total(), (1, 1));
         assert_eq!(report.failed(), 0);
         assert_eq!(report.errored(), 0);
@@ -1830,6 +1839,19 @@ mod tests {
         assert_eq!(probe.endpoints[0].protocol, Protocol::GenerateContent);
     }
 
+    #[test]
+    fn probe_status_roundtrips_and_labels() {
+        for (status, text) in [
+            (ProbeStatus::Pass, "pass"),
+            (ProbeStatus::Fail, "fail"),
+            (ProbeStatus::Error, "error"),
+        ] {
+            assert_eq!(status.as_str(), text);
+            assert_eq!(ProbeStatus::parse(text), status);
+            assert!(!status.label().is_empty());
+        }
+    }
+
     // -- SSE parser unit tests ------------------------------------------------
 
     #[test]
@@ -1838,7 +1860,7 @@ mod tests {
         let bytes = b"data: {\"type\":\"message_sta";
         parser.feed(bytes);
         assert!(parser.take_events().is_empty());
-        parser.feed(b"rt\"}}\n\ndata: [DONE]\n\n");
+        parser.feed(b"rt\"}\n\ndata: [DONE]\n\n");
         let events = parser.take_events();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].data, "{\"type\":\"message_start\"}");
@@ -1923,8 +1945,10 @@ mod tests {
             };
             assert_eq!(insert_report(conn, env_id, target_id, &first)?, 2);
 
+            let mut newer = synthetic_result(Protocol::Messages, ProbeStatus::Pass, "ok");
+            newer.started_at = 300;
             let second = ProbeReport {
-                results: vec![synthetic_result(Protocol::Messages, ProbeStatus::Pass, "ok")],
+                results: vec![newer],
                 started_at: 300,
                 finished_at: 400,
             };
