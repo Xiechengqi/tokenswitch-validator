@@ -86,7 +86,7 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 
 ### 配置一个矩阵的步骤
 
-1. **环境**：安装时自动创建 `default` 环境；在「环境」页填 Router 地址和 read token（对账用）
+1. **环境**：在「环境」页新建一个环境（如 `default`），按需填 Router 地址和 read token（对账用），勾选「公开」后其矩阵才会出现在公开端点
 2. **Target**：在「Targets」添加供应商目标——填 Share 地址、API Key、模型名
 3. **触发**：在「矩阵」页逐格点 run，或等调度器自动跑
 
