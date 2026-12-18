@@ -9,7 +9,7 @@ use crate::models::{
     ScenarioResult, Settings, StepStatus, Target,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 pub const PUBLIC_MATRIX_SCHEMA: &str = "tokenswitch-validator/matrix@1";
 const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
@@ -310,6 +310,7 @@ impl MatrixSnapshot {
     /// whose `public` switch is off disappear here, along with every cell that
     /// references them.
     pub fn to_public(&self, environment: &Environment, settings: &Settings) -> PublicMatrix {
+        debug_assert_eq!(self.environment_id, environment.id);
         let rows: Vec<&MatrixRow> = self.rows.iter().filter(|row| row.public).collect();
         let cols: Vec<&MatrixCol> = self.cols.iter().filter(|col| col.public).collect();
         let row_ids: HashSet<i64> = rows.iter().map(|row| row.agent_id).collect();
@@ -487,7 +488,9 @@ pub fn result_tested_at(result: &CellResult) -> i64 {
 /// are compared only when the current version input is non-empty; an empty
 /// input means the Router version is unknown and cannot make a result stale.
 /// Active queued/running rows are never marked stale while they are still the
-/// live attempt.
+/// live attempt. Finished inconclusive/cancelled rows can be stale: unlike
+/// regression, freshness describes how current the displayed evidence is, not
+/// whether it was a compatibility conclusion.
 pub fn is_stale_result(
     result: &CellResult,
     agent: &Agent,
@@ -929,6 +932,38 @@ impl PublicCol {
     }
 }
 
+/// Fixed-key scenario object used in public JSON. It serializes as an object
+/// with `basic`, `tool` and `multi_turn` keys in scenario order; absent
+/// scenarios are omitted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PublicScenarioMap<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_turn: Option<T>,
+}
+
+impl<T> PublicScenarioMap<T> {
+    pub fn insert(&mut self, scenario: Scenario, value: T) -> Option<T> {
+        let slot = match scenario {
+            Scenario::Basic => &mut self.basic,
+            Scenario::Tool => &mut self.tool,
+            Scenario::MultiTurn => &mut self.multi_turn,
+        };
+        std::mem::replace(slot, Some(value))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.basic.is_none() && self.tool.is_none() && self.multi_turn.is_none()
+    }
+}
+
+fn scenario_map_is_empty<T>(map: &PublicScenarioMap<T>) -> bool {
+    map.is_empty()
+}
+
 /// Public matrix cell. This type has no fields for endpoint hosts, share IDs,
 /// keys, command lines, output excerpts, notes or reconciliation request IDs.
 #[derive(Clone, Debug, Serialize)]
@@ -937,13 +972,13 @@ pub struct PublicCell {
     pub agent: String,
     pub provider: String,
     pub status: MatrixCellStatus,
-    /// Scenario key (`basic`, `tool`, `multi_turn`) to status. Kept as a map to
-    /// match the documented JSON shape.
-    pub scenarios: BTreeMap<String, String>,
-    /// Parallel map of scenario key to fixed reason code. Empty codes and
+    /// Scenario key (`basic`, `tool`, `multi_turn`) to status. Kept as an
+    /// object to match the documented JSON shape.
+    pub scenarios: PublicScenarioMap<String>,
+    /// Parallel object of scenario key to fixed reason code. Empty codes and
     /// unrecognized non-whitelist strings are omitted.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub scenario_reasons: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "scenario_map_is_empty")]
+    pub scenario_reasons: PublicScenarioMap<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub agent_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,6 +988,8 @@ pub struct PublicCell {
     /// Yes/no answer only: `true` means reconciliation matched. Pending,
     /// missing, skipped and absent reconciliation data are all `false`.
     pub reconcile_matched: bool,
+    /// Regenerated from whitelisted scenario outcomes; the stored summary
+    /// string is never copied into the public view.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -970,19 +1007,17 @@ impl PublicCell {
             None
         };
 
-        let mut scenarios = BTreeMap::new();
-        let mut scenario_reasons = BTreeMap::new();
+        let mut scenarios = PublicScenarioMap::default();
+        let mut scenario_reasons = PublicScenarioMap::default();
         if result.is_some() {
             for outcome in &cell.scenarios {
                 scenarios.insert(
-                    outcome.scenario.as_str().to_string(),
+                    outcome.scenario,
                     public_step_status(outcome.status).to_string(),
                 );
                 if is_public_reason_code(&outcome.reason_code) {
-                    scenario_reasons.insert(
-                        outcome.scenario.as_str().to_string(),
-                        outcome.reason_code.trim().to_string(),
-                    );
+                    scenario_reasons
+                        .insert(outcome.scenario, outcome.reason_code.trim().to_string());
                 }
             }
         }
@@ -1067,7 +1102,7 @@ mod tests {
     use super::*;
     use crate::models::OutputFormat;
 
-    const NOW: i64 = 1_800_000_000_000; // 2027-01-15T10:40:00Z
+    const NOW: i64 = 1_800_000_000_000; // 2027-01-15T08:00:00Z
     const DAY: i64 = MILLIS_PER_DAY;
 
     fn environment() -> Environment {
@@ -1642,8 +1677,7 @@ mod tests {
         assert!(json.contains("\"providers\""));
         assert!(json.contains("\"agentVersion\":\"1.2.3\""));
         assert!(json.contains("\"reconcileMatched\":true"));
-        assert!(json.contains("\"basic\":\"pass\""));
-        assert!(json.contains("\"tool\":\"fail\""));
+        assert!(json.contains("\"scenarios\":{\"basic\":\"pass\",\"tool\":\"fail\"}"));
         assert!(json.contains("\"scenarioReasons\""));
         assert!(json.contains("工具调用失败：回答中没有口令（2 次尝试）"));
 
