@@ -62,7 +62,7 @@ pub(crate) async fn login_post(
     headers: axum::http::HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Result<Response, WebError> {
-    if !origin_check_passed(&headers, &state.app.config.public_base_url) {
+    if !origin_check_passed(&headers) {
         return Ok((StatusCode::FORBIDDEN, "origin not allowed").into_response());
     }
 

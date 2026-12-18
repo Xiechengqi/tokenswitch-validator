@@ -1505,7 +1505,7 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 | 两步验证 | TOTP（RFC 6238），始终强制：首次登录改密后必须扫码绑定，绑定前进不了管理端的其他页面（D13） |
 | 登录限速 | 同一 IP 每分钟最多失败 5 次；全局 15 分钟内失败 20 次就锁定登录 15 分钟，并推送 Webhook |
 | 会话 | 32 字节随机值，存在内存里，7 天过期，重启后需重新登录。Cookie 名为 `__Host-tsv_session`，带 `Secure`、`HttpOnly`、`SameSite=Strict`、`Path=/` |
-| CSRF | 修改类请求要求 `Origin` 等于 `TSV_PUBLIC_BASE_URL`，再加上 SameSite=Strict |
+| CSRF | 修改类请求要求 `Origin` 权威部分等于请求 `Host` 头，再加上 SameSite=Strict |
 | 审计 | 登录成功与失败、配置修改、发起与取消运行、公开与取消公开，都写入 `audit_log` |
 | 管理端响应头 | CSP `default-src 'self'`（字体只放行 Google Fonts）、`frame-ancestors 'none'`、HSTS、`nosniff`、`Referrer-Policy: no-referrer`。htmx 配置 `includeIndicatorStyles: false` 和 `allowEval: false`，不用 `hx-on`，这样 CSP 不需要放开 `unsafe-inline` 和 `unsafe-eval` |
 | 公开端 | 只输出 §10.5 白名单里的字段；防滥用见 §10.7；响应头见 §11 |
@@ -1528,7 +1528,7 @@ export function ValidatorMatrix({ path, alt }: { path: string; alt: string }) {
 | 要求 | 原因 |
 |---|---|
 | validator 和各 Agent CLI 装在同一台机器上 | Agent 是 validator 的子进程；tap 只监听 `127.0.0.1` |
-| 对外经 HTTPS 访问，地址与 `TSV_PUBLIC_BASE_URL` 一致 | validator 本身只提供 HTTP。会话 Cookie 带 `__Host-` 前缀和 `Secure`，只能在 HTTPS 下用；CSRF 校验拿这个地址比对 `Origin`；嵌入代码和绝对链接也用它生成 |
+| 对外经 HTTPS 访问，地址与 `TSV_PUBLIC_BASE_URL` 一致 | validator 本身只提供 HTTP。会话 Cookie 带 `__Host-` 前缀和 `Secure`，只能在 HTTPS 下用；嵌入代码和绝对链接用它生成（CSRF 校验按请求 Host 头比对 Origin，多路径可达的自托管服务不被误杀） |
 | 前面有反向代理时，配置可信代理和客户端 IP 头（§13.2） | 公开接口限流和登录限速都按客户端 IP 计数（§10.7、§12） |
 | 中间的缓存层遵从源站的 `Cache-Control` | 公开的 SVG 和 JSON 带 `no-cache`，每次都要回源验证。被强制缓存的话，嵌入就不再实时（§10.4） |
 | 中间的代理不缓冲 `text/event-stream`，空闲超时长于 15 秒 | 管理端靠 SSE 实时更新，每 15 秒发一次心跳（§9.7） |

@@ -145,7 +145,7 @@ async fn admin_auth_mw(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if request.method() == Method::POST && !origin_check_passed(request.headers(), &state.app.config.public_base_url) {
+    if request.method() == Method::POST && !origin_check_passed(request.headers()) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
 
@@ -241,28 +241,25 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
     None
 }
 
-/// CSRF origin check for POSTs, per PLAN §12. A missing Origin header passes:
-/// browsers always send it on cross-site form POSTs, and the SameSite=Strict
-/// session cookie never leaves the origin anyway, so a headerless POST can
-/// only come from a non-browser client. A present-but-mismatched Origin fails
-/// closed. When no public base URL is configured the Origin authority is
-/// compared against the request's Host header instead.
-pub(crate) fn origin_check_passed(headers: &HeaderMap, public_base_url: &str) -> bool {
+/// CSRF origin check for POSTs. The invariant is Origin authority == Host
+/// authority: the browser only attaches the host-scoped session cookie when
+/// the request targets this service, and on a genuine same-site form POST it
+/// derives both headers from the same URL. A cross-site attacker's Origin can
+/// never match our Host. Comparing against the configured public base URL
+/// instead would break legitimate access for a self-hosted service that is
+/// naturally reachable through several names at once (LAN IP, tailscale IP,
+/// hostname, reverse-proxy domain) without buying any security. A missing
+/// Origin header passes: browsers always send it on cross-site form POSTs,
+/// and the SameSite=Strict session cookie never leaves the origin anyway, so
+/// a headerless POST can only come from a non-browser client.
+pub(crate) fn origin_check_passed(headers: &HeaderMap) -> bool {
     match headers.get(header::ORIGIN) {
         None => true,
         Some(v) => match v.to_str() {
             Ok(origin) => {
-                if public_base_url.trim().is_empty() {
-                    // Unconfigured fallback: the browser derives both the Origin
-                    // and the Host header from the same URL, so their authority
-                    // must match on a same-site form POST. This keeps CSRF
-                    // protection active without requiring configuration.
-                    match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-                        Some(host) => origin_matches_host(origin, host),
-                        None => false,
-                    }
-                } else {
-                    auth::origin_allowed(origin, public_base_url)
+                match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+                    Some(host) => origin_matches_host(origin, host),
+                    None => false,
                 }
             }
             Err(_) => false,
@@ -580,20 +577,20 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
         headers.insert(header::HOST, "100.117.184.61:8790".parse().unwrap());
-        assert!(origin_check_passed(&headers, ""));
+        assert!(origin_check_passed(&headers));
 
         // Cross-origin attack: Origin does not match Host.
         headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
-        assert!(!origin_check_passed(&headers, ""));
+        assert!(!origin_check_passed(&headers));
 
         // Missing Host with empty config fails closed when Origin present.
         let mut bare = HeaderMap::new();
         bare.insert(header::ORIGIN, "http://100.117.184.61:8790".parse().unwrap());
-        assert!(!origin_check_passed(&bare, ""));
+        assert!(!origin_check_passed(&bare));
 
         // Missing Origin still passes (non-browser client).
         let empty = HeaderMap::new();
-        assert!(origin_check_passed(&empty, ""));
+        assert!(origin_check_passed(&empty));
     }
 
     #[test]
