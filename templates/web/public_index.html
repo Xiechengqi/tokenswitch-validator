@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenSwitch Validator · Public compatibility matrix</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #FAFAFA;
+    --fg: #0F172A;
+    --muted: #F1F5F9;
+    --muted-fg: #64748B;
+    --border: #E2E8F0;
+    --input: #CBD5E1;
+    --card: #FFFFFF;
+    --ring: #0052FF;
+    --accent: #0052FF;
+    --accent-2: #4D7CFF;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(circle at 88% 8%, rgba(0, 82, 255, .08), transparent 28rem),
+      radial-gradient(circle at 8% 78%, rgba(77, 124, 255, .07), transparent 24rem),
+      var(--bg);
+    color: var(--fg);
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.6;
+  }
+  main { width: min(1060px, calc(100% - 32px)); margin: 0 auto; padding: 56px 0 72px; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1px solid rgba(0, 82, 255, .22); border-radius: 999px;
+    padding: 4px 10px; color: var(--accent); background: rgba(0, 82, 255, .055);
+    font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .14em; text-transform: uppercase;
+  }
+  .eyebrow::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+  h1 { margin: 18px 0 12px; max-width: 780px; font-size: clamp(38px, 6vw, 64px); line-height: 1.04; letter-spacing: -.025em; font-weight: 750; }
+  .gradient { background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lede { max-width: 720px; margin: 0; color: var(--muted-fg); font-size: 18px; }
+  .panel {
+    margin-top: 34px; padding: clamp(18px, 3vw, 28px);
+    background: rgba(255, 255, 255, .86); border: 1px solid var(--border);
+    border-radius: 22px; box-shadow: 0 18px 48px rgba(15, 23, 42, .08);
+    backdrop-filter: blur(12px);
+  }
+  .panel-header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  h2 { margin: 0; font-size: 20px; line-height: 1.25; letter-spacing: -.01em; }
+  .hint { margin: 4px 0 0; color: var(--muted-fg); font-size: 13px; }
+  .env { color: var(--muted-fg); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .matrix-frame {
+    overflow: auto; padding: 14px; border: 1px solid var(--border); border-radius: 16px;
+    background: linear-gradient(180deg, #fff, #F8FAFC);
+  }
+  .matrix-frame img, .matrix-frame iframe { display: block; max-width: none; border: 0; }
+  .empty {
+    padding: 30px; border: 1px dashed var(--input); border-radius: 14px;
+    color: var(--muted-fg); text-align: center; background: #fff;
+  }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 22px; }
+  .card { min-width: 0; padding: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 8px 24px rgba(15, 23, 42, .05); }
+  .card h3 { margin: 0 0 8px; font-size: 14px; }
+  .card p { margin: 0 0 12px; color: var(--muted-fg); font-size: 13px; }
+  pre {
+    margin: 0; padding: 13px 14px; overflow-x: auto;
+    border: 1px solid var(--border); border-radius: 12px; background: #F8FAFC;
+    color: #334155; font: 12px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+  a.button {
+    display: inline-flex; align-items: center; min-height: 36px; padding: 0 13px;
+    border: 1px solid var(--input); border-radius: 10px; background: var(--card);
+    color: var(--fg); box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
+    font-size: 13px; font-weight: 600; text-decoration: none;
+  }
+  a.button:hover { background: var(--muted); border-color: #94A3B8; }
+  a.button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  footer { margin-top: 28px; color: var(--muted-fg); font-size: 12px; }
+  code.inline { padding: 1px 5px; border-radius: 6px; background: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  @media (max-width: 760px) {
+    main { padding-top: 36px; }
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <span class="eyebrow">Public status embed</span>
+  <h1>TokenSwitch compatibility <span class="gradient">matrix</span></h1>
+  <p class="lede">A live, read-only view of which Agent CLI and provider combinations currently pass the TokenSwitch validation scenarios. Embed it in documentation, dashboards, or a README.</p>
+
+  <section class="panel" aria-labelledby="preview-title">
+    <div class="panel-header">
+      <div>
+        <h2 id="preview-title">Live preview</h2>
+        <p class="hint">Environment <code class="inline">{{ env_slug }}</code> · updates when the public matrix revision changes</p>
+      </div>
+      <span class="env">{{ public_base_url }}</span>
+    </div>
+    {% if has_public_env %}
+    <div class="matrix-frame">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="{{ matrix_dark_src }}">
+        <img src="{{ matrix_light_src }}" alt="TokenSwitch compatibility matrix preview">
+      </picture>
+    </div>
+    {% else %}
+    <div class="empty">
+      No public environment has been published yet. The examples below use the conventional <code class="inline">default</code> environment slug and will start working once that environment is made public.
+    </div>
+    {% endif %}
+    <div class="links">
+      <a class="button" href="{{ matrix_src }}">Open SVG</a>
+      <a class="button" href="{{ json_url }}">Open JSON</a>
+      <a class="button" href="{{ status_url }}">Service status</a>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Embedding examples">
+    <article class="card">
+      <h3>Markdown / README</h3>
+      <p>Use an image link. It works on GitHub, documentation sites, and most Markdown renderers.</p>
+      <pre><code>{{ markdown_snippet }}</code></pre>
+    </article>
+    <article class="card">
+      <h3>HTML image</h3>
+      <p>Use this when a page should link back to the public validator landing page.</p>
+      <pre><code>{{ img_snippet }}</code></pre>
+    </article>
+    <article class="card">
+      <h3>HTML iframe</h3>
+      <p>Suitable for internal dashboards that keep the matrix visible inside a larger page.</p>
+      <pre><code>{{ iframe_snippet }}</code></pre>
+    </article>
+    <article class="card">
+      <h3>JSON API</h3>
+      <p>Render the same public data with your own component. The response is structurally limited to public matrix fields.</p>
+      <pre><code>{{ json_url }}</code></pre>
+    </article>
+  </section>
+
+  <section class="panel" aria-labelledby="theme-title">
+    <div class="panel-header">
+      <div>
+        <h2 id="theme-title">Theme-aware embedding</h2>
+        <p class="hint"><code class="inline">theme=auto</code> follows the viewer; fixed <code class="inline">light</code> and <code class="inline">dark</code> variants are also available.</p>
+      </div>
+    </div>
+    <pre><code>&lt;picture&gt;
+  &lt;source media="(prefers-color-scheme: dark)" srcset="{{ matrix_dark_src }}"&gt;
+  &lt;img src="{{ matrix_light_src }}" alt="TokenSwitch compatibility matrix"&gt;
+&lt;/picture&gt;</code></pre>
+  </section>
+
+  <footer>
+    Public endpoints expose only environment, Agent/provider identity, validation state, scenario reason codes, timestamps, freshness and regression markers. They do not expose target endpoints, credentials, commands, output excerpts or notes.
+  </footer>
+</main>
+</body>
+</html>

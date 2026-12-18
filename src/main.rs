@@ -1,3 +1,4 @@
+mod api;
 mod auth;
 mod matrix;
 mod db;
@@ -117,7 +118,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .with_state(state.clone())
-        .merge(web::router(state))
+        .merge(web::router(state.clone()))
+        .merge(api::router(state))
 }
 
 #[tokio::main]

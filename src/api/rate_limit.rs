@@ -72,7 +72,7 @@ impl PublicRateLimiter {
         if queue.len() >= self.limit {
             let oldest = queue.front().copied().unwrap_or(now_millis);
             let retry_millis = (oldest + PUBLIC_RATE_WINDOW_MILLIS - now_millis).max(1);
-            return RateLimitDecision::deny(retry_millis.div_ceil(1000) as u64);
+            return RateLimitDecision::deny(((retry_millis + 999) / 1000) as u64);
         }
 
         queue.push_back(now_millis);
