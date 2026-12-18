@@ -63,7 +63,8 @@ pub(crate) async fn login_post(
     Form(form): Form<LoginForm>,
 ) -> Result<Response, WebError> {
     if !origin_check_passed(&headers) {
-        return Ok((StatusCode::FORBIDDEN, "origin not allowed").into_response());
+        let body = crate::web::origin_rejection_body(&headers);
+        return Ok((StatusCode::FORBIDDEN, body).into_response());
     }
 
     let now_secs = util::now_millis() / 1000;

@@ -108,8 +108,13 @@ echo "$LOCK_HASH" > "$LOCK_HASH_FILE"
 BINARY="${BUILD_DIR}/${TARGET}/release/tokenswitch-validator"
 test -s "$BINARY" || { echo "expected binary missing: $BINARY" >&2; exit 1; }
 ASSET="dist/tokenswitch-validator-linux-${ARCH}"
-cp "$BINARY" "$ASSET"
-chmod +x "$ASSET"
+# Write-then-rename: a running validator binary makes in-place cp fail with
+# ETXTBSY, while rename(2) atomically swaps the path and leaves the old inode
+# to the running process.
+tmp_asset="${ASSET}.tmp.$$"
+cp "$BINARY" "$tmp_asset"
+chmod +x "$tmp_asset"
+mv -f "$tmp_asset" "$ASSET"
 sha256sum "$ASSET" > "${ASSET}.sha256"
 ls -lh "$ASSET"
 

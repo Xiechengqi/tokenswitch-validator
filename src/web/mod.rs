@@ -146,7 +146,9 @@ async fn admin_auth_mw(
     next: Next,
 ) -> Response {
     if request.method() == Method::POST && !origin_check_passed(request.headers()) {
-        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        let body = origin_rejection_body(request.headers());
+        tracing::warn!(body = %body.trim(), "POST rejected by origin check");
+        return (StatusCode::FORBIDDEN, body).into_response();
     }
 
     let htmx = request.headers().contains_key("hx-request");
@@ -253,17 +255,71 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
 /// and the SameSite=Strict session cookie never leaves the origin anyway, so
 /// a headerless POST can only come from a non-browser client.
 pub(crate) fn origin_check_passed(headers: &HeaderMap) -> bool {
-    match headers.get(header::ORIGIN) {
-        None => true,
+    origin_verdict(headers).passed()
+}
+
+#[derive(Debug)]
+pub(crate) enum OriginVerdict {
+    NoOriginHeader,
+    NullOrigin,
+    Matched,
+    Mismatch { origin: String, host: String },
+    NoHost,
+    BadOriginEncoding,
+}
+
+impl OriginVerdict {
+    pub(crate) fn passed(&self) -> bool {
+        match self {
+            // A missing Origin can only come from a non-browser client.
+            OriginVerdict::NoOriginHeader => true,
+            // Sandboxed frames and some privacy-preserving or proxying setups
+            // serialize the origin as `null`. SameSite=Strict is the primary
+            // CSRF control and already covers cookie-bearing browsers here.
+            OriginVerdict::NullOrigin => true,
+            OriginVerdict::Matched => true,
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn origin_verdict(headers: &HeaderMap) -> OriginVerdict {
+    let origin = match headers.get(header::ORIGIN) {
+        None => return OriginVerdict::NoOriginHeader,
         Some(v) => match v.to_str() {
-            Ok(origin) => {
-                match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-                    Some(host) => origin_matches_host(origin, host),
-                    None => false,
+            Ok(o) => o,
+            Err(_) => return OriginVerdict::BadOriginEncoding,
+        },
+    };
+    if origin == "null" {
+        return OriginVerdict::NullOrigin;
+    }
+    match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+        Some(host) => {
+            if origin_matches_host(origin, host) {
+                OriginVerdict::Matched
+            } else {
+                OriginVerdict::Mismatch {
+                    origin: origin.to_string(),
+                    host: host.to_string(),
                 }
             }
-            Err(_) => false,
-        },
+        }
+        None => OriginVerdict::NoHost,
+    }
+}
+
+/// 403 body for a failed origin check. Origin and Host are not secrets; echoing
+/// them makes access-path header rewrites (proxies, tunnels, panels) visible
+/// to the operator instead of undiagnosable.
+pub(crate) fn origin_rejection_body(headers: &HeaderMap) -> String {
+    match origin_verdict(headers) {
+        OriginVerdict::Mismatch { origin, host } => format!(
+            "origin not allowed\n\nserver received:\n  Origin: {origin}\n  Host:   {host}\n\n这两个值在合法同站请求中必须一致。如果你的访问链路经过代理/隧道/内网穿透面板改写了其中任何一个，请改用直连路径访问，或在反向代理中正确透传 Host 头。\n"
+        ),
+        OriginVerdict::NoHost => "origin not allowed (missing Host header)\n".to_string(),
+        OriginVerdict::BadOriginEncoding => "origin not allowed (invalid Origin header)\n".to_string(),
+        other => format!("origin not allowed ({other:?})\n"),
     }
 }
 
@@ -591,6 +647,30 @@ mod tests {
         // Missing Origin still passes (non-browser client).
         let empty = HeaderMap::new();
         assert!(origin_check_passed(&empty));
+    }
+
+    #[test]
+    fn origin_null_and_diagnostics() {
+        // null origin passes (sandboxed frames, privacy browsers); SameSite=Strict is primary.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "null".parse().unwrap());
+        headers.insert(header::HOST, "example.com:8790".parse().unwrap());
+        assert!(origin_check_passed(&headers));
+
+        // mismatch verdict carries both values for diagnosis.
+        headers.insert(header::ORIGIN, "http://localhost:8790".parse().unwrap());
+        headers.insert(header::HOST, "127.0.0.1:8790".parse().unwrap());
+        assert!(!origin_check_passed(&headers));
+        match origin_verdict(&headers) {
+            OriginVerdict::Mismatch { origin, host } => {
+                assert_eq!(origin, "http://localhost:8790");
+                assert_eq!(host, "127.0.0.1:8790");
+            }
+            other => panic!("expected mismatch, got {other:?}"),
+        }
+        let body = origin_rejection_body(&headers);
+        assert!(body.contains("http://localhost:8790"));
+        assert!(body.contains("127.0.0.1:8790"));
     }
 
     #[test]
