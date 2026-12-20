@@ -9,7 +9,14 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-const MIGRATIONS: [&str; 1] = [include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: [&str; 6] = [
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_environment_admin_email.sql"),
+    include_str!("../migrations/0003_machines_cell_controls.sql"),
+    include_str!("../migrations/0004_freehand_agent.sql"),
+    include_str!("../migrations/0005_provider_display_names.sql"),
+    include_str!("../migrations/0006_share_cards.sql"),
+];
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
@@ -85,7 +92,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.with(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(v, 1);
+            assert_eq!(v, 6);
             c.query_row("SELECT COUNT(*) FROM environments", [], |r| {
                 r.get::<_, i64>(0)
             })?;
@@ -109,7 +116,41 @@ mod tests {
         let db2 = Db::open_memory().unwrap();
         db2.with(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(v, 1);
+            assert_eq!(v, 6);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_four_adds_freehand_to_an_existing_seeded_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validator.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch(MIGRATIONS[2]).unwrap();
+            conn.execute(
+                "INSERT INTO agents (key, name, client_family, protocol, binary_path, args_template, output_format, created_at, updated_at)
+                 VALUES ('claude-code','Claude Code','claude-code','messages','/x','-p {{prompt}}','plain_text',1,1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3i64).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|conn| {
+            let row: (String, String, i64) = conn.query_row(
+                "SELECT binary_path, output_format, enabled FROM agents WHERE key = 'freehand'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(row.0, "/usr/local/bin/freehand");
+            assert_eq!(row.1, "generic_json");
+            assert_eq!(row.2, 0);
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 6);
             Ok(())
         })
         .unwrap();

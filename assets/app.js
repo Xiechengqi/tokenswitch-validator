@@ -116,9 +116,74 @@
     });
   }
 
+
+  /* ---- live matrix: server-sent events trigger a partial HTML refresh ---- */
+  var matrixRefreshInFlight = false;
+  function refreshMatrix(force) {
+    var root = document.getElementById("matrix-live");
+    if (!root || matrixRefreshInFlight || document.hidden) return;
+    if (!force && root.querySelector(".cell-wrap:hover")) return;
+    matrixRefreshInFlight = true;
+    var scroller = root.querySelector(".matrix-scroll");
+    var left = scroller ? scroller.scrollLeft : 0;
+    var top = scroller ? scroller.scrollTop : 0;
+    fetch(window.location.pathname + window.location.search, {
+      credentials: "same-origin",
+      headers: { "X-TSV-Live": "1" }
+    }).then(function (response) {
+      if (!response.ok) throw new Error("matrix refresh failed");
+      return response.text();
+    }).then(function (html) {
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      var next = doc.getElementById("matrix-live");
+      if (!next) return;
+      root.innerHTML = next.innerHTML;
+      if (window.htmx) window.htmx.process(root);
+      scroller = root.querySelector(".matrix-scroll");
+      if (scroller) {
+        scroller.scrollLeft = left;
+        scroller.scrollTop = top;
+      }
+    }).catch(function () {
+      /* The next SSE event or reconnect will retry; live refresh must not spam. */
+    }).finally(function () {
+      matrixRefreshInFlight = false;
+    });
+  }
+
+  function wireMatrixLive() {
+    if (!document.getElementById("matrix-live")) return;
+    var refreshSoon = function (force) {
+      window.setTimeout(function () { refreshMatrix(force); }, 120);
+    };
+    document.addEventListener("matrix-refresh", function () { refreshSoon(true); });
+    document.addEventListener("htmx:afterRequest", function (ev) {
+      var elt = ev.detail && ev.detail.elt;
+      if (elt && elt.closest && elt.closest("#matrix-live")) refreshSoon(true);
+    });
+    window.setInterval(function () {
+      var root = document.getElementById("matrix-live");
+      if (root && root.querySelector(".cell-stop")) refreshMatrix(false);
+    }, 4000);
+    if (window.EventSource) {
+      var source = new EventSource("/admin/events");
+      source.onmessage = function (ev) {
+        try {
+          var payload = JSON.parse(ev.data || "{}");
+          if (typeof payload.type === "string" && payload.type.indexOf("run_") === 0) {
+            refreshSoon();
+          }
+        } catch (_) {
+          refreshSoon();
+        }
+      };
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     wireNav();
     wireConfirm();
+    wireMatrixLive();
 
     /* toggle switches submit their enclosing form immediately */
     document.querySelectorAll("[data-autosubmit]").forEach(function (input) {

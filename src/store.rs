@@ -6,8 +6,8 @@
 //! write-only on update and are controlled by `KeyUpdate`.
 
 use crate::models::{
-    Agent, CellResult, CellStatus, Environment, KeyUpdate, OutputFormat, Protocol, Provider,
-    ReconcileStatus, Scenario, Settings, Target,
+    Agent, CellResult, CellStatus, Environment, KeyUpdate, Machine, OutputFormat, Protocol,
+    Provider, ReconcileStatus, Scenario, Settings, ShareCard, Target,
 };
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -48,7 +48,7 @@ fn invalid_enum(column: usize, name: &'static str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(column, name.to_string(), rusqlite::types::Type::Text)
 }
 
-const ENVIRONMENT_COLUMNS: &str = "id, slug, name, router_url, default_base_url, default_api_key, \
+const ENVIRONMENT_COLUMNS: &str = "id, slug, name, router_url, admin_email, default_base_url, default_api_key, \
      read_token, allow_inference, public, public_title, public_title_en, revision, notes, sort_order";
 
 fn environment_from_row(row: &Row<'_>) -> rusqlite::Result<Environment> {
@@ -57,16 +57,17 @@ fn environment_from_row(row: &Row<'_>) -> rusqlite::Result<Environment> {
         slug: row.get(1)?,
         name: row.get(2)?,
         router_url: row.get(3)?,
-        default_base_url: row.get(4)?,
-        default_api_key: row.get(5)?,
-        read_token: row.get(6)?,
-        allow_inference: row.get(7)?,
-        public: row.get(8)?,
-        public_title: row.get(9)?,
-        public_title_en: row.get(10)?,
-        revision: row.get(11)?,
-        notes: row.get(12)?,
-        sort_order: row.get(13)?,
+        admin_email: row.get(4)?,
+        default_base_url: row.get(5)?,
+        default_api_key: row.get(6)?,
+        read_token: row.get(7)?,
+        allow_inference: row.get(8)?,
+        public: row.get(9)?,
+        public_title: row.get(10)?,
+        public_title_en: row.get(11)?,
+        revision: row.get(12)?,
+        notes: row.get(13)?,
+        sort_order: row.get(14)?,
     })
 }
 
@@ -78,14 +79,15 @@ pub fn insert_environment(conn: &Connection, env: &Environment, now: i64) -> Res
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO environments (
-           slug, name, router_url, default_base_url, default_api_key, read_token,
+           slug, name, router_url, admin_email, default_base_url, default_api_key, read_token,
            allow_inference, public, public_title, public_title_en, revision, notes,
            sort_order, created_at, updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13,?13)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,?14)",
         params![
             env.slug,
             env.name,
             env.router_url,
+            env.admin_email,
             env.default_base_url,
             env.default_api_key,
             env.read_token,
@@ -129,16 +131,17 @@ pub fn update_environment(
     let token = read_token.apply(&current_read_token);
     let rows = tx.execute(
         "UPDATE environments SET
-           slug = ?2, name = ?3, router_url = ?4, default_base_url = ?5,
-           default_api_key = ?6, read_token = ?7, allow_inference = ?8,
-           public = ?9, public_title = ?10, public_title_en = ?11,
-           notes = ?12, sort_order = ?13, updated_at = ?14
+           slug = ?2, name = ?3, router_url = ?4, admin_email = ?5, default_base_url = ?6,
+           default_api_key = ?7, read_token = ?8, allow_inference = ?9,
+           public = ?10, public_title = ?11, public_title_en = ?12,
+           notes = ?13, sort_order = ?14, updated_at = ?15
          WHERE id = ?1",
         params![
             env.id,
             env.slug,
             env.name,
             env.router_url,
+            env.admin_email,
             env.default_base_url,
             api_key,
             token,
@@ -334,6 +337,153 @@ pub fn delete_agent(conn: &Connection, id: i64) -> Result<bool> {
     }
     tx.commit()?;
     Ok(rows > 0)
+}
+
+
+// ---------------------------------------------------------------------------
+// Machines and per-agent assignment (M2)
+// ---------------------------------------------------------------------------
+
+const MACHINE_COLUMNS: &str = "id, ip, ssh_user, ssh_port, status, scan_json, last_scan_at";
+
+fn machine_from_row(row: &Row<'_>) -> rusqlite::Result<Machine> {
+    Ok(Machine {
+        id: row.get(0)?,
+        ip: row.get(1)?,
+        ssh_user: row.get(2)?,
+        ssh_port: row.get(3)?,
+        status: row.get(4)?,
+        scan_json: row.get(5)?,
+        last_scan_at: row.get(6)?,
+    })
+}
+
+pub fn upsert_machine(conn: &Connection, ip: &str, now: i64) -> Result<i64> {
+    let ip = ip.trim();
+    ensure!(!ip.is_empty(), "machine ip must not be empty");
+    conn.execute(
+        "INSERT INTO machines (ip, created_at, updated_at) VALUES (?1, ?2, ?2)
+         ON CONFLICT(ip) DO UPDATE SET updated_at = excluded.updated_at",
+        params![ip, now],
+    )?;
+    Ok(conn.query_row("SELECT id FROM machines WHERE ip = ?1", [ip], |r| r.get(0))?)
+}
+
+pub fn update_machine_scan(
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    scan_json: &str,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE machines SET status = ?2, scan_json = ?3, last_scan_at = ?4, updated_at = ?4 WHERE id = ?1",
+        params![id, status, scan_json, now],
+    )?;
+    Ok(())
+}
+
+pub fn get_machine(conn: &Connection, id: i64) -> Result<Option<Machine>> {
+    let sql = format!("SELECT {} FROM machines WHERE id = ?1", MACHINE_COLUMNS);
+    Ok(conn.query_row(&sql, [id], machine_from_row).optional()?)
+}
+
+pub fn list_machines(conn: &Connection) -> Result<Vec<Machine>> {
+    let sql = format!("SELECT {} FROM machines ORDER BY ip, id", MACHINE_COLUMNS);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], machine_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn delete_machine(conn: &Connection, id: i64) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    // Without its machine a remote path must never silently become a local
+    // path on the validator host. Disable affected rows before cascading the
+    // assignment rows away.
+    tx.execute(
+        "UPDATE agents SET enabled = 0, updated_at = ?2
+         WHERE id IN (SELECT agent_id FROM agent_machines WHERE machine_id = ?1)",
+        params![id, crate::util::now_millis()],
+    )?;
+    let rows = tx.execute("DELETE FROM machines WHERE id = ?1", [id])?;
+    if rows > 0 {
+        bump_all_revisions(&tx)?;
+    }
+    tx.commit()?;
+    Ok(rows > 0)
+}
+
+pub fn assign_agent_machine(conn: &Connection, agent_id: i64, machine_id: i64, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO agent_machines (agent_id, machine_id, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent_id) DO UPDATE SET machine_id = excluded.machine_id, updated_at = excluded.updated_at",
+        params![agent_id, machine_id, now],
+    )?;
+    Ok(())
+}
+
+pub fn machine_for_agent(conn: &Connection, agent_id: i64) -> Result<Option<Machine>> {
+    let sql = format!(
+        "SELECT {cols} FROM machines m JOIN agent_machines am ON am.machine_id = m.id WHERE am.agent_id = ?1",
+        cols = MACHINE_COLUMNS
+            .split(", ")
+            .map(|c| format!("m.{}", c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(conn.query_row(&sql, [agent_id], machine_from_row).optional()?)
+}
+
+pub fn agent_machine_pairs(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT agent_id, machine_id FROM agent_machines")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit per-cell automation controls
+// ---------------------------------------------------------------------------
+
+pub fn set_cell_auto_enabled(
+    conn: &Connection,
+    environment_id: i64,
+    agent_id: i64,
+    provider_id: i64,
+    enabled: bool,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO cell_controls (environment_id, agent_id, provider_id, auto_enabled, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(environment_id, agent_id, provider_id)
+         DO UPDATE SET auto_enabled = excluded.auto_enabled, updated_at = excluded.updated_at",
+        params![environment_id, agent_id, provider_id, enabled, now],
+    )?;
+    Ok(())
+}
+
+pub fn cell_auto_enabled(
+    conn: &Connection,
+    environment_id: i64,
+    agent_id: i64,
+    provider_id: i64,
+) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT auto_enabled FROM cell_controls WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3",
+            params![environment_id, agent_id, provider_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub fn cell_auto_map(conn: &Connection, environment_id: i64) -> Result<std::collections::HashSet<(i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, provider_id FROM cell_controls WHERE environment_id = ?1 AND auto_enabled != 0",
+    )?;
+    let rows = stmt.query_map([environment_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
 }
 
 pub fn get_agent(conn: &Connection, id: i64) -> Result<Option<Agent>> {
@@ -641,7 +791,220 @@ pub fn list_targets_for_provider(conn: &Connection, provider_id: i64) -> Result<
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-const CELL_COLUMNS: &str = "id, run_id, environment_id, agent_id, provider_id, status, summary, \
+// ---------------------------------------------------------------------------
+// Share cards: the selectable Router shares imported per environment.
+// ---------------------------------------------------------------------------
+
+const SHARE_CARD_COLUMNS: &str = "id, environment_id, share_id, provider_type, share_name, \
+     description, provider_name, base_url, app_type, protocols, model_messages, model_responses, \
+     model_chat, model_generate_content, icon, icon_color, family_id, access, is_online, \
+     can_invoke, share_status, tokens_used, token_limit, parallel_limit, active_requests, \
+     requests_count, expires_at, present, first_seen_at, last_seen_at";
+
+fn share_card_from_row(row: &Row<'_>) -> rusqlite::Result<ShareCard> {
+    let protocols_csv: String = row.get(9)?;
+    Ok(ShareCard {
+        id: row.get(0)?,
+        environment_id: row.get(1)?,
+        share_id: row.get(2)?,
+        provider_type: row.get(3)?,
+        share_name: row.get(4)?,
+        description: row.get(5)?,
+        provider_name: row.get(6)?,
+        base_url: row.get(7)?,
+        app_type: row.get(8)?,
+        protocols: Target::protocols_from_csv(&protocols_csv),
+        model_messages: row.get(10)?,
+        model_responses: row.get(11)?,
+        model_chat: row.get(12)?,
+        model_generate_content: row.get(13)?,
+        icon: row.get(14)?,
+        icon_color: row.get(15)?,
+        family_id: row.get(16)?,
+        access: row.get(17)?,
+        is_online: row.get(18)?,
+        can_invoke: row.get(19)?,
+        share_status: row.get(20)?,
+        tokens_used: row.get(21)?,
+        token_limit: row.get(22)?,
+        parallel_limit: row.get(23)?,
+        active_requests: row.get(24)?,
+        requests_count: row.get(25)?,
+        expires_at: row.get(26)?,
+        present: row.get(27)?,
+        first_seen_at: row.get(28)?,
+        last_seen_at: row.get(29)?,
+    })
+}
+
+/// Insert or refresh one card, keyed by (environment, share, providerType).
+/// `first_seen_at` survives upserts; `last_seen_at` and `present` always move
+/// forward. Returns (row id, created).
+pub fn upsert_share_card(conn: &Connection, card: &ShareCard, now: i64) -> Result<(i64, bool)> {
+    let protocols = card.protocols_csv();
+    let existing = conn
+        .query_row(
+            "SELECT id FROM share_cards WHERE environment_id = ?1 AND share_id = ?2 AND provider_type = ?3",
+            params![card.environment_id, card.share_id, card.provider_type],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        conn.execute(
+            "UPDATE share_cards SET
+               share_name = ?2, description = ?3, provider_name = ?4, base_url = ?5,
+               app_type = ?6, protocols = ?7, model_messages = ?8, model_responses = ?9,
+               model_chat = ?10, model_generate_content = ?11, icon = ?12, icon_color = ?13,
+               family_id = ?14, access = ?15, is_online = ?16, can_invoke = ?17,
+               share_status = ?18, tokens_used = ?19, token_limit = ?20, parallel_limit = ?21,
+               active_requests = ?22, requests_count = ?23, expires_at = ?24, present = 1,
+               last_seen_at = ?25
+             WHERE id = ?1",
+            params![
+                id,
+                card.share_name,
+                card.description,
+                card.provider_name,
+                card.base_url,
+                card.app_type,
+                protocols,
+                card.model_messages,
+                card.model_responses,
+                card.model_chat,
+                card.model_generate_content,
+                card.icon,
+                card.icon_color,
+                card.family_id,
+                card.access,
+                card.is_online,
+                card.can_invoke,
+                card.share_status,
+                card.tokens_used,
+                card.token_limit,
+                card.parallel_limit,
+                card.active_requests,
+                card.requests_count,
+                card.expires_at,
+                now,
+            ],
+        )?;
+        return Ok((id, false));
+    }
+    conn.execute(
+        "INSERT INTO share_cards (
+           environment_id, share_id, provider_type, share_name, description, provider_name,
+           base_url, app_type, protocols, model_messages, model_responses, model_chat,
+           model_generate_content, icon, icon_color, family_id, access, is_online, can_invoke,
+           share_status, tokens_used, token_limit, parallel_limit, active_requests,
+           requests_count, expires_at, present, first_seen_at, last_seen_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?28)",
+        params![
+            card.environment_id,
+            card.share_id,
+            card.provider_type,
+            card.share_name,
+            card.description,
+            card.provider_name,
+            card.base_url,
+            card.app_type,
+            protocols,
+            card.model_messages,
+            card.model_responses,
+            card.model_chat,
+            card.model_generate_content,
+            card.icon,
+            card.icon_color,
+            card.family_id,
+            card.access,
+            card.is_online,
+            card.can_invoke,
+            card.share_status,
+            card.tokens_used,
+            card.token_limit,
+            card.parallel_limit,
+            card.active_requests,
+            card.requests_count,
+            card.expires_at,
+            card.present,
+            now,
+        ],
+    )?;
+    Ok((conn.last_insert_rowid(), true))
+}
+
+/// After a sync, rows of this environment whose (share_id, provider_type) is
+/// not in `seen` are stale. Stale rows still referenced by a target in this
+/// environment become ghosts (`present = 0`); unreferenced ones are deleted.
+/// Returns (ghosted, deleted).
+pub fn retire_absent_share_cards(
+    conn: &Connection,
+    environment_id: i64,
+    seen: &std::collections::HashSet<(String, String)>,
+) -> Result<(usize, usize)> {
+    let mut ghosted = 0usize;
+    let mut deleted = 0usize;
+    let mut stmt = conn.prepare(
+        "SELECT id, share_id, provider_type FROM share_cards WHERE environment_id = ?1 AND present = 1",
+    )?;
+    let rows = stmt
+        .query_map([environment_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, share_id, provider_type) in rows {
+        if seen.contains(&(share_id.clone(), provider_type.clone())) {
+            continue;
+        }
+        let referenced: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM targets t JOIN providers p ON p.id = t.provider_id
+             WHERE t.environment_id = ?1 AND t.share_id = ?2 AND lower(p.provider_type) = lower(?3)",
+            params![environment_id, share_id, provider_type],
+            |row| row.get(0),
+        )?;
+        if referenced > 0 {
+            conn.execute("UPDATE share_cards SET present = 0 WHERE id = ?1", [id])?;
+            ghosted += 1;
+        } else {
+            conn.execute("DELETE FROM share_cards WHERE id = ?1", [id])?;
+            deleted += 1;
+        }
+    }
+    Ok((ghosted, deleted))
+}
+
+pub fn get_share_card(conn: &Connection, id: i64) -> Result<Option<ShareCard>> {
+    let sql = format!("SELECT {} FROM share_cards WHERE id = ?1", SHARE_CARD_COLUMNS);
+    Ok(conn.query_row(&sql, [id], share_card_from_row).optional()?)
+}
+
+pub fn list_share_cards(conn: &Connection) -> Result<Vec<ShareCard>> {
+    let sql = format!(
+        "SELECT {} FROM share_cards ORDER BY environment_id, provider_type, share_id",
+        SHARE_CARD_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], share_card_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn list_share_cards_for_environment(
+    conn: &Connection,
+    environment_id: i64,
+) -> Result<Vec<ShareCard>> {
+    let sql = format!(
+        "SELECT {} FROM share_cards WHERE environment_id = ?1 ORDER BY provider_type, share_id",
+        SHARE_CARD_COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([environment_id], share_card_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+const CELL_COLUMNS: &str ="id, run_id, environment_id, agent_id, provider_id, status, summary, \
      agent_version, binary_sha256, protocol, model, base_host, share_id, router_version, \
      reconcile_status, reconcile_detail, input_tokens, output_tokens, started_at, finished_at, \
      duration_ms, created_at";
@@ -726,6 +1089,11 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [key, value],
     )?;
+    Ok(())
+}
+
+pub fn delete_setting(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
 }
 
@@ -864,6 +1232,7 @@ mod tests {
             slug: slug.to_string(),
             name: format!("Env {slug}"),
             router_url: "https://router.example".to_string(),
+            admin_email: "".to_string(),
             default_base_url: "https://api.example".to_string(),
             default_api_key: "env-key".to_string(),
             read_token: "read-token".to_string(),
@@ -1208,7 +1577,7 @@ mod tests {
             let defaults = load_settings(conn)?;
             assert_eq!(defaults.concurrency, 2);
             assert_eq!(defaults.default_scenarios, Scenario::ALL.to_vec());
-            assert!(!defaults.paused);
+            assert!(defaults.paused, "manual-only is the safe product default");
 
             set_setting(conn, "concurrency", "7")?;
             set_setting(conn, "default_scenarios", "basic,multi_turn")?;
@@ -1246,6 +1615,8 @@ mod tests {
                 get_setting(conn, "admin_password_hash")?,
                 Some("secret-hash".to_string())
             );
+            delete_setting(conn, "admin_password_hash")?;
+            assert_eq!(get_setting(conn, "admin_password_hash")?, None);
 
             set_setting(conn, "concurrency", "not-a-number")?;
             assert_eq!(load_settings(conn)?.concurrency, 2);

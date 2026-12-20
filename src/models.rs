@@ -428,6 +428,7 @@ pub struct Environment {
     pub slug: String,
     pub name: String,
     pub router_url: String,
+    pub admin_email: String,
     pub default_base_url: String,
     pub default_api_key: String,
     pub read_token: String,
@@ -449,6 +450,25 @@ impl Environment {
         } else {
             self.name.clone()
         }
+    }
+}
+
+/// One SSH execution machine. Only the IP is operator-supplied; the other
+/// fields exist so the scan can report precisely what was discovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub id: i64,
+    pub ip: String,
+    pub ssh_user: String,
+    pub ssh_port: i64,
+    pub status: String,
+    pub scan_json: String,
+    pub last_scan_at: Option<i64>,
+}
+
+impl Machine {
+    pub fn ssh_destination(&self) -> String {
+        format!("{}@{}", self.ssh_user, self.ip)
     }
 }
 
@@ -579,6 +599,66 @@ impl Target {
     }
 }
 
+/// One invokable Router share, imported as a selectable card. A share that
+/// exposes several providerTypes through different app surfaces produces one
+/// row per providerType; selecting a card pins that share as the target of
+/// the matching provider in this environment.
+#[derive(Clone, Debug)]
+pub struct ShareCard {
+    pub id: i64,
+    pub environment_id: i64,
+    pub share_id: String,
+    pub provider_type: String,
+    pub share_name: String,
+    pub description: String,
+    pub provider_name: String,
+    pub base_url: String,
+    pub app_type: String,
+    pub protocols: Vec<Protocol>,
+    pub model_messages: String,
+    pub model_responses: String,
+    pub model_chat: String,
+    pub model_generate_content: String,
+    pub icon: String,
+    pub icon_color: String,
+    pub family_id: String,
+    pub access: String,
+    pub is_online: bool,
+    pub can_invoke: bool,
+    pub share_status: String,
+    pub tokens_used: i64,
+    pub token_limit: i64,
+    pub parallel_limit: i64,
+    pub active_requests: i64,
+    pub requests_count: i64,
+    pub expires_at: String,
+    /// False when the latest Router sync no longer returned this share. Rows
+    /// still referenced by a target are kept as ghosts so the operator sees
+    /// why the matrix column started failing.
+    pub present: bool,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+}
+
+impl ShareCard {
+    pub fn model_for(&self, protocol: Protocol) -> &str {
+        match protocol {
+            Protocol::Messages => &self.model_messages,
+            Protocol::Responses => &self.model_responses,
+            Protocol::Chat => &self.model_chat,
+            Protocol::GenerateContent => &self.model_generate_content,
+        }
+    }
+
+    pub fn protocols_csv(&self) -> String {
+        self.protocols
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: i64,
@@ -679,7 +759,7 @@ impl Default for Settings {
             retry_on_error: 1,
             retry_backoff_secs: 30,
             daily_invocation_budget: 400,
-            paused: false,
+            paused: true,
             stale_after_days: 60,
             keep_sandboxes: "failed".to_string(),
             artifact_retention_days: 30,

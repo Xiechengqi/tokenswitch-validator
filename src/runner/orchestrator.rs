@@ -18,7 +18,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -28,8 +28,8 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use crate::db::Db;
 use crate::matrix::{self, CellAvailability, ScenarioOutcome};
 use crate::models::{
-    Agent, CellStatus, Environment, Protocol, RunStatus, Scenario, Settings, StepStatus, Target,
-    Trigger,
+    Agent, CellStatus, Environment, Machine, Protocol, RunStatus, Scenario, Settings, StepStatus,
+    Target, Trigger,
 };
 use crate::runner::executor::{
     ArtifactInput, CancellationReceiver, Executor, RunOutcome, ScenarioRun, ScenarioRunRequest,
@@ -113,7 +113,7 @@ pub struct OrchestratorConfig {
     /// Global number of cells executing at once. The constructor clamps this to
     /// the §5/§6.2 range of 1 through 8.
     pub max_concurrent: usize,
-    /// Whether the `paused` settings switch rejects new direct cell runs.
+    /// Whether the `paused` automatic-scheduling switch also rejects direct manual runs. Normally false: the operator must always be able to start a cell explicitly.
     pub respect_paused: bool,
     /// Trigger recorded for runs started through `run_cell`/`enqueue` when the
     /// job does not carry a more specific trigger.
@@ -128,7 +128,7 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             max_concurrent: 2,
-            respect_paused: true,
+            respect_paused: false,
             trigger: Trigger::Manual,
             actor_ip: String::new(),
             events: None,
@@ -221,6 +221,30 @@ impl fmt::Display for CellAlreadyRunning {
     }
 }
 
+/// Result of a per-cell stop request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellCancelOutcome {
+    /// One or more not-yet-started queue entries were removed.
+    QueuedRemoved(usize),
+    /// A running cell received cooperative cancellation.
+    RunningSignalled,
+    /// The cell was neither queued nor running in this process.
+    NotFound,
+}
+
+struct CellTokenGuard {
+    key: CellKey,
+    tokens: Arc<StdMutex<HashMap<CellKey, CancellationToken>>>,
+}
+
+impl Drop for CellTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tokens) = self.tokens.lock() {
+            tokens.remove(&self.key);
+        }
+    }
+}
+
 impl std::error::Error for CellAlreadyRunning {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,6 +277,7 @@ pub struct Orchestrator {
     config: OrchestratorConfig,
     concurrency: Arc<Semaphore>,
     active_cells: Arc<StdMutex<HashSet<CellKey>>>,
+    active_tokens: Arc<StdMutex<HashMap<CellKey, CancellationToken>>>,
     queue: Arc<StdMutex<VecDeque<CellRunRequest>>>,
     tap: Option<crate::runner::tap::Tap>,
 }
@@ -275,6 +300,7 @@ impl Orchestrator {
             concurrency: Arc::new(Semaphore::new(config.max_concurrent)),
             config,
             active_cells: Arc::new(StdMutex::new(HashSet::new())),
+            active_tokens: Arc::new(StdMutex::new(HashMap::new())),
             queue: Arc::new(StdMutex::new(VecDeque::new())),
             tap: None,
         }
@@ -350,7 +376,12 @@ impl Orchestrator {
             .queue
             .lock()
             .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
+        let environment_id = job.environment_id;
+        let agent_id = job.agent_id;
+        let provider_id = job.provider_id;
         queue.push_back(job);
+        drop(queue);
+        self.emit_cell_event("run_queued", environment_id, agent_id, provider_id, None);
         Ok(())
     }
 
@@ -360,6 +391,106 @@ impl Orchestrator {
             .lock()
             .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
         Ok(queue.len())
+    }
+
+    /// Stop one cell: remove it from the pending queue when not started yet,
+    /// or signal cooperative cancellation to the running executor. This is
+    /// intentionally process-local, matching the queue itself.
+    pub fn cancel_cell(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+    ) -> Result<CellCancelOutcome> {
+        let key = CellKey {
+            environment_id,
+            agent_id,
+            provider_id,
+        };
+        let removed = {
+            let mut queue = self
+                .queue
+                .lock()
+                .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
+            let before = queue.len();
+            queue.retain(|job| {
+                !(job.environment_id == environment_id
+                    && job.agent_id == agent_id
+                    && job.provider_id == provider_id)
+            });
+            before - queue.len()
+        };
+        if removed > 0 {
+            return Ok(CellCancelOutcome::QueuedRemoved(removed));
+        }
+        let token = self
+            .active_tokens
+            .lock()
+            .map_err(|_| anyhow!("active-token lock poisoned"))?
+            .get(&key)
+            .cloned();
+        if let Some(token) = token {
+            token.cancel();
+            return Ok(CellCancelOutcome::RunningSignalled);
+        }
+        Ok(CellCancelOutcome::NotFound)
+    }
+
+    pub fn cell_is_active_or_queued(
+        &self,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+    ) -> bool {
+        let key = CellKey {
+            environment_id,
+            agent_id,
+            provider_id,
+        };
+        let active = self
+            .active_cells
+            .lock()
+            .map(|cells| cells.contains(&key))
+            .unwrap_or(false);
+        active
+            || self
+                .queue
+                .lock()
+                .map(|queue| {
+                    queue.iter().any(|job| {
+                        job.environment_id == environment_id
+                            && job.agent_id == agent_id
+                            && job.provider_id == provider_id
+                    })
+                })
+                .unwrap_or(false)
+    }
+
+    /// Whether the cell has a worker actively executing it right now.
+    pub fn cell_is_running(&self, environment_id: i64, agent_id: i64, provider_id: i64) -> bool {
+        let key = CellKey {
+            environment_id,
+            agent_id,
+            provider_id,
+        };
+        self.active_cells
+            .lock()
+            .map(|cells| cells.contains(&key))
+            .unwrap_or(false)
+    }
+
+    /// Whether the cell is still waiting in the in-memory FIFO queue.
+    pub fn cell_is_queued(&self, environment_id: i64, agent_id: i64, provider_id: i64) -> bool {
+        self.queue
+            .lock()
+            .map(|queue| {
+                queue.iter().any(|job| {
+                    job.environment_id == environment_id
+                        && job.agent_id == agent_id
+                        && job.provider_id == provider_id
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// Pop and execute one queued cell. Returns `Ok(None)` when the queue is
@@ -405,21 +536,43 @@ impl Orchestrator {
             if cancellation.is_cancelled() {
                 return Ok(());
             }
-            match self.run_next_with_cancellation(cancellation.clone()).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if sleep_or_cancel(&cancellation, Duration::from_millis(100)).await {
+            let Some(job) = self.pop_queue()? else {
+                if sleep_or_cancel(&cancellation, Duration::from_millis(100)).await {
+                    return Ok(());
+                }
+                continue;
+            };
+            // Every queued cell gets its own token so the matrix stop button can
+            // cancel one cell without stopping the worker. Link it to the worker
+            // token so process shutdown still cascades into the executor.
+            let cell_token = CancellationToken::new();
+            let link = {
+                let parent = cancellation.clone();
+                let child = cell_token.clone();
+                tokio::spawn(async move {
+                    parent.cancelled().await;
+                    child.cancel();
+                })
+            };
+            let result = self
+                .run_cell_impl(
+                    job.environment_id,
+                    job.agent_id,
+                    job.provider_id,
+                    job.scenarios.clone(),
+                    job.trigger,
+                    cell_token,
+                )
+                .await;
+            link.abort();
+            if let Err(error) = &result {
+                if error.downcast_ref::<CellAlreadyRunning>().is_some() {
+                    self.enqueue_job(job)?;
+                    if sleep_or_cancel(&cancellation, Duration::from_millis(75)).await {
                         return Ok(());
                     }
-                }
-                Err(error) => {
-                    if error.downcast_ref::<CellAlreadyRunning>().is_some() {
-                        if sleep_or_cancel(&cancellation, Duration::from_millis(75)).await {
-                            return Ok(());
-                        }
-                    } else {
-                        tracing::warn!(error = %error, "queued cell run failed");
-                    }
+                } else {
+                    tracing::warn!(error = %error, "queued cell run failed");
                 }
             }
         }
@@ -491,6 +644,13 @@ impl Orchestrator {
             provider_id,
         };
         let _cell_guard = self.try_enter_cell(key)?;
+        if let Ok(mut tokens) = self.active_tokens.lock() {
+            tokens.insert(key, cancellation.clone());
+        }
+        let _token_guard = CellTokenGuard {
+            key,
+            tokens: Arc::clone(&self.active_tokens),
+        };
         let _permit: OwnedSemaphorePermit = self
             .concurrency
             .clone()
@@ -505,7 +665,7 @@ impl Orchestrator {
 
         let mut detected_version = None;
         let mut version_error = None;
-        match detect_agent_version(&assembly.agent).await {
+        match detect_agent_version(&assembly.agent, assembly.machine.as_ref()).await {
             Ok(detected) => {
                 self.persist_detected_version(assembly.agent.id, &detected)
                     .await?;
@@ -520,6 +680,13 @@ impl Orchestrator {
         let initial = self
             .insert_initial_rows(&assembly, &snapshot, &scenarios, trigger)
             .await?;
+        self.emit_cell_event(
+            "run_started",
+            environment_id,
+            agent_id,
+            provider_id,
+            Some(initial.run_id),
+        );
         let run_started_at = util::now_millis();
         let mut execution_error = version_error.clone();
 
@@ -574,6 +741,27 @@ impl Orchestrator {
         Ok(report)
     }
 
+    fn emit_cell_event(
+        &self,
+        kind: &str,
+        environment_id: i64,
+        agent_id: i64,
+        provider_id: i64,
+        run_id: Option<i64>,
+    ) {
+        if let Some(events) = &self.config.events {
+            let payload = serde_json::json!({
+                "type": kind,
+                "environment_id": environment_id,
+                "agent_id": agent_id,
+                "provider_id": provider_id,
+                "run_id": run_id,
+            })
+            .to_string();
+            let _ = events.send(payload);
+        }
+    }
+
     async fn load_cell_assembly(
         &self,
         environment_id: i64,
@@ -589,10 +777,12 @@ impl Orchestrator {
                 .ok_or_else(|| anyhow!("provider {provider_id} not found"))?;
             let target = store::get_target_by_pair(conn, provider_id, environment_id)?;
             let settings = store::load_settings(conn)?;
+            let machine = store::machine_for_agent(conn, agent_id)?;
             let availability = matrix::cell_availability(&environment, &agent, target.as_ref());
             Ok(CellAssembly {
                 environment,
                 agent,
+                machine,
                 provider_enabled: provider.enabled,
                 target,
                 settings,
@@ -820,7 +1010,9 @@ impl Orchestrator {
         // Executor::run_scenario will apply. Besides validating the template,
         // this lets us collect sensitive rendered environment values without
         // changing the executor interface.
-        let sandbox = self.executor.scenario_sandbox_paths(run_id, scenario);
+        let sandbox = self
+            .executor
+            .scenario_sandbox_paths_for(run_id, scenario, assembly.machine.as_ref());
         let mut pre_context = base_context.clone();
         pre_context.prompt = spec.first_prompt.clone();
         pre_context.home = sandbox.home.to_string_lossy().into_owned();
@@ -858,7 +1050,8 @@ impl Orchestrator {
         let mut context = base_context.clone();
         context.prompt = spec.first_prompt.clone();
         let mut tap_token = None;
-        if let Some(tap) = &self.tap {
+        if assembly.machine.is_none() && assembly.agent.use_tap {
+          if let Some(tap) = &self.tap {
             let token = tap
                 .register(crate::runner::tap::TapTarget {
                     base_url: base_context.base_url.clone(),
@@ -870,6 +1063,7 @@ impl Orchestrator {
                 .await;
             context.base_url = format!("http://127.0.0.1:{}/{}", tap.port(), token);
             tap_token = Some((tap.clone(), token));
+          }
         }
         let request = ScenarioRunRequest {
             run_id,
@@ -881,6 +1075,7 @@ impl Orchestrator {
             output_format: assembly.agent.output_format,
             timeout,
             cancel: Some(cancellation.receiver()),
+            machine: assembly.machine.clone(),
         };
         let run = self
             .executor
@@ -936,7 +1131,20 @@ impl Orchestrator {
         // best-effort: a filesystem cleanup problem must not rewrite an
         // otherwise valid validation outcome.
         if !should_keep_sandbox(&assembly.settings.keep_sandboxes, outcome_status) {
-            if let Err(error) = tokio::fs::remove_dir_all(&run.turn1.sandbox.root).await {
+            if let Some(machine) = &assembly.machine {
+                let script = format!(
+                    "rm -rf -- {}\n",
+                    crate::runner::ssh::shell_quote(&run.turn1.sandbox.root.to_string_lossy())
+                );
+                if let Err(error) = crate::runner::ssh::run_ssh_script(machine, &script).await {
+                    tracing::warn!(
+                        path = %run.turn1.sandbox.root.display(),
+                        machine = %machine.ip,
+                        error = %error,
+                        "failed to clean remote scenario sandbox"
+                    );
+                }
+            } else if let Err(error) = tokio::fs::remove_dir_all(&run.turn1.sandbox.root).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(
                         path = %run.turn1.sandbox.root.display(),
@@ -1103,6 +1311,9 @@ impl Orchestrator {
                 "type": "run_finished",
                 "run_id": run_id,
                 "cell_result_id": cell_result_id,
+                "environment_id": environment_id,
+                "agent_id": agent_id,
+                "provider_id": provider_id,
                 "conclusion": conclusion.as_str(),
             })
             .to_string();
@@ -1141,6 +1352,7 @@ async fn sleep_or_cancel(cancellation: &CancellationToken, duration: Duration) -
 struct CellAssembly {
     environment: Environment,
     agent: Agent,
+    machine: Option<Machine>,
     provider_enabled: bool,
     target: Option<Target>,
     settings: Settings,
@@ -1226,7 +1438,7 @@ fn command_templates_from_agent(agent: &Agent) -> CommandTemplates {
     }
 }
 
-async fn detect_agent_version(agent: &Agent) -> Result<DetectedVersion> {
+async fn detect_agent_version(agent: &Agent, machine: Option<&Machine>) -> Result<DetectedVersion> {
     let args = render_args(&agent.version_args, &TemplateContext::default())
         .context("parse agent version_args")?;
     let args = if args.is_empty() {
@@ -1234,7 +1446,11 @@ async fn detect_agent_version(agent: &Agent) -> Result<DetectedVersion> {
     } else {
         args
     };
-    detect_version(Path::new(&agent.binary_path), &args).await
+    if let Some(machine) = machine {
+        crate::runner::ssh::detect_remote_version(machine, &agent.binary_path, &args).await
+    } else {
+        detect_version(Path::new(&agent.binary_path), &args).await
+    }
 }
 
 /// Resolve the only documented target-base placeholder (`{{agent_key}}`).
@@ -1884,7 +2100,7 @@ mod tests {
                            binary_path = ?1, version_args = '--version',
                            args_template = ?2, continue_template = ?3,
                            env_template = ?4, files_template = '', timeout_secs = 8,
-                           use_tap = 0
+                           use_tap = 0, enabled = 1
                          WHERE key = 'claude-code'",
                         params![
                             script_text,
@@ -1908,6 +2124,7 @@ mod tests {
                         slug: "test".to_string(),
                         name: "Test".to_string(),
                         router_url: "https://router.example".to_string(),
+                        admin_email: "".to_string(),
                         default_base_url: "https://env-default.example".to_string(),
                         default_api_key: ENV_SECRET.to_string(),
                         read_token: String::new(),
@@ -2388,6 +2605,60 @@ exit 0
         let report = orchestrator.run_next().await.unwrap().unwrap();
         assert_eq!(report.conclusion, CellStatus::Pass);
         assert_eq!(orchestrator.queue_len().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_cell_removes_a_queued_job_before_it_starts() {
+        let fixture = Fixture::new("pass");
+        let orchestrator = fixture.orchestrator();
+        orchestrator
+            .enqueue(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .unwrap();
+        let outcome = orchestrator
+            .cancel_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+            )
+            .unwrap();
+        assert_eq!(outcome, CellCancelOutcome::QueuedRemoved(1));
+        assert_eq!(orchestrator.queue_len().unwrap(), 0);
+        assert!(orchestrator.run_next().await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enqueue_emits_a_matrix_refresh_event() {
+        let fixture = Fixture::new("pass");
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let orchestrator = Orchestrator::new(
+            Arc::clone(&fixture.db),
+            fixture.data_dir.clone(),
+            OrchestratorConfig {
+                events: Some(tx),
+                ..OrchestratorConfig::default()
+            },
+        );
+        orchestrator
+            .enqueue(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic],
+            )
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(payload["type"], "run_queued");
+        assert_eq!(payload["environment_id"], fixture.environment_id);
+        assert_eq!(payload["agent_id"], fixture.agent_id);
+        assert_eq!(payload["provider_id"], fixture.provider_id);
     }
 
     #[test]

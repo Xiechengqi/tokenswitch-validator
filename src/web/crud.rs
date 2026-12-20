@@ -9,10 +9,12 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{audit, render, ClientIp, FlashQuery, WebError, WebState, ASSET_VERSION};
+use super::{audit, rel_time, render, ClientIp, FlashQuery, WebError, WebState, ASSET_VERSION};
 use crate::models::{
-    Agent, Environment, KeyUpdate, OutputFormat, Protocol, Provider, Scenario, Target,
+    Agent, Environment, KeyUpdate, Machine, OutputFormat, Protocol, Provider, Scenario, Target,
 };
+use crate::router_client::{DeviceIdentity, RouterClient};
+use crate::router_import::{self, ImportReport};
 use crate::store;
 use crate::util;
 
@@ -88,7 +90,7 @@ pub(crate) async fn environments_list(
 ) -> Result<Response, WebError> {
     let envs = state.app.db(|conn| store::list_environments(conn)).await?;
     let page = EnvironmentsPage {
-        nav: "dashboard",
+        nav: "providers",
         asset_version: ASSET_VERSION,
         toast: flash.toast("已保存"),
         envs: envs
@@ -122,6 +124,7 @@ struct EnvironmentFormPage {
     sort_order: i64,
     allow_inference: bool,
     router_url: String,
+    admin_email: String,
     default_base_url: String,
     has_key: bool,
     key_tail: String,
@@ -136,7 +139,7 @@ struct EnvironmentFormPage {
 impl EnvironmentFormPage {
     fn blank() -> Self {
         EnvironmentFormPage {
-            nav: "dashboard",
+            nav: "providers",
             asset_version: ASSET_VERSION,
             toast: String::new(),
             is_new: true,
@@ -148,6 +151,7 @@ impl EnvironmentFormPage {
             sort_order: 0,
             allow_inference: true,
             router_url: String::new(),
+            admin_email: String::new(),
             default_base_url: String::new(),
             has_key: false,
             key_tail: String::new(),
@@ -170,6 +174,7 @@ impl EnvironmentFormPage {
         page.sort_order = env.sort_order;
         page.allow_inference = env.allow_inference;
         page.router_url = env.router_url.clone();
+        page.admin_email = env.admin_email.clone();
         page.default_base_url = env.default_base_url.clone();
         page.has_key = !env.default_api_key.is_empty();
         page.key_tail = key_tail(&env.default_api_key);
@@ -195,6 +200,14 @@ pub(crate) struct EnvironmentForm {
     #[serde(default)]
     router_url: String,
     #[serde(default)]
+    admin_email: String,
+    #[serde(default)]
+    admin_password: String,
+    #[serde(default)]
+    connect_import: Option<String>,
+    #[serde(default)]
+    sync_import: Option<String>,
+    #[serde(default)]
     default_base_url: String,
     #[serde(default)]
     default_api_key: String,
@@ -214,9 +227,58 @@ pub(crate) struct EnvironmentForm {
     notes: String,
 }
 
+fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in text.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').chars().take(32).collect()
+}
+
+fn router_host(router_url: &str) -> Option<String> {
+    url::Url::parse(router_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+}
+
+fn derive_environment_slug(form: &EnvironmentForm) -> String {
+    let explicit = form.slug.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if let Some(host) = router_host(&form.router_url) {
+        let host = host.trim_start_matches("www.").trim_start_matches("router.").trim_start_matches("api.");
+        let first = host.split('.').next().unwrap_or(host);
+        let slug = slugify(if first.is_empty() { host } else { first });
+        if !slug.is_empty() {
+            return slug;
+        }
+    }
+    let slug = slugify(&form.name);
+    if !slug.is_empty() {
+        return slug;
+    }
+    "environment".to_string()
+}
+
+fn derive_environment_name(form: &EnvironmentForm) -> String {
+    let explicit = form.name.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    router_host(&form.router_url).unwrap_or_else(|| "Router 环境".to_string())
+}
+
 /// Shared validation; the returned error message is user-facing Chinese.
 fn validate_environment_form(form: &EnvironmentForm, slug: &str) -> Result<(), String> {
-    if form.name.trim().is_empty() {
+    if derive_environment_name(form).is_empty() {
         return Err("名称不能为空。".to_string());
     }
     if !store::valid_slug(slug) {
@@ -230,6 +292,17 @@ fn validate_environment_form(form: &EnvironmentForm, slug: &str) -> Result<(), S
             return Err(format!("{} 要以 http:// 或 https:// 开头。", label));
         }
     }
+    if checkbox(&form.connect_import) {
+        if form.router_url.trim().is_empty() {
+            return Err("连接并导入前要填 Router 地址。".to_string());
+        }
+        if form.admin_email.trim().is_empty() || !form.admin_email.trim().contains('@') {
+            return Err("连接并导入前要填 Router 管理员邮箱。".to_string());
+        }
+        if form.admin_password.trim().is_empty() {
+            return Err("连接并导入要输入 Router 管理员密码；密码只用于本次登录，不会保存。".to_string());
+        }
+    }
     Ok(())
 }
 
@@ -237,8 +310,9 @@ fn environment_model(id: i64, form: &EnvironmentForm, slug: &str, revision: i64)
     Environment {
         id,
         slug: slug.to_string(),
-        name: form.name.trim().to_string(),
+        name: derive_environment_name(form),
         router_url: form.router_url.trim().to_string(),
+        admin_email: form.admin_email.trim().to_string(),
         default_base_url: form.default_base_url.trim().to_string(),
         default_api_key: String::new(), // secret: write-only via KeyUpdate
         read_token: String::new(),
@@ -256,17 +330,266 @@ pub(crate) async fn environment_new(State(_state): State<WebState>) -> Result<Re
     Ok(render(&EnvironmentFormPage::blank())?.into_response())
 }
 
+
+#[derive(Template)]
+#[template(path = "web/environment_import.html")]
+struct EnvironmentImportPage {
+    nav: &'static str,
+    asset_version: &'static str,
+    toast: String,
+    environment_id: i64,
+    environment_name: String,
+    report: ImportReport,
+}
+
+fn environment_page_from_form(form: &EnvironmentForm, slug: &str, existing: Option<&Environment>) -> EnvironmentFormPage {
+    let mut page = existing
+        .map(EnvironmentFormPage::from_env)
+        .unwrap_or_else(EnvironmentFormPage::blank);
+    page.name = form.name.clone();
+    page.slug = slug.to_string();
+    page.sort_order = form.sort_order;
+    page.allow_inference = checkbox(&form.allow_inference);
+    page.router_url = form.router_url.clone();
+    page.admin_email = form.admin_email.clone();
+    page.default_base_url = form.default_base_url.clone();
+    page.public = checkbox(&form.public);
+    page.public_title = form.public_title.clone();
+    page.public_title_en = form.public_title_en.clone();
+    page.notes = form.notes.clone();
+    page
+}
+
+fn router_device_secret_key(env_id: i64) -> String {
+    format!("router_device_secret.{env_id}")
+}
+
+fn router_device_id_key(env_id: i64) -> String {
+    format!("router_device_id.{env_id}")
+}
+
+fn router_refresh_token_key(env_id: i64) -> String {
+    format!("router_refresh_token.{env_id}")
+}
+
+fn router_last_sync_at_key(env_id: i64) -> String {
+    format!("router_last_sync_at.{env_id}")
+}
+
+fn router_last_sync_status_key(env_id: i64) -> String {
+    format!("router_last_sync_status.{env_id}")
+}
+
+fn router_last_sync_detail_key(env_id: i64) -> String {
+    format!("router_last_sync_detail.{env_id}")
+}
+
+async fn record_router_sync(state: &WebState, env_id: i64, status: &str, detail: &str) {
+    let at_key = router_last_sync_at_key(env_id);
+    let status_key = router_last_sync_status_key(env_id);
+    let detail_key = router_last_sync_detail_key(env_id);
+    let now = util::now_millis().to_string();
+    let status = status.to_string();
+    let detail = detail.chars().take(240).collect::<String>();
+    let result = state
+        .app
+        .db(move |conn| {
+            store::set_setting(conn, &at_key, &now)?;
+            store::set_setting(conn, &status_key, &status)?;
+            store::set_setting(conn, &detail_key, &detail)?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "router sync status write failed");
+    }
+}
+
+fn import_success_detail(report: &ImportReport) -> String {
+    format!(
+        "读取 share {} 个；卡片新建 {}、更新 {}，目标刷新 {}，跳过 {}",
+        report.shares_total,
+        report.cards_created,
+        report.cards_updated,
+        report.targets_refreshed,
+        report.skipped.len()
+    )
+}
+
+async fn store_router_refresh_token(state: &WebState, env_id: i64, refresh_token: &str) -> anyhow::Result<()> {
+    let key = router_refresh_token_key(env_id);
+    let value = refresh_token.to_string();
+    state
+        .app
+        .db(move |conn| store::set_setting(conn, &key, &value))
+        .await
+}
+
+async fn ensure_router_device(state: &WebState, env_id: i64) -> anyhow::Result<DeviceIdentity> {
+    let secret_key = router_device_secret_key(env_id);
+    let stored = state
+        .app
+        .db({
+            let secret_key = secret_key.clone();
+            move |conn| store::get_setting(conn, &secret_key)
+        })
+        .await?;
+    if let Some(encoded) = stored.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Ok(identity) = DeviceIdentity::from_secret_base64(encoded) {
+            return Ok(identity);
+        }
+    }
+    let identity = DeviceIdentity::generate();
+    let encoded = identity.secret_base64();
+    state
+        .app
+        .db(move |conn| store::set_setting(conn, &secret_key, &encoded))
+        .await?;
+    Ok(identity)
+}
+
+async fn import_with_access_token(state: &WebState, env: &Environment, access_token: &str) -> anyhow::Result<ImportReport> {
+    let client = RouterClient::new(&env.router_url)?;
+    let api_token = client.get_or_reset_api_token(access_token).await?;
+    let shares = client.list_shares(access_token).await?;
+    let routing = client.model_routing(access_token).await?;
+    let share_ids: std::collections::HashSet<&str> = shares
+        .iter()
+        .map(|share| share.share_id.as_str())
+        .chain(routing.iter().map(|share| share.share_id.as_str()))
+        .collect();
+    let shares_total = share_ids.len();
+    let now = util::now_millis();
+    let plan = router_import::plan_cards(&shares, &routing, now);
+    let env_for_apply = env.clone();
+    let mut report = state
+        .app
+        .db(move |conn| router_import::apply_import(conn, &env_for_apply, &plan, &api_token, now))
+        .await?;
+    report.shares_total = shares_total;
+    if report.cards.is_empty() {
+        report.warnings.push("没有导入任何 share 卡片；请检查下方跳过原因。".to_string());
+    }
+    Ok(report)
+}
+
+async fn connect_import_base(state: &WebState, env_id: i64) -> anyhow::Result<(Environment, RouterClient, DeviceIdentity, String)> {
+    let env = state
+        .app
+        .db(move |conn| store::get_environment(conn, env_id))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("环境不存在"))?;
+    if env.router_url.trim().is_empty() || env.admin_email.trim().is_empty() {
+        anyhow::bail!("环境缺少 Router 地址或管理员邮箱");
+    }
+    let identity = ensure_router_device(state, env_id).await?;
+    let client = RouterClient::new(&env.router_url)?;
+    let device_id = client.register_device(&identity).await?;
+    let device_key = router_device_id_key(env_id);
+    let stored_device_id = device_id.clone();
+    state
+        .app
+        .db(move |conn| store::set_setting(conn, &device_key, &stored_device_id))
+        .await?;
+    Ok((env, client, identity, device_id))
+}
+
+async fn connect_and_import_with_password(state: &WebState, env_id: i64, password: &str) -> anyhow::Result<ImportReport> {
+    let (env, client, identity, device_id) = connect_import_base(state, env_id).await?;
+    let login = client
+        .password_login(&identity, &device_id, &env.admin_email, password)
+        .await?;
+    // Persist before any later network step. Otherwise a partial import could
+    // strand the operator without the rotating credential needed for recovery.
+    store_router_refresh_token(state, env_id, &login.refresh_token).await?;
+    import_with_access_token(state, &env, &login.access_token).await
+}
+
+async fn connect_and_import_with_refresh(state: &WebState, env_id: i64) -> anyhow::Result<ImportReport> {
+    let (env, client, _identity, _device_id) = connect_import_base(state, env_id).await?;
+    let key = router_refresh_token_key(env_id);
+    let refresh_token = state
+        .app
+        .db(move |conn| store::get_setting(conn, &key))
+        .await?
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("还没有可同步的 Router 会话；请先用管理员密码执行一次「保存并连接导入」"))?;
+    let login = client.refresh_session(&refresh_token).await?;
+    // Refresh tokens rotate on every use. Save the replacement before doing
+    // anything else; the old token has already been revoked by the Router.
+    store_router_refresh_token(state, env_id, &login.refresh_token).await?;
+    import_with_access_token(state, &env, &login.access_token).await
+}
+
+enum ImportAuth<'a> {
+    Password(&'a str),
+    Refresh,
+}
+
+fn import_report_page(env_id: i64, environment_name: String, report: ImportReport) -> Result<Response, WebError> {
+    Ok(render(&EnvironmentImportPage {
+        nav: "providers",
+        asset_version: ASSET_VERSION,
+        toast: String::new(),
+        environment_id: env_id,
+        environment_name,
+        report,
+    })?.into_response())
+}
+
+async fn import_result_response(
+    state: &WebState,
+    ip: ClientIp,
+    env_id: i64,
+    slug: &str,
+    auth: ImportAuth<'_>,
+) -> Result<Response, WebError> {
+    let result = match auth {
+        ImportAuth::Password(password) => connect_and_import_with_password(state, env_id, password).await,
+        ImportAuth::Refresh => connect_and_import_with_refresh(state, env_id).await,
+    };
+    match result {
+        Ok(report) => {
+            record_router_sync(state, env_id, "ok", &import_success_detail(&report)).await;
+            audit(
+                state,
+                ip,
+                "environment_router_imported",
+                &format!(
+                    "environment {} imported: {} cards new, {} updated, {} targets refreshed, {} skipped",
+                    slug, report.cards_created, report.cards_updated, report.targets_refreshed, report.skipped.len()
+                ),
+            )
+            .await;
+            let env = load_environment(state, env_id).await?;
+            import_report_page(env_id, env.name, report)
+        }
+        Err(err) => {
+            record_router_sync(state, env_id, "error", "失败；详情见审计日志").await;
+            audit(
+                state,
+                ip,
+                "environment_router_import_failed",
+                &format!("environment {} import failed: {:#}", slug, err),
+            )
+            .await;
+            let env = load_environment(state, env_id).await?;
+            let mut page = EnvironmentFormPage::from_env(&env);
+            page.error = format!("环境已保存，但连接导入失败：{err:#}");
+            Ok(render(&page)?.into_response())
+        }
+    }
+}
+
 pub(crate) async fn environment_create(
     State(state): State<WebState>,
     ip: ClientIp,
     Form(form): Form<EnvironmentForm>,
 ) -> Result<Response, WebError> {
-    let slug = form.slug.trim().to_string();
+    let slug = derive_environment_slug(&form);
     if let Err(msg) = validate_environment_form(&form, &slug) {
-        let mut page = EnvironmentFormPage::blank();
+        let mut page = environment_page_from_form(&form, &slug, None);
         page.error = msg;
-        page.name = form.name.clone();
-        page.slug = slug.clone();
         return Ok(render(&page)?.into_response());
     }
     let now = util::now_millis();
@@ -284,13 +607,14 @@ pub(crate) async fn environment_create(
     match result {
         Ok(id) => {
             audit(&state, ip, "environment_created", &format!("environment {} created", slug)).await;
+            if checkbox(&form.connect_import) {
+                return import_result_response(&state, ip, id, &slug, ImportAuth::Password(&form.admin_password)).await;
+            }
             Ok(saved_redirect(&format!("/admin/environments/{}", id)))
         }
         Err(e) if is_unique_violation(&e) => {
-            let mut page = EnvironmentFormPage::blank();
+            let mut page = environment_page_from_form(&form, &slug, None);
             page.error = "这个 slug 已经被占用。".to_string();
-            page.name = form.name.clone();
-            page.slug = slug;
             Ok(render(&page)?.into_response())
         }
         Err(e) => Err(WebError::internal(e)),
@@ -325,10 +649,10 @@ pub(crate) async fn environment_update(
     let slug = if existing.public {
         existing.slug.clone()
     } else {
-        form.slug.trim().to_string()
+        derive_environment_slug(&form)
     };
     if let Err(msg) = validate_environment_form(&form, &slug) {
-        let mut page = EnvironmentFormPage::from_env(&existing);
+        let mut page = environment_page_from_form(&form, &slug, Some(&existing));
         page.error = msg;
         return Ok(render(&page)?.into_response());
     }
@@ -344,15 +668,58 @@ pub(crate) async fn environment_update(
     match result {
         Ok(true) => {
             audit(&state, ip, "environment_updated", &format!("environment {} updated", slug_for_audit)).await;
+            if checkbox(&form.connect_import) {
+                return import_result_response(&state, ip, id, &slug_for_audit, ImportAuth::Password(&form.admin_password)).await;
+            }
+            if checkbox(&form.sync_import) {
+                return import_result_response(&state, ip, id, &slug_for_audit, ImportAuth::Refresh).await;
+            }
             Ok(saved_redirect(&format!("/admin/environments/{}", id)))
         }
         Ok(false) => Err(WebError::not_found("环境不存在")),
         Err(e) if is_unique_violation(&e) => {
-            let mut page = EnvironmentFormPage::from_env(&existing);
+            let mut page = environment_page_from_form(&form, &slug, Some(&existing));
             page.error = "这个 slug 已经被占用。".to_string();
             Ok(render(&page)?.into_response())
         }
         Err(e) => Err(WebError::internal(e)),
+    }
+}
+
+pub(crate) async fn environment_sync_now(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    ip: ClientIp,
+) -> Result<Response, WebError> {
+    let env = load_environment(&state, id).await?;
+    let slug = env.slug.clone();
+    match connect_and_import_with_refresh(&state, id).await {
+        Ok(report) => {
+            record_router_sync(&state, id, "ok", &import_success_detail(&report)).await;
+            audit(
+                &state,
+                ip,
+                "environment_router_imported",
+                &format!(
+                    "environment {} manually synced: {} cards new, {} updated, {} targets refreshed, {} skipped",
+                    slug, report.cards_created, report.cards_updated, report.targets_refreshed, report.skipped.len()
+                ),
+            )
+            .await;
+            let env = load_environment(&state, id).await?;
+            import_report_page(id, env.name, report)
+        }
+        Err(err) => {
+            record_router_sync(&state, id, "error", "失败；详情见审计日志").await;
+            audit(
+                &state,
+                ip,
+                "environment_router_import_failed",
+                &format!("environment {} manual sync failed: {:#}", slug, err),
+            )
+            .await;
+            Ok(Redirect::to(&format!("/admin/providers?sync_failed={id}")).into_response())
+        }
     }
 }
 
@@ -364,6 +731,28 @@ pub(crate) async fn environment_delete(
     let existing = load_environment(&state, id).await?;
     let deleted = state.app.db(move |conn| store::delete_environment(conn, id)).await?;
     if deleted {
+        // Device keys are scoped by numeric environment id. Remove them so a
+        // future rowid reuse can never inherit the old Router identity; this
+        // cleanup is best-effort because the environment delete itself has
+        // already committed.
+        let secret_key = router_device_secret_key(id);
+        let device_key = router_device_id_key(id);
+        let refresh_key = router_refresh_token_key(id);
+        let sync_at_key = router_last_sync_at_key(id);
+        let sync_status_key = router_last_sync_status_key(id);
+        let sync_detail_key = router_last_sync_detail_key(id);
+        let _ = state
+            .app
+            .db(move |conn| {
+                store::delete_setting(conn, &secret_key)?;
+                store::delete_setting(conn, &device_key)?;
+                store::delete_setting(conn, &refresh_key)?;
+                store::delete_setting(conn, &sync_at_key)?;
+                store::delete_setting(conn, &sync_status_key)?;
+                store::delete_setting(conn, &sync_detail_key)?;
+                Ok(())
+            })
+            .await;
         audit(
             &state,
             ip,
@@ -372,7 +761,50 @@ pub(crate) async fn environment_delete(
         )
         .await;
     }
-    Ok(Redirect::to("/admin/environments").into_response())
+    Ok(Redirect::to("/admin/providers").into_response())
+}
+
+// ===========================================================================
+// Share cards: picking which imported Router share a provider tests against.
+// ===========================================================================
+
+pub(crate) async fn share_card_select(
+    State(state): State<WebState>,
+    Path(id): Path<i64>,
+    ip: ClientIp,
+) -> Result<Response, WebError> {
+    let card = state
+        .app
+        .db(move |conn| store::get_share_card(conn, id))
+        .await?
+        .ok_or_else(|| WebError::not_found("share 卡片不存在（可能已被同步清理）"))?;
+    if !card.present {
+        return Err(WebError::bad_request(format!(
+            "share {} 已不在 Router 的可调用列表里，不能选择；请重新同步或改选其他卡片",
+            card.share_id
+        )));
+    }
+    let card_id = card.id;
+    let share_label = format!("{} ({})", card.share_name, card.share_id);
+    let provider_key = state
+        .app
+        .db(move |conn| {
+            let (provider, _target_id, _created) =
+                router_import::select_share_card(conn, &card, util::now_millis())?;
+            Ok(provider.key)
+        })
+        .await?;
+    audit(
+        &state,
+        ip,
+        "share_card_selected",
+        &format!(
+            "share card {} selected for provider {}: {}",
+            card_id, provider_key, share_label
+        ),
+    )
+    .await;
+    Ok(saved_redirect(&format!("/admin/providers?provider={provider_key}")).into_response())
 }
 
 // ===========================================================================
@@ -385,7 +817,16 @@ struct AgentsPage {
     nav: &'static str,
     asset_version: &'static str,
     toast: String,
+    machines: Vec<MachineRow>,
     agents: Vec<AgentRow>,
+}
+
+struct MachineRow {
+    id: i64,
+    ip: String,
+    status: String,
+    last_scan_text: String,
+    agent_count: i64,
 }
 
 struct AgentRow {
@@ -397,32 +838,150 @@ struct AgentRow {
     enabled: bool,
     public: bool,
     use_tap: bool,
+    machine_ip: String,
+    binary_path: String,
 }
 
 pub(crate) async fn agents_list(
     State(state): State<WebState>,
     Query(flash): Query<FlashQuery>,
 ) -> Result<Response, WebError> {
-    let agents = state.app.db(|conn| store::list_agents(conn)).await?;
+    let (agents, machines, pairs) = state
+        .app
+        .db(|conn| {
+            Ok((
+                store::list_agents(conn)?,
+                store::list_machines(conn)?,
+                store::agent_machine_pairs(conn)?,
+            ))
+        })
+        .await?;
+    let machine_by_id: std::collections::HashMap<i64, &Machine> =
+        machines.iter().map(|m| (m.id, m)).collect();
+    let machine_by_agent: std::collections::HashMap<i64, i64> = pairs.into_iter().collect();
     let page = AgentsPage {
         nav: "agents",
         asset_version: ASSET_VERSION,
         toast: flash.toast("已保存"),
+        machines: machines
+            .iter()
+            .map(|m| MachineRow {
+                id: m.id,
+                ip: m.ip.clone(),
+                status: m.status.clone(),
+                last_scan_text: m
+                    .last_scan_at
+                    .map(|ts| util::format_time(ts, 480))
+                    .unwrap_or_else(|| "未扫描".to_string()),
+                agent_count: machine_by_agent
+                    .values()
+                    .filter(|machine_id| **machine_id == m.id)
+                    .count() as i64,
+            })
+            .collect(),
         agents: agents
             .into_iter()
-            .map(|a| AgentRow {
-                id: a.id,
-                name: a.name,
-                key: a.key,
-                protocol_label: a.protocol.label(),
-                version: a.last_version,
-                enabled: a.enabled,
-                public: a.public,
-                use_tap: a.use_tap,
+            .map(|a| {
+                let machine_ip = machine_by_agent
+                    .get(&a.id)
+                    .and_then(|id| machine_by_id.get(id))
+                    .map(|m| m.ip.clone())
+                    .unwrap_or_default();
+                AgentRow {
+                    id: a.id,
+                    name: a.name,
+                    key: a.key,
+                    protocol_label: a.protocol.label(),
+                    version: a.last_version,
+                    enabled: a.enabled,
+                    public: a.public,
+                    use_tap: a.use_tap,
+                    machine_ip,
+                    binary_path: a.binary_path,
+                }
             })
             .collect(),
     };
     Ok(render(&page)?.into_response())
+}
+
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MachineForm {
+    ip: String,
+}
+
+/// Register a machine by IP and immediately scan the `/data/<cli>/bin`
+/// installation convention over passwordless SSH.
+pub(crate) async fn machine_create(
+    State(state): State<WebState>,
+    ip: ClientIp,
+    Form(form): Form<MachineForm>,
+) -> Result<Response, WebError> {
+    let ip_text = form.ip.trim().to_string();
+    if ip_text.parse::<std::net::IpAddr>().is_err() {
+        return Err(WebError::bad_request("执行机器只填写 IP 地址，例如 10.0.0.8。"));
+    }
+    let now = util::now_millis();
+    let machine_id = state
+        .app
+        .db({
+            let ip_text = ip_text.clone();
+            move |conn| store::upsert_machine(conn, &ip_text, now)
+        })
+        .await?;
+    let machine = state
+        .app
+        .db(move |conn| store::get_machine(conn, machine_id))
+        .await?
+        .ok_or_else(|| WebError::internal(anyhow::anyhow!("machine disappeared after upsert")))?;
+
+    match crate::machines::scan_machine(&machine).await {
+        Ok(report) => {
+            let scan_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+            let count = report.agents.len();
+            let applied = state
+                .app
+                .db(move |conn| {
+                    store::update_machine_scan(conn, machine_id, "ok", &scan_json, now)?;
+                    crate::machines::apply_scan_to_agents(conn, machine_id, &report, now)
+                })
+                .await?;
+            audit(
+                &state,
+                ip,
+                "machine_scanned",
+                &format!("machine {} scanned; {} agents discovered, {} applied", machine.ip, count, applied),
+            )
+            .await;
+            Ok(saved_redirect("/admin/agents"))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let scan_json = serde_json::json!({"error": message}).to_string();
+            state
+                .app
+                .db(move |conn| store::update_machine_scan(conn, machine_id, "error", &scan_json, now))
+                .await?;
+            audit(&state, ip, "machine_scan_failed", &format!("machine {} scan failed", machine.ip)).await;
+            Err(WebError::bad_request(format!(
+                "机器 {} 已保存，但 SSH 扫描失败：{}。请确认 root 密钥免密和 /data/<cli>/bin 安装约定。",
+                machine.ip, message
+            )))
+        }
+    }
+}
+
+pub(crate) async fn machine_delete(
+    State(state): State<WebState>,
+    ip: ClientIp,
+    Path(id): Path<i64>,
+) -> Result<Response, WebError> {
+    let deleted = state.app.db(move |conn| store::delete_machine(conn, id)).await?;
+    if deleted {
+        audit(&state, ip, "machine_deleted", &format!("machine #{} deleted", id)).await;
+    }
+    Ok(Redirect::to("/admin/agents").into_response())
 }
 
 #[derive(Template)]
@@ -759,53 +1318,537 @@ struct ProvidersPage {
     nav: &'static str,
     asset_version: &'static str,
     toast: String,
-    providers: Vec<ProviderRow>,
+    sync_failed: bool,
+    can_create_target: bool,
+    routers: Vec<RouterRow>,
+    tabs: Vec<ProviderTab>,
+    panel: Option<ProviderPanel>,
 }
 
-struct ProviderRow {
+struct RouterRow {
     id: i64,
     name: String,
-    name_en: String,
-    key: String,
-    provider_type: String,
+    slug: String,
+    router_url: String,
+    admin_email: String,
+    device_label: String,
+    can_sync: bool,
+    session_label: &'static str,
+    session_class: &'static str,
     target_count: i64,
+    provider_count: i64,
+    card_count: i64,
+    last_sync_class: &'static str,
+    last_sync_label: &'static str,
+    last_sync_text: String,
+    last_sync_detail: String,
+}
+
+struct ProviderTab {
+    key: String,
+    name: String,
+    logo_html: String,
+    card_count: i64,
+    active: bool,
+    enabled: bool,
+    url: String,
+}
+
+struct ProviderPanel {
+    id: i64,
+    key: String,
+    name: String,
+    name_en: String,
+    provider_type: String,
     enabled: bool,
     public: bool,
+    logo_html: String,
+    sections: Vec<ProviderEnvSection>,
+}
+
+struct ProviderEnvSection {
+    env_label: String,
+    target: Option<TargetStrip>,
+    cards: Vec<ShareCardRow>,
+}
+
+struct TargetStrip {
+    target_id: i64,
+    state_class: &'static str,
+    state_label: &'static str,
+    share_label: String,
+    base_url: String,
+    manual: bool,
+    gone: bool,
+    detail: String,
+}
+
+struct ShareCardRow {
+    id: i64,
+    selected: bool,
+    ghost: bool,
+    online: bool,
+    dot_class: &'static str,
+    status_hint: String,
+    share_name: String,
+    share_id: String,
+    description: String,
+    logo_html: String,
+    access_label: String,
+    access_class: &'static str,
+    env_label: String,
+    model_lines: Vec<String>,
+    usage_text: String,
+    usage_percent: i64,
+    parallel_text: String,
+    expiry_text: String,
+    last_seen_text: String,
+    select_label: &'static str,
+    select_confirm: String,
+    select_disabled: bool,
+}
+
+/// Compact token counters: 1234 -> "1.2k", 98_000_000 -> "98M".
+fn compact_tokens(value: i64) -> String {
+    let abs = value.abs();
+    if abs >= 1_000_000 {
+        let v = value as f64 / 1_000_000.0;
+        if v >= 100.0 {
+            format!("{v:.0}M")
+        } else {
+            format!("{v:.1}M")
+        }
+    } else if abs >= 10_000 {
+        format!("{:.0}k", value as f64 / 1000.0)
+    } else if abs >= 1000 {
+        format!("{:.1}k", value as f64 / 1000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Sanitize a CSS color coming over the wire; anything exotic is dropped.
+fn sanitize_color(color: &str) -> &str {
+    let color = color.trim();
+    if !color.is_empty()
+        && color.len() <= 40
+        && color
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'(' | b')' | b',' | b'.' | b'%' | b' '))
+    {
+        color
+    } else {
+        ""
+    }
+}
+
+/// Very dark brand colors (OpenAI's #111827, say) vanish on the dark theme.
+/// When the catalog color is nearly black, drop it and let the glyph inherit
+/// the surrounding text color instead — light mode looks identical either way.
+fn color_nearly_black(color: &str) -> bool {
+    let hex = color.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return false;
+    }
+    let Ok(r) = u8::from_str_radix(&hex[0..2], 16) else { return false };
+    let Ok(g) = u8::from_str_radix(&hex[2..4], 16) else { return false };
+    let Ok(b) = u8::from_str_radix(&hex[4..6], 16) else { return false };
+    (r as u32 + g as u32 + b as u32) < 140
+}
+
+/// Pre-rendered provider logo markup for templates (`|safe`). Inline catalog
+/// SVGs are frozen audited assets mirrored from the Router; fallback is an
+/// escaped initials tile.
+fn logo_html(icon_key: &str, icon_color: &str, fallback_name: &str, size: u32) -> String {
+    if let Some(entry) = crate::provider_icons::icon_entry(icon_key) {
+        if entry.inline {
+            let wire_color = sanitize_color(icon_color);
+            let color = if !wire_color.is_empty() {
+                wire_color
+            } else if entry.default_color != "currentColor" && !color_nearly_black(entry.default_color) {
+                entry.default_color
+            } else {
+                ""
+            };
+            let color_style = if color.is_empty() {
+                String::new()
+            } else {
+                format!("color:{color};")
+            };
+            return format!(
+                "<span class=\"plogo\" style=\"width:{size}px;height:{size}px;font-size:{size}px;{color_style}\">{}</span>",
+                entry.content
+            );
+        }
+        return format!(
+            "<img class=\"plogo\" src=\"{}\" width=\"{size}\" height=\"{size}\" alt=\"\" loading=\"lazy\">",
+            entry.content
+        );
+    }
+    let initials = crate::provider_icons::initials(fallback_name);
+    format!(
+        "<span class=\"plogo plogo-fallback\" style=\"width:{size}px;height:{size}px;font-size:{}px\">{}</span>",
+        (size / 2).max(9),
+        escape_html(&initials)
+    )
+}
+
+/// Resolve the best catalog icon key for a provider row: explicit icon field
+/// first, then the family mapping.
+fn provider_icon_key(provider: &Provider) -> String {
+    if !provider.icon.trim().is_empty()
+        && crate::provider_icons::icon_entry(provider.icon.trim()).is_some()
+    {
+        return provider.icon.trim().to_string();
+    }
+    if let Some(icon) = crate::provider_icons::family_icon(&provider.family_id) {
+        return icon.to_string();
+    }
+    provider.icon.trim().to_string()
+}
+
+fn access_badge(access: &str) -> (String, &'static str) {
+    match access.trim().to_ascii_lowercase().as_str() {
+        "owner" => ("自有".to_string(), "st-pass"),
+        "shared" | "shareto" => ("共享".to_string(), "st-running"),
+        "free" => ("免费".to_string(), "st-partial"),
+        "catalog" => ("市场".to_string(), "st-muted"),
+        _ => (String::new(), "st-muted"),
+    }
+}
+
+fn expiry_label(expires_at: &str) -> String {
+    let trimmed = expires_at.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        if chrono::Datelike::year(&at) >= 2099 {
+            return "长期".to_string();
+        }
+        return at.format("%Y-%m-%d").to_string();
+    }
+    util::truncate_chars(trimmed, 10)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProvidersQuery {
+    provider: Option<String>,
+    saved: Option<String>,
+    sync_failed: Option<i64>,
 }
 
 pub(crate) async fn providers_list(
     State(state): State<WebState>,
-    Query(flash): Query<FlashQuery>,
+    Query(query): Query<ProvidersQuery>,
 ) -> Result<Response, WebError> {
-    let rows = state
+    let requested_tab = query.provider.clone().unwrap_or_default();
+    let data = state
         .app
-        .db(|conn| {
-            let providers = store::list_providers(conn)?;
-            let mut out = Vec::new();
-            for p in providers {
-                let count = store::list_targets_for_provider(conn, p.id)?.len() as i64;
-                out.push((p, count));
+        .db(move |conn| {
+            let now = util::now_millis();
+            let envs = store::list_environments(conn)?;
+            let all_providers = store::list_providers(conn)?;
+            let targets = store::list_targets(conn)?;
+            let cards = store::list_share_cards(conn)?;
+
+            let mut routers = Vec::new();
+            for env in &envs {
+                let target_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM targets WHERE environment_id = ?1",
+                    [env.id],
+                    |row| row.get(0),
+                )?;
+                let provider_count: i64 = conn.query_row(
+                    "SELECT COUNT(DISTINCT provider_id) FROM targets WHERE environment_id = ?1",
+                    [env.id],
+                    |row| row.get(0),
+                )?;
+                let card_count = cards
+                    .iter()
+                    .filter(|card| card.environment_id == env.id && card.present)
+                    .count() as i64;
+                let device_id = store::get_setting(conn, &router_device_id_key(env.id))?.unwrap_or_default();
+                let has_refresh = store::get_setting(conn, &router_refresh_token_key(env.id))?
+                    .map(|token| !token.trim().is_empty())
+                    .unwrap_or(false);
+                let last_sync_at = store::get_setting(conn, &router_last_sync_at_key(env.id))?
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let last_status = store::get_setting(conn, &router_last_sync_status_key(env.id))?.unwrap_or_default();
+                let last_detail = store::get_setting(conn, &router_last_sync_detail_key(env.id))?.unwrap_or_default();
+                let (last_sync_class, last_sync_label) = match last_status.as_str() {
+                    "ok" => ("st-pass", "成功"),
+                    "error" => ("st-fail", "失败"),
+                    _ => ("st-muted", "未同步"),
+                };
+                routers.push(RouterRow {
+                    id: env.id,
+                    name: env.name.clone(),
+                    slug: env.slug.clone(),
+                    router_url: env.router_url.clone(),
+                    admin_email: env.admin_email.clone(),
+                    device_label: if device_id.is_empty() { "未注册".to_string() } else { device_id },
+                    can_sync: has_refresh,
+                    session_label: if has_refresh { "可免密码同步" } else { "需密码重连" },
+                    session_class: if has_refresh { "st-pass" } else { "st-partial" },
+                    target_count,
+                    provider_count,
+                    card_count,
+                    last_sync_class,
+                    last_sync_label,
+                    last_sync_text: if last_sync_at > 0 { rel_time(last_sync_at, now) } else { "—".to_string() },
+                    last_sync_detail: last_detail,
+                });
             }
-            Ok(out)
+            Ok((now, envs, all_providers, targets, cards, routers))
         })
         .await?;
+    let (now, envs, all_providers, targets, cards, routers) = data;
+
+    let cards_for = |provider: &Provider| -> Vec<&crate::models::ShareCard> {
+        cards.iter()
+            .filter(|card| card.provider_type.eq_ignore_ascii_case(&provider.provider_type))
+            .collect()
+    };
+
+    // Tabs: every provider, in matrix order. The active tab is the requested
+    // one, else the first provider that actually has cards, else the first.
+    let mut providers_sorted = all_providers.clone();
+    providers_sorted.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.key.cmp(&b.key)));
+    let active_key = if !requested_tab.is_empty()
+        && providers_sorted.iter().any(|p| p.key == requested_tab)
+    {
+        requested_tab.clone()
+    } else {
+        providers_sorted
+            .iter()
+            .find(|p| !cards_for(p).is_empty())
+            .or_else(|| providers_sorted.first())
+            .map(|p| p.key.clone())
+            .unwrap_or_default()
+    };
+
+    let tabs: Vec<ProviderTab> = providers_sorted
+        .iter()
+        .map(|provider| {
+            let icon_key = provider_icon_key(provider);
+            ProviderTab {
+                key: provider.key.clone(),
+                name: provider.name.clone(),
+                logo_html: logo_html(&icon_key, "", &provider.name, 18),
+                card_count: cards_for(provider).len() as i64,
+                active: provider.key == active_key,
+                enabled: provider.enabled,
+                url: format!("/admin/providers?provider={}", provider.key),
+            }
+        })
+        .collect();
+
+    let multi_env = envs.len() > 1;
+    let panel = providers_sorted
+        .iter()
+        .find(|provider| provider.key == active_key)
+        .map(|provider| {
+            let icon_key = provider_icon_key(provider);
+            let provider_cards = cards_for(provider);
+            let mut sections = Vec::new();
+            for env in &envs {
+                let env_cards: Vec<&crate::models::ShareCard> = provider_cards
+                    .iter()
+                    .filter(|card| card.environment_id == env.id)
+                    .copied()
+                    .collect();
+                let target = targets
+                    .iter()
+                    .find(|target| target.provider_id == provider.id && target.environment_id == env.id);
+                if env_cards.is_empty() && target.is_none() {
+                    continue;
+                }
+
+                let strip = target.map(|target| {
+                    let matching_card = env_cards
+                        .iter()
+                        .find(|card| card.share_id == target.share_id);
+                    let auto = target.notes.contains(router_import::AUTO_IMPORT_MARKER);
+                    let (state_class, state_label, manual, gone) = match matching_card {
+                        Some(card) if card.present => ("st-pass", "测试中", false, false),
+                        Some(_) => ("st-fail", "已从 Router 消失", false, true),
+                        None if auto => ("st-partial", "已选但未同步", false, false),
+                        None => ("st-muted", "手工目标", true, false),
+                    };
+                    let share_label = matching_card
+                        .map(|card| card.share_name.clone())
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if target.share_id.trim().is_empty() {
+                                "未绑定 Share".to_string()
+                            } else {
+                                target.share_id.clone()
+                            }
+                        });
+                    let detail = match (manual, gone) {
+                        (true, _) => "手工维护；选择下方卡片会覆盖此配置".to_string(),
+                        (_, true) => "该 Share 已不在 Router 可调用列表；矩阵列会持续失败，请改选其他卡片".to_string(),
+                        _ if matching_card.is_none() => "目标指向的 Share 未出现在卡片里；重新同步或改选".to_string(),
+                        _ => String::new(),
+                    };
+                    TargetStrip {
+                        target_id: target.id,
+                        state_class,
+                        state_label,
+                        share_label,
+                        base_url: target.effective_base_url(env),
+                        manual,
+                        gone,
+                        detail,
+                    }
+                });
+
+                let mut rows: Vec<ShareCardRow> = env_cards
+                    .iter()
+                    .map(|card| {
+                        let selected = target
+                            .map(|target| target.share_id == card.share_id)
+                            .unwrap_or(false);
+                        let overwrites = target
+                            .map(|target| target.share_id != card.share_id)
+                            .unwrap_or(false);
+                        let overwrite_manual = target
+                            .map(|target| {
+                                target.share_id != card.share_id
+                                    && !target.notes.contains(router_import::AUTO_IMPORT_MARKER)
+                                    && env_cards.iter().all(|other| other.share_id != target.share_id)
+                            })
+                            .unwrap_or(false);
+                        let select_confirm = if !overwrites {
+                            String::new()
+                        } else if overwrite_manual {
+                            format!(
+                                "当前是手工目标配置。选择「{}」会覆盖它（自定义 Key 和频率会保留）。确定用于测试？",
+                                card.share_name
+                            )
+                        } else {
+                            format!(
+                                "将 {} 的测试 Share 切换为「{}」。确定？",
+                                provider.name, card.share_name
+                            )
+                        };
+                        let (access_label, access_class) = access_badge(&card.access);
+                        let model_lines = card
+                            .protocols
+                            .iter()
+                            .map(|protocol| {
+                                let model = card.model_for(*protocol);
+                                format!(
+                                    "{} · {}",
+                                    protocol.short(),
+                                    if model.trim().is_empty() { "缺模型" } else { model }
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let unlimited_tokens = card.token_limit < 0;
+                        let usage_percent = if !unlimited_tokens && card.token_limit > 0 {
+                            ((card.tokens_used as f64 / card.token_limit as f64) * 100.0)
+                                .round() as i64
+                        } else {
+                            -1
+                        };
+                        let usage_text = format!(
+                            "{} / {}",
+                            compact_tokens(card.tokens_used),
+                            if unlimited_tokens { "∞".to_string() } else { compact_tokens(card.token_limit) }
+                        );
+                        let parallel_text = format!(
+                            "{}/{}",
+                            card.active_requests,
+                            if card.parallel_limit < 0 { "∞".to_string() } else { card.parallel_limit.to_string() }
+                        );
+                        let (dot_class, status_hint) = if !card.present {
+                            ("dot-error", "已从 Router 消失".to_string())
+                        } else if card.is_online {
+                            ("dot-pass", "在线".to_string())
+                        } else {
+                            ("dot-partial", "离线".to_string())
+                        };
+                        ShareCardRow {
+                            id: card.id,
+                            selected,
+                            ghost: !card.present,
+                            online: card.is_online,
+                            dot_class,
+                            status_hint,
+                            share_name: if card.share_name.trim().is_empty() {
+                                card.share_id.clone()
+                            } else {
+                                card.share_name.clone()
+                            },
+                            share_id: card.share_id.clone(),
+                            description: card.description.clone(),
+                            logo_html: logo_html(
+                                if card.icon.is_empty() { &icon_key } else { &card.icon },
+                                &card.icon_color,
+                                &card.share_name,
+                                20,
+                            ),
+                            access_label,
+                            access_class,
+                            env_label: if multi_env { env.name.clone() } else { String::new() },
+                            model_lines,
+                            usage_text,
+                            usage_percent,
+                            parallel_text,
+                            expiry_text: expiry_label(&card.expires_at),
+                            last_seen_text: rel_time(card.last_seen_at, now),
+                            select_label: if selected { "✓ 测试中" } else { "用于测试" },
+                            select_confirm,
+                            select_disabled: selected || !card.present,
+                        }
+                    })
+                    .collect();
+                // Present cards first, then ghosts; selected always on top.
+                rows.sort_by(|a, b| {
+                    b.selected
+                        .cmp(&a.selected)
+                        .then_with(|| a.ghost.cmp(&b.ghost))
+                        .then_with(|| b.online.cmp(&a.online))
+                        .then_with(|| a.share_name.cmp(&b.share_name))
+                });
+                sections.push(ProviderEnvSection {
+                    env_label: if multi_env { env.name.clone() } else { String::new() },
+                    target: strip,
+                    cards: rows,
+                });
+            }
+            ProviderPanel {
+                id: provider.id,
+                key: provider.key.clone(),
+                name: provider.name.clone(),
+                name_en: provider.name_en.clone(),
+                provider_type: provider.provider_type.clone(),
+                enabled: provider.enabled,
+                public: provider.public,
+                logo_html: logo_html(&icon_key, "", &provider.name, 22),
+                sections,
+            }
+        });
+
     let page = ProvidersPage {
         nav: "providers",
         asset_version: ASSET_VERSION,
-        toast: flash.toast("已保存"),
-        providers: rows
-            .into_iter()
-            .map(|(p, target_count)| ProviderRow {
-                id: p.id,
-                name: p.name,
-                name_en: p.name_en,
-                key: p.key,
-                provider_type: p.provider_type,
-                target_count,
-                enabled: p.enabled,
-                public: p.public,
-            })
-            .collect(),
+        toast: if query.saved.is_some() { "已保存".to_string() } else { String::new() },
+        sync_failed: query.sync_failed.is_some(),
+        can_create_target: !envs.is_empty() && !all_providers.is_empty(),
+        routers,
+        tabs,
+        panel,
     };
     Ok(render(&page)?.into_response())
 }
@@ -1065,112 +2108,20 @@ pub(crate) async fn provider_toggle_enabled(
 // Targets
 // ===========================================================================
 
-#[derive(Template)]
-#[template(path = "web/targets.html")]
-struct TargetsPage {
-    nav: &'static str,
-    asset_version: &'static str,
-    toast: String,
-    can_create: bool,
-    filter_provider: String,
-    targets: Vec<TargetRow>,
-}
-
-struct TargetRow {
-    id: i64,
-    provider_name: String,
-    env_name: String,
-    base_url: String,
-    share_id: String,
-    protocols_text: String,
-    has_key: bool,
-    check_status: String,
-    check_class: &'static str,
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct TargetsQuery {
     provider: Option<String>,
     saved: Option<String>,
 }
 
-pub(crate) async fn targets_list(
-    State(state): State<WebState>,
-    Query(query): Query<TargetsQuery>,
-) -> Result<Response, WebError> {
-    struct Row {
-        target: Target,
-        provider_name: String,
-        provider_key: String,
-        env_name: String,
+pub(crate) async fn targets_list(Query(query): Query<TargetsQuery>) -> Response {
+    match query.provider.as_deref().filter(|provider| !provider.is_empty()) {
+        Some(provider) => {
+            let encoded: String = url::form_urlencoded::byte_serialize(provider.as_bytes()).collect();
+            Redirect::to(&format!("/admin/providers?provider={encoded}")).into_response()
+        }
+        None => Redirect::to("/admin/providers").into_response(),
     }
-    let (rows, can_create) = state
-        .app
-        .db(|conn| {
-            let targets = store::list_targets(conn)?;
-            let providers = store::list_providers(conn)?;
-            let envs = store::list_environments(conn)?;
-            let mut out = Vec::new();
-            for t in targets {
-                let Some(p) = providers.iter().find(|p| p.id == t.provider_id) else { continue };
-                let Some(e) = envs.iter().find(|e| e.id == t.environment_id) else { continue };
-                out.push(Row {
-                    target: t,
-                    provider_name: p.name.clone(),
-                    provider_key: p.key.clone(),
-                    env_name: e.name.clone(),
-                });
-            }
-            Ok((out, !providers.is_empty() && !envs.is_empty()))
-        })
-        .await?;
-
-    let filter_provider = query.provider.clone().unwrap_or_default();
-    let targets = rows
-        .into_iter()
-        .filter(|r| filter_provider.is_empty() || r.provider_key == filter_provider)
-        .map(|r| {
-            let check_class = if r.target.last_check_status.starts_with("ok") || r.target.last_check_status.starts_with('✓') {
-                "st-pass"
-            } else {
-                "st-fail"
-            };
-            TargetRow {
-                id: r.target.id,
-                provider_name: r.provider_name,
-                env_name: r.env_name,
-                base_url: r.target.base_url.clone(),
-                share_id: r.target.share_id.clone(),
-                protocols_text: if r.target.protocols.is_empty() {
-                    "—".to_string()
-                } else {
-                    r.target
-                        .protocols
-                        .iter()
-                        .map(|p| p.short())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                },
-                has_key: !r.target.api_key.is_empty(),
-                check_status: r.target.last_check_status.clone(),
-                check_class,
-            }
-        })
-        .collect();
-
-    let page = TargetsPage {
-        nav: "targets",
-        asset_version: ASSET_VERSION,
-        toast: if query.saved.is_some() {
-            "已保存".to_string()
-        } else {
-            String::new()
-        },
-        can_create,
-        filter_provider,
-        targets,
-    };
-    Ok(render(&page)?.into_response())
 }
 
 struct SelectOption {
@@ -1362,7 +2313,7 @@ pub(crate) async fn target_new(
     let preselect_env = envs.first().map(|e| e.id).unwrap_or(0);
     let (provider_options, env_options) = target_form_options(&state, preselect_provider, preselect_env).await?;
     let page = TargetFormPage {
-        nav: "targets",
+        nav: "providers",
         asset_version: ASSET_VERSION,
         toast: String::new(),
         is_new: true,
@@ -1425,7 +2376,7 @@ pub(crate) async fn target_create(
     match result {
         Ok(id) => {
             audit(&state, ip, "target_created", &format!("target #{} created", id)).await;
-            Ok(saved_redirect("/admin/targets"))
+            Ok(saved_redirect("/admin/providers"))
         }
         Err(e) if is_unique_violation(&e) => {
             let (provider_options, env_options) = target_form_options(&state, form.provider_id, form.environment_id).await?;
@@ -1439,7 +2390,7 @@ pub(crate) async fn target_create(
 
 fn new_target_page_from_form(form: &TargetForm, provider_options: Vec<SelectOption>, env_options: Vec<SelectOption>) -> TargetFormPage {
     TargetFormPage {
-        nav: "targets",
+        nav: "providers",
         asset_version: ASSET_VERSION,
         toast: String::new(),
         is_new: true,
@@ -1493,7 +2444,7 @@ pub(crate) async fn target_edit(
         .await?;
     let (provider_options, env_options) = target_form_options(&state, target.provider_id, target.environment_id).await?;
     let page = TargetFormPage {
-        nav: "targets",
+        nav: "providers",
         asset_version: ASSET_VERSION,
         toast: String::new(),
         is_new: false,
@@ -1548,7 +2499,7 @@ pub(crate) async fn target_update(
     match result {
         Ok(true) => {
             audit(&state, ip, "target_updated", &format!("target #{} updated", id)).await;
-            Ok(saved_redirect("/admin/targets"))
+            Ok(saved_redirect("/admin/providers"))
         }
         Ok(false) => Err(WebError::not_found("目标不存在")),
         Err(e) => Err(WebError::internal(e)),
@@ -1564,7 +2515,7 @@ pub(crate) async fn target_delete(
     if deleted {
         audit(&state, ip, "target_deleted", &format!("target #{} deleted", id)).await;
     }
-    Ok(Redirect::to("/admin/targets").into_response())
+    Ok(Redirect::to("/admin/providers").into_response())
 }
 
 // ===========================================================================

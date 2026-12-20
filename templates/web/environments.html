@@ -1,20 +1,20 @@
 {% extends "web/layout.html" %}
-{% block title %}环境{% endblock %}
+{% block title %}Router 连接{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1 class="page-title">环境</h1>
-  <span class="page-sub">Environments · 一套 Router 及其 Client</span>
+  <h1 class="page-title">Router 连接</h1>
+  <span class="page-sub">Routers · 一套 Router 及其 Client</span>
 </div>
 
 <div class="toolbar">
-  <a class="btn" href="/admin/environments/new">新建环境</a>
+  <a class="btn" href="/admin/environments/new">添加 Router</a>
   <a class="btn btn-ghost" href="/admin">← 仪表盘</a>
 </div>
 
 {% if envs.is_empty() %}
 <div class="empty">
-  还没有环境
-  <span class="empty-hint">先建一个测试环境：填 Router 地址、默认推理地址和 Key，再到目标里配置各供应商的接入点。</span>
+  还没有 Router 连接
+  <span class="empty-hint">点击「添加 Router」，只需要 URL、管理员邮箱和管理员密码；密码只用于首次连接。</span>
 </div>
 {% else %}
 <div class="card table-wrap" style="padding:6px 0;">

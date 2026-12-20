@@ -9,9 +9,10 @@
 {% if env_options.is_empty() %}
 <div class="empty mt18">
   还没有环境，矩阵无从谈起
-  <span class="empty-hint">先<a href="/admin/environments/new">新建一个环境</a>，再配置<a href="/admin/targets">目标</a>。</span>
+  <span class="empty-hint">先<a href="/admin/environments/new">添加 Router</a>，再在<a href="/admin/providers">供应商与目标</a>里确认接入点。</span>
 </div>
 {% else %}
+<div id="matrix-live">
 <div class="toolbar">
   <div class="tabs" role="group" aria-label="环境切换">
     {% for env in env_options %}
@@ -27,6 +28,14 @@
   </div>
 </div>
 
+<div class="card mt10 matrix-control">
+  <div>
+    <strong>自动调度{% if automation_enabled %}已启用{% else %}已停用{% endif %}</strong>
+    <div class="small muted">默认严格手工。即使打开全局开关，也只有单独启用「自动」的格子会被调度；手工启动永远可用。</div>
+  </div>
+  <button type="button" class="btn btn-sm" hx-post="/admin/matrix/auto" hx-swap="none">{% if automation_enabled %}停用自动调度{% else %}启用自动调度{% endif %}</button>
+</div>
+
 <div class="card matrix-scroll" style="padding:6px 0;">
   <table class="matrix">
     <thead>
@@ -37,7 +46,7 @@
           <div class="col-head-name">{{ col.name }}</div>
           <div class="col-head-type">{{ col.provider_type }}</div>
           {% if !col.target_ok %}
-          <div class="col-head-meta"><a href="/admin/targets?provider={{ col.key }}">未配置目标 →</a></div>
+          <div class="col-head-meta"><a href="/admin/providers?provider={{ col.key }}">未配置目标 →</a></div>
           {% else %}
           <div class="col-head-meta">{{ col.protocols_text }}</div>
           {% endif %}
@@ -54,22 +63,32 @@
         </th>
         {% for cell in row.cells %}
         <td>
-          <button type="button"
-                  class="cell-btn{% if cell.dim %} cell-dim{% endif %}"
-                  hx-get="{{ cell.drawer_url }}"
-                  hx-target="#drawer"
-                  hx-swap="innerHTML"
-                  aria-label="{{ cell.aria }}">
-            <span class="cell-state {{ cell.text_class }}">
-              <span aria-hidden="true">{{ cell.icon }}</span> {{ cell.state_label }}
-              {% if cell.stale %}<span class="stale-mark">过期</span>{% endif %}
-              {% if cell.regressed %}<span class="regress-mark">回归</span>{% endif %}
-            </span>
-            <span class="cell-meta">
-              {% for dot in cell.dots %}<span class="dot {{ dot.class }}" aria-hidden="true"></span>{% endfor %}
-              {% if !cell.rel_time.is_empty() %}<span>{{ cell.rel_time }}</span>{% endif %}
-            </span>
-          </button>
+          <div class="cell-wrap">
+            <button type="button"
+                    class="cell-btn{% if cell.dim %} cell-dim{% endif %}"
+                    hx-get="{{ cell.drawer_url }}"
+                    hx-target="#drawer"
+                    hx-swap="innerHTML"
+                    aria-label="{{ cell.aria }}">
+              <span class="cell-state {{ cell.text_class }}">
+                <span aria-hidden="true">{{ cell.icon }}</span> {{ cell.state_label }}
+                {% if cell.stale %}<span class="stale-mark">过期</span>{% endif %}
+                {% if cell.regressed %}<span class="regress-mark">回归</span>{% endif %}
+              </span>
+              <span class="cell-meta">
+                {% for dot in cell.dots %}<span class="dot {{ dot.class }}" aria-hidden="true"></span>{% endfor %}
+                {% if !cell.rel_time.is_empty() %}<span>{{ cell.rel_time }}</span>{% endif %}
+              </span>
+            </button>
+            <div class="cell-actions" aria-label="格子控制">
+              {% if cell.active %}
+              <button type="button" class="cell-action cell-stop" hx-post="{{ cell.stop_url }}" hx-swap="none">停止</button>
+              {% else if cell.can_run %}
+              <button type="button" class="cell-action cell-start" hx-post="{{ cell.run_url }}" hx-swap="none">启动</button>
+              {% endif %}
+              <button type="button" class="cell-action{% if cell.auto_enabled %} cell-auto-on{% endif %}" hx-post="{{ cell.auto_url }}" hx-swap="none" title="是否允许自动调度这个格子">{% if cell.auto_enabled %}自动开{% else %}自动关{% endif %}</button>
+            </div>
+          </div>
         </td>
         {% endfor %}
       </tr>
@@ -77,6 +96,7 @@
     </tbody>
   </table>
 </div>
-<p class="small faint mt10">三个小点依次是：基础对话、工具调用、多轮续聊。点击格子查看详情。</p>
+<p class="small faint mt10">三个小点依次是：基础对话、工具调用、多轮续聊。列头 M/R/C/G 分别是 Messages/Responses/Chat/Gemini；格内“无 Responses”等表示当前目标声明未开放该协议。点击格子查看具体原因；鼠标悬停格子可启动/停止，或单独开关自动调度。状态会通过 SSE 实时刷新。</p>
+</div>
 {% endif %}
 {% endblock %}

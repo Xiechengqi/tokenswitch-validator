@@ -774,7 +774,7 @@ fn is_tool_use_type(kind: &str) -> bool {
 }
 
 fn is_tool_result_type(kind: &str) -> bool {
-    kind == "tool_result" || kind.ends_with("_tool_result")
+    kind == "tool_result" || kind == "tool_end" || kind.ends_with("_tool_result")
 }
 
 fn is_codex_agent_message_type(kind: &str) -> bool {
@@ -995,6 +995,7 @@ fn scan_generic_tool_calls(
 
 fn is_generic_tool_call_type(kind: &str) -> bool {
     kind == "tool"
+        || kind == "tool_start"
         || is_tool_use_type(kind)
         || kind.starts_with("tool_execution")
         || kind.starts_with("tool_invocation")
@@ -1185,8 +1186,20 @@ fn extract_generic_event_text(
             }
             if let Some(data) = get_str(obj, "data") {
                 stream.push_delta(None, data);
+            } else if let Some(delta) = get_str(obj, "delta") {
+                stream.push_delta(None, delta);
             } else if let Some(text) = get_str(obj, "text") {
                 stream.push_delta(None, text);
+            }
+        }
+        "result" => {
+            let status = normalized_kind(get_str(obj, "status").unwrap_or(""));
+            if !matches!(status.as_str(), "error" | "interrupted" | "cancelled") {
+                if let Some(summary) = get_str(obj, "summary") {
+                    push_authoritative_fragment(authoritative, summary);
+                } else if let Some(result) = get_str(obj, "result") {
+                    push_authoritative_fragment(authoritative, result);
+                }
             }
         }
         _ => {
@@ -1624,6 +1637,29 @@ mod tests {
         assert_eq!(parsed.errors, vec!["Rate limit exceeded"]);
         assert!(parsed.assistant_text.is_empty());
         assert!(parsed.has_terminal_event);
+    }
+
+    #[test]
+    fn generic_json_freehand_events_expose_answer_tool_usage_and_terminal() {
+        let stdout = concat!(
+            "{\"type\":\"session\",\"schema\":1,\"id\":\"s\",\"version\":\"0.1.5\"}\n",
+            "{\"type\":\"model_call\",\"turn\":1}\n",
+            "{\"type\":\"tool_start\",\"name\":\"bash\",\"args\":{\"command\":\"cat validator-secret.txt\"}}\n",
+            "{\"type\":\"tool_end\",\"name\":\"bash\",\"result\":\"TSV-X\\n[exit 0]\"}\n",
+            "{\"type\":\"model_call\",\"turn\":2}\n",
+            "{\"type\":\"text\",\"delta\":\"TSV\"}\n",
+            "{\"type\":\"text\",\"delta\":\"-X\"}\n",
+            "{\"type\":\"result\",\"status\":\"done\",\"summary\":\"TSV-X\",\"model\":\"fake-model\",\"usage\":{\"model_calls\":2,\"tool_calls\":1,\"input_tokens\":6,\"output_tokens\":4}}\n",
+        );
+        let parsed = parse_generic_json(stdout);
+        assert_eq!(parsed.final_answer(), "TSV-X");
+        assert_eq!(parsed.tool_calls, 1);
+        assert_eq!(parsed.tool_results, 1);
+        assert!(parsed.has_terminal_event);
+        assert_eq!(parsed.model.as_deref(), Some("fake-model"));
+        let usage = parsed.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(6));
+        assert_eq!(usage.output_tokens, Some(4));
     }
 
     #[test]

@@ -266,6 +266,8 @@ struct Snapshot {
     agents: Vec<Agent>,
     providers: Vec<Provider>,
     targets: Vec<Target>,
+    /// Cells explicitly enrolled in automatic execution.
+    auto_cells: HashSet<(i64, i64, i64)>,
     /// Latest result row per cell, keyed the same way as [`CellKey`].
     latest: HashMap<CellKey, CellResult>,
     invocations_used_today: i64,
@@ -547,7 +549,11 @@ impl Scheduler {
             let providers = store::list_providers(conn)?;
             let targets = store::list_targets(conn)?;
             let mut latest = HashMap::new();
+            let mut auto_cells = HashSet::new();
             for environment in &environments {
+                for (agent_id, provider_id) in store::cell_auto_map(conn, environment.id)? {
+                    auto_cells.insert((environment.id, agent_id, provider_id));
+                }
                 for result in store::latest_cell_results(conn, environment.id)? {
                     latest.insert(
                         (environment.id, result.agent_id, result.provider_id),
@@ -573,6 +579,7 @@ impl Scheduler {
                 agents,
                 providers,
                 targets,
+                auto_cells,
                 latest,
                 invocations_used_today,
                 last_daily_fire,
@@ -734,6 +741,11 @@ impl Scheduler {
                     continue;
                 }
                 let key = (environment.id, agent.id, provider.id);
+                // Automatic execution is strictly opt-in per cell. The global
+                // scheduler switch alone never arms a matrix cell.
+                if !snapshot.auto_cells.contains(&key) {
+                    continue;
+                }
                 if self.pending_contains(&key) {
                     continue;
                 }
@@ -984,6 +996,7 @@ mod tests {
             slug: slug.to_string(),
             name: format!("Env {slug}"),
             router_url: "https://router.example".to_string(),
+            admin_email: "".to_string(),
             default_base_url: "https://api.example".to_string(),
             default_api_key: "env-key".to_string(),
             read_token: String::new(),
@@ -1101,6 +1114,17 @@ mod tests {
                     // Free disk is effectively unbounded for tests unless one
                     // deliberately exercises the disk guardrail.
                     store::set_setting(conn, "min_free_disk_mb", "0")?;
+                    // The product default is manual-only. Scheduler behavior tests
+                    // opt in explicitly, exactly as an operator would.
+                    store::set_setting(conn, "paused", "false")?;
+                    store::set_cell_auto_enabled(
+                        conn,
+                        environment_id,
+                        agent_id,
+                        provider_id,
+                        true,
+                        now,
+                    )?;
                     Ok::<_, anyhow::Error>((environment_id, agent_id, provider_id))
                 })
                 .unwrap();
@@ -1835,6 +1859,42 @@ mod tests {
         assert_eq!(checked, Some(expected));
     }
 
+    #[tokio::test]
+    async fn automatic_scan_is_inert_without_per_cell_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let clock = test_clock();
+        let now = clock.now_millis();
+        let db = Arc::new(Db::open_memory().unwrap());
+        db.with(|conn| {
+            let environment_id = store::insert_environment(conn, &test_env("manual", true), now)?;
+            let agent_id = store::insert_agent(conn, &test_agent("agent-a", Some(now)), now)?;
+            let provider_id = store::insert_provider(conn, &test_provider("prov-a"), now)?;
+            store::insert_target(conn, &test_target(provider_id, environment_id), now)?;
+            store::set_setting(conn, "min_free_disk_mb", "0")?;
+            // Even with the global automatic switch on, no individual cell is
+            // enrolled until the operator enables it from the matrix.
+            store::set_setting(conn, "paused", "false")?;
+            let _ = (agent_id, provider_id);
+            Ok(())
+        })
+        .unwrap();
+        let orchestrator = Arc::new(Orchestrator::new(
+            Arc::clone(&db),
+            data_dir,
+            OrchestratorConfig::default(),
+        ));
+        let scheduler = Scheduler::new(
+            db,
+            orchestrator,
+            scheduler_config(clock),
+        );
+        let report = scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+        drop(temp);
+    }
+
     // ---------- ordering across a matrix ----------
 
     #[tokio::test]
@@ -1869,6 +1929,24 @@ mod tests {
                 store::insert_target(conn, &test_target(provider, environment_id), now)?;
             }
             store::set_setting(conn, "min_free_disk_mb", "0")?;
+            store::set_setting(conn, "paused", "false")?;
+            for agent_key in ["agent-a", "agent-b"] {
+                let agent_id: i64 = conn.query_row(
+                    "SELECT id FROM agents WHERE key = ?1",
+                    [agent_key],
+                    |row| row.get(0),
+                )?;
+                for provider_id in [provider_a, provider_b] {
+                    store::set_cell_auto_enabled(
+                        conn,
+                        environment_id,
+                        agent_id,
+                        provider_id,
+                        true,
+                        now,
+                    )?;
+                }
+            }
             Ok(())
         })
         .unwrap();

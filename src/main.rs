@@ -1,10 +1,14 @@
 mod api;
 mod auth;
+mod machines;
 mod matrix;
 mod db;
 mod embed;
 mod models;
+mod provider_icons;
 mod reconcile;
+mod router_client;
+mod router_import;
 mod runner;
 mod scheduler;
 mod seed;

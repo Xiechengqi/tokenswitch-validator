@@ -185,6 +185,27 @@ const GROK_CONTINUE: &str = r#"-c
 --max-turns 6
 "#;
 
+const FREEHAND_ENV: &str = r#"TOKENSWITCH_API_KEY={{api_key}}
+FREEHAND_HOME={{home}}/.freehand
+"#;
+
+const FREEHAND_ARGS: &str = r#"--provider openai-responses
+--api-base {{openai_base_url}}
+--api-key-env TOKENSWITCH_API_KEY
+--model {{model}}
+--json
+-p {{prompt}}
+"#;
+
+const FREEHAND_CONTINUE: &str = r#"--provider openai-responses
+--api-base {{openai_base_url}}
+--api-key-env TOKENSWITCH_API_KEY
+--model {{model}}
+--json
+--continue
+-p {{prompt}}
+"#;
+
 fn agent_presets() -> Vec<AgentPreset> {
     vec![
         AgentPreset {
@@ -271,6 +292,20 @@ fn agent_presets() -> Vec<AgentPreset> {
             output_format: OutputFormat::GenericJson,
             sort_order: 60,
         },
+        AgentPreset {
+            key: "freehand",
+            name: "Freehand",
+            client_family: "freehand",
+            router_agent_key: "freehand",
+            protocol: Protocol::Responses,
+            binary_path: "/usr/local/bin/freehand",
+            args_template: FREEHAND_ARGS,
+            continue_template: FREEHAND_CONTINUE,
+            env_template: FREEHAND_ENV,
+            files_template: "",
+            output_format: OutputFormat::GenericJson,
+            sort_order: 70,
+        },
     ]
 }
 
@@ -319,16 +354,16 @@ fn provider_presets() -> Vec<ProviderPreset> {
         },
         ProviderPreset {
             key: "claude-oauth",
-            name: "Claude 订阅",
-            name_en: "Claude Subscription",
+            name: "Anthropic",
+            name_en: "Anthropic",
             provider_type: "claude_oauth",
             family_id: "family.claude_oauth",
             sort_order: 50,
         },
         ProviderPreset {
             key: "codex-oauth",
-            name: "Codex 订阅",
-            name_en: "Codex Subscription",
+            name: "OpenAI",
+            name_en: "OpenAI",
             provider_type: "codex_oauth",
             family_id: "family.openai_oauth",
             sort_order: 60,
@@ -349,8 +384,8 @@ pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
         tx.execute(
             "INSERT INTO agents (key, name, client_family, router_agent_key, protocol, preset_key,
               binary_path, args_template, continue_template, env_template, files_template,
-              output_format, sort_order, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+              output_format, sort_order, enabled, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?14)",
             rusqlite::params![
                 a.key,
                 a.name,
@@ -432,7 +467,7 @@ mod tests {
         db.with(|c| {
             assert!(seed_if_empty(c, 1)?);
             let n: i64 = c.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
-            assert_eq!(n, 6);
+            assert_eq!(n, 7);
             let m: i64 = c.query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))?;
             assert_eq!(m, 6);
             Ok(())

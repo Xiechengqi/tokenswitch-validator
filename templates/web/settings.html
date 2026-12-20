@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">设置</h1>
-  <span class="page-sub">Settings · 运行、保留、嵌入</span>
+  <span class="page-sub">Settings · 默认无需调整；核心配置在环境和 Agents CLI 页</span>
 </div>
 
 {% if !error.is_empty() %}
@@ -16,12 +16,13 @@
     <a class="btn btn-sm" href="/admin/password">修改密码</a>
     <a class="btn btn-sm" href="/admin/totp">{% if totp_configured %}重新绑定 TOTP{% else %}绑定 TOTP{% endif %}</a>
   </div>
-  <p class="small muted mt6">两步验证{% if totp_configured %}已绑定，登录需要密码加验证码{% else %}<strong>未绑定</strong>——按要求必须绑定后才能正常使用{% endif %}。审计日志见<a href="/admin/audits">审计页</a>。</p>
+  <p class="small muted mt6">两步验证{% if totp_configured %}已绑定，登录需要密码加验证码{% else %}<strong>未绑定</strong>——按要求必须绑定后才能正常使用{% endif %}。审计日志见<a href="/admin/runs#audit">运行与审计</a>。</p>
 </div>
 
 <form method="post" action="/admin/settings" class="mt14">
-  <div class="card">
-    <div class="section-label" style="margin-top:0;">运行 <span class="count">Runner</span></div>
+  <details class="card fold">
+    <summary class="small muted">高级：运行参数（通常保留默认）</summary>
+    <div class="section-label mt14">运行 <span class="count">Runner</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="concurrency">并发格子数<span class="en">concurrency</span></label>
@@ -50,11 +51,12 @@
         <label class="check"><input type="checkbox" name="s_multi_turn" {% if s_multi_turn %}checked{% endif %}> 多轮续聊</label>
       </div>
     </div>
-    <label class="check"><input type="checkbox" name="paused" {% if paused %}checked{% endif %}> 暂停调度<span class="en" style="margin-left:4px;">总开关：暂停后不再调度新格子</span></label>
-  </div>
+    <label class="check"><input type="checkbox" name="paused" {% if paused %}checked{% endif %}> 暂停自动调度<span class="en" style="margin-left:4px;">只影响自动调度，不阻止手工启动格子</span></label>
+  </details>
 
-  <div class="card">
-    <div class="section-label" style="margin-top:0;">保留 <span class="count">Retention</span></div>
+  <details class="card fold">
+    <summary class="small muted">高级：保留与磁盘（通常保留默认）</summary>
+    <div class="section-label mt14">保留 <span class="count">Retention</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="stale_after_days">复验周期（天）<span class="en">stale_after_days</span></label>
@@ -79,10 +81,11 @@
         <div class="field-hint">低于这个值拒绝新运行，并在顶部提示。</div>
       </div>
     </div>
-  </div>
+  </details>
 
-  <div class="card">
-    <div class="section-label" style="margin-top:0;">公开与嵌入 <span class="count">Public &amp; Embed</span></div>
+  <details class="card fold">
+    <summary class="small muted">高级：公开与嵌入</summary>
+    <div class="section-label mt14">公开与嵌入 <span class="count">Public &amp; Embed</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="public_base_url">公开地址<span class="en">public_base_url</span></label>
@@ -123,10 +126,11 @@
       </div>
     </div>
     <label class="check"><input type="checkbox" name="public_show_models" {% if public_show_models %}checked{% endif %}> 公开输出显示模型名<span class="en" style="margin-left:4px;">默认不公开</span></label>
-  </div>
+  </details>
 
-  <div class="card">
-    <div class="section-label" style="margin-top:0;">自动化 <span class="count">Automation（M4 生效）</span></div>
+  <details class="card fold">
+    <summary class="small muted">高级：自动化细节（矩阵页有主开关）</summary>
+    <div class="section-label mt14">自动化 <span class="count">Automation</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="schedule">定时运行<span class="en">schedule</span></label>
@@ -146,7 +150,7 @@
       </div>
     </div>
     <label class="check"><input type="checkbox" name="auto_run_on_version_change" {% if auto_run_on_version_change %}checked{% endif %}> Agent 版本变化后自动复验该行</label>
-  </div>
+  </details>
 
   <div class="form-actions">
     <button type="submit" class="btn btn-primary-outline">保存设置</button>

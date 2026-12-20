@@ -37,7 +37,7 @@
 {% if envs.is_empty() %}
 <div class="empty">
   还没有环境
-  <span class="empty-hint">环境是一套 Router 及其 Client。先<a href="/admin/environments/new">新建环境</a>，再到<a href="/admin/targets">目标</a>里配置接入点。</span>
+  <span class="empty-hint">环境是一套 Router 及其 Client。先<a href="/admin/environments/new">添加 Router</a>，再到<a href="/admin/providers">供应商与目标</a>里确认接入点。</span>
 </div>
 {% else %}
 <div class="card-grid">
@@ -73,10 +73,9 @@
 
 <div class="section-label">快捷入口 <span class="count">Shortcuts</span></div>
 <div class="flex flex-wrap">
-  <a class="btn" href="/admin/environments/new">新建环境</a>
+  <a class="btn" href="/admin/environments/new">添加 Router</a>
   <a class="btn" href="/admin/agents">管理 Agents</a>
-  <a class="btn" href="/admin/providers">管理供应商</a>
-  <a class="btn" href="/admin/targets">管理目标</a>
+  <a class="btn" href="/admin/providers">管理供应商与目标</a>
   <a class="btn btn-ghost" href="/admin/settings">通用设置</a>
 </div>
 {% endblock %}

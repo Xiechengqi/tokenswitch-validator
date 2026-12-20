@@ -3,48 +3,183 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">供应商</h1>
-  <span class="page-sub">Providers · TokenSwitch 上游供应商类型</span>
+  <span class="page-sub">Providers · 点击 Share 卡片选择用哪个 Share 做测试</span>
 </div>
+
+{% if sync_failed %}
+<div class="alert alert-err mt10" role="alert">Router 重新获取失败。若是同步会话过期，请打开对应 Router 用管理员密码重新连接；详细错误见<a href="/admin/runs#audit">运行与审计</a>。</div>
+{% endif %}
 
 <div class="toolbar">
-  <a class="btn" href="/admin/providers/new">新建供应商</a>
+  <a class="btn" href="/admin/environments/new">添加 Router</a>
+  <a class="btn btn-ghost" href="/admin/providers/new">新建供应商</a>
 </div>
 
-{% if providers.is_empty() %}
-<div class="empty">
+<div class="card mt18">
+  <div class="section-label" style="margin-top:0;">Router 连接 <span class="count">{{ routers.len() }}</span></div>
+
+  {% if routers.is_empty() %}
+  <div class="empty mt14">
+    还没有 Router 连接
+    <span class="empty-hint">点击「添加 Router」，只需要 URL、管理员邮箱和管理员密码；密码只用于首次连接。</span>
+  </div>
+  {% else %}
+  <div class="table-wrap mt14">
+    <table class="table">
+      <thead><tr><th>Router / 环境</th><th>管理员与设备</th><th>同步会话</th><th>接入</th><th>上次同步</th><th></th></tr></thead>
+      <tbody>
+        {% for r in routers %}
+        <tr>
+          <td>
+            <a href="/admin/environments/{{ r.id }}"><strong>{{ r.name }}</strong></a>
+            <span class="badge mono">{{ r.slug }}</span>
+            <div class="mono small muted" style="max-width:240px;overflow-wrap:anywhere;">{% if r.router_url.is_empty() %}<span class="faint">未配置 URL</span>{% else %}{{ r.router_url }}{% endif %}</div>
+          </td>
+          <td>
+            <div class="small mono">{{ r.admin_email }}</div>
+            <div class="small faint">设备 <span class="mono">{{ r.device_label }}</span></div>
+          </td>
+          <td><span class="badge {{ r.session_class }}">{{ r.session_label }}</span></td>
+          <td class="small nowrap"><span class="mono">{{ r.card_count }}</span> 卡片 / <span class="mono">{{ r.target_count }}</span> 目标</td>
+          <td>
+            <span class="badge {{ r.last_sync_class }}">{{ r.last_sync_label }}</span>
+            <div class="small muted mt6">{{ r.last_sync_text }}</div>
+            {% if !r.last_sync_detail.is_empty() %}<div class="small faint" style="max-width:240px;overflow-wrap:anywhere;">{{ r.last_sync_detail }}</div>{% endif %}
+          </td>
+          <td class="nowrap">
+            <form method="post" action="/admin/environments/{{ r.id }}/sync" class="nav-form" style="display:inline;" data-confirm="重新连接 Router，拉取最新 Share 卡片并刷新已选目标？">
+              <button type="submit" class="btn btn-sm" {% if !r.can_sync %}disabled title="需要先用密码重新连接"{% endif %}>重新获取并更新</button>
+            </form>
+            {% if !r.can_sync %}<a class="btn btn-sm" href="/admin/environments/{{ r.id }}">密码重连</a>{% endif %}
+            <a class="btn btn-sm btn-ghost" href="/admin/environments/{{ r.id }}">编辑</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+{% if tabs.is_empty() %}
+<div class="empty mt18">
   还没有供应商
-  <span class="empty-hint">正常安装时种子数据会写入六个预设；如果这里是空的，可以从<a href="/admin/providers/new">新建</a>开始。</span>
+  <span class="empty-hint">正常安装时种子数据会写入预设供应商；也可以从<a href="/admin/providers/new">新建供应商</a>开始。</span>
 </div>
 {% else %}
-<div class="card table-wrap" style="padding:6px 0;">
-  <table class="table">
-    <thead><tr><th>名称</th><th>标识</th><th>providerType</th><th>目标</th><th>启用</th><th>公开</th><th></th></tr></thead>
-    <tbody>
-      {% for p in providers %}
-      <tr>
-        <td><a href="/admin/providers/{{ p.id }}"><strong>{{ p.name }}</strong></a>{% if !p.name_en.is_empty() %} <span class="small faint">{{ p.name_en }}</span>{% endif %}</td>
-        <td class="mono small">{{ p.key }}</td>
-        <td class="mono small muted">{{ p.provider_type }}</td>
-        <td class="small">{% if p.target_count == 0 %}<span class="faint">未配置</span>{% else %}<a href="/admin/targets?provider={{ p.key }}">{{ p.target_count }} 个环境</a>{% endif %}</td>
-        <td>
-          <form method="post" action="/admin/providers/{{ p.id }}/toggle-enabled" class="nav-form">
-            <label class="switch" aria-label="启用开关">
-              <input type="checkbox" {% if p.enabled %}checked{% endif %} data-autosubmit>
-              <span class="track"></span>
-            </label>
+<nav class="ptab-row" aria-label="供应商">
+  {% for t in tabs %}
+  <a class="ptab{% if t.active %} active{% endif %}{% if !t.enabled %} ptab-disabled{% endif %}" href="{{ t.url }}"{% if t.active %} aria-current="page"{% endif %}>
+    <span class="ptab-logo">{{ t.logo_html|safe }}</span>
+    <span class="ptab-name">{{ t.name }}</span>
+    <span class="ptab-count{% if t.card_count == 0 %} ptab-count-zero{% endif %}">{{ t.card_count }}</span>
+  </a>
+  {% endfor %}
+</nav>
+
+{% if let Some(p) = panel %}
+<div class="ppanel">
+  <div class="ppanel-head">
+    <span class="ppanel-logo">{{ p.logo_html|safe }}</span>
+    <div class="ppanel-title">
+      <strong>{{ p.name }}</strong>
+      {% if !p.name_en.is_empty() %}<span class="small faint">{{ p.name_en }}</span>{% endif %}
+      <div class="mono small muted">{{ p.key }} · {{ p.provider_type }}</div>
+    </div>
+    <form method="post" action="/admin/providers/{{ p.id }}/toggle-enabled" class="nav-form">
+      <label class="switch" aria-label="启用开关" title="停用后矩阵整列不再调度">
+        <input type="checkbox" {% if p.enabled %}checked{% endif %} data-autosubmit>
+        <span class="track"></span>
+      </label>
+    </form>
+    <a class="btn btn-sm" href="/admin/providers/{{ p.id }}">编辑供应商</a>
+    {% if can_create_target %}
+    <a class="btn btn-sm btn-ghost" href="/admin/targets/new?provider={{ p.key }}">手工目标</a>
+    {% endif %}
+    <form method="post" action="/admin/providers/{{ p.id }}/delete" class="nav-form" data-confirm="删除供应商「{{ p.name }}」会级联删掉它的目标和全部结果，且已发布的嵌入地址里的列会消失。确定删除？">
+      <button type="submit" class="btn btn-sm btn-danger">删除</button>
+    </form>
+  </div>
+
+  {% if p.sections.is_empty() %}
+  <div class="empty mt14">
+    这个供应商还没有可用的 Share 卡片
+    <span class="empty-hint">在上方「重新获取并更新」同步 Router；只要账号里有可调用此供应商的 Share，卡片就会出现在这里。也可以手工<a href="/admin/targets/new?provider={{ p.key }}">配置目标</a>。</span>
+  </div>
+  {% endif %}
+
+  {% for section in p.sections %}
+  <div class="psection">
+    {% if !section.env_label.is_empty() %}
+    <div class="section-label">环境 · {{ section.env_label }}</div>
+    {% endif %}
+
+    {% if let Some(t) = section.target %}
+    <div class="ptarget{% if t.gone %} ptarget-gone{% endif %}">
+      <span class="badge {{ t.state_class }}">{{ t.state_label }}</span>
+      <strong class="ptarget-name">{{ t.share_label }}</strong>
+      <span class="mono small muted ptarget-url" title="{{ t.base_url }}">{{ t.base_url }}</span>
+      {% if !t.detail.is_empty() %}<span class="small{% if t.gone %} tx-fail{% else %} faint{% endif %}">{{ t.detail }}</span>{% endif %}
+      <a class="btn btn-sm btn-ghost ptarget-edit" href="/admin/targets/{{ t.target_id }}">编辑目标</a>
+    </div>
+    {% else %}
+    <div class="ptarget ptarget-none">
+      <span class="badge st-none">未选择</span>
+      <span class="small muted">点击下方卡片，选择用哪个 Share 测试 {{ p.name }}。</span>
+    </div>
+    {% endif %}
+
+    {% if section.cards.is_empty() %}
+    {% else %}
+    <div class="pcards">
+      {% for c in section.cards %}
+      <div class="pcard{% if c.selected %} selected{% endif %}{% if c.ghost %} ghost{% endif %}">
+        <div class="pcard-head">
+          <span class="dot {{ c.dot_class }}" title="{{ c.status_hint }}"></span>
+          <strong class="pcard-name" title="{{ c.share_name }}">{{ c.share_name }}</strong>
+          <span class="pcard-logo">{{ c.logo_html|safe }}</span>
+          {% if !c.access_label.is_empty() %}<span class="badge {{ c.access_class }}">{{ c.access_label }}</span>{% endif %}
+          {% if c.selected %}<span class="badge st-pass">测试中</span>{% endif %}
+          {% if c.ghost %}<span class="badge st-fail">已消失</span>{% endif %}
+          {% if !c.env_label.is_empty() %}<span class="badge st-muted">{{ c.env_label }}</span>{% endif %}
+        </div>
+        {% if !c.description.is_empty() %}
+        <div class="pcard-desc" title="{{ c.description }}">{{ c.description }}</div>
+        {% endif %}
+        <div class="pcard-models">
+          {% for line in c.model_lines %}<div class="mono small">{{ line }}</div>{% endfor %}
+        </div>
+        <div class="pcard-stats">
+          <div class="pstat">
+            <span class="pstat-label">用量</span>
+            <strong class="num">{{ c.usage_text }}</strong>
+            {% if c.usage_percent >= 0 %}
+            <div class="pusage"><div class="pusage-bar{% if c.usage_percent >= 90 %} pusage-hot{% endif %}" style="width:{% if c.usage_percent > 100 %}100{% else %}{{ c.usage_percent }}{% endif %}%"></div></div>
+            {% endif %}
+          </div>
+          <div class="pstat">
+            <span class="pstat-label">并发</span>
+            <strong class="num">{{ c.parallel_text }}</strong>
+          </div>
+          <div class="pstat">
+            <span class="pstat-label">有效期</span>
+            <strong class="num">{{ c.expiry_text }}</strong>
+          </div>
+        </div>
+        <div class="pcard-foot">
+          <span class="mono small faint" title="{{ c.share_id }}">{{ c.share_id }}</span>
+          <span class="small faint">同步 {{ c.last_seen_text }}</span>
+          <form method="post" action="/admin/share-cards/{{ c.id }}/select" class="nav-form pcard-select"{% if !c.select_confirm.is_empty() %} data-confirm="{{ c.select_confirm }}"{% endif %}>
+            <button type="submit" class="btn btn-sm{% if c.selected %} btn-selected{% endif %}" {% if c.select_disabled %}disabled{% endif %}>{{ c.select_label }}</button>
           </form>
-        </td>
-        <td>{% if p.public %}<span class="badge st-pass">公开</span>{% else %}<span class="badge st-muted">隐藏</span>{% endif %}</td>
-        <td class="nowrap">
-          <a class="btn btn-sm" href="/admin/providers/{{ p.id }}">编辑</a>
-          <form method="post" action="/admin/providers/{{ p.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除供应商「{{ p.name }}」会级联删掉它的目标和全部结果，且已发布的嵌入地址里的列会消失。确定删除？">
-            <button type="submit" class="btn btn-sm btn-danger">删除</button>
-          </form>
-        </td>
-      </tr>
+        </div>
+      </div>
       {% endfor %}
-    </tbody>
-  </table>
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
 </div>
+{% endif %}
 {% endif %}
 {% endblock %}

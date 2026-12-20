@@ -67,6 +67,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/cells/{env}/{agent}/{provider}/run",
             post(pages::cell_run),
         )
+        .route(
+            "/admin/cells/{env}/{agent}/{provider}/stop",
+            post(pages::cell_stop),
+        )
+        .route(
+            "/admin/cells/{env}/{agent}/{provider}/auto",
+            post(pages::cell_auto_toggle),
+        )
+        .route("/admin/matrix/auto", post(pages::matrix_auto_toggle))
         .route("/admin/runs", get(pages::runs))
         .route("/admin/runs/{id}", get(pages::run_detail))
         .route("/admin/audits", get(pages::audits))
@@ -83,8 +92,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/environments/{id}",
             get(crud::environment_edit).post(crud::environment_update),
         )
+        .route(
+            "/admin/environments/{id}/sync",
+            post(crud::environment_sync_now),
+        )
         .route("/admin/environments/{id}/delete", post(crud::environment_delete))
         .route("/admin/agents", get(crud::agents_list))
+        .route("/admin/machines", post(crud::machine_create))
+        .route("/admin/machines/{id}/delete", post(crud::machine_delete))
         .route("/admin/agents/new", get(crud::agent_new).post(crud::agent_create))
         .route("/admin/agents/{id}", get(crud::agent_edit).post(crud::agent_update))
         .route("/admin/agents/{id}/delete", post(crud::agent_delete))
@@ -102,6 +117,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/admin/providers/{id}/toggle-enabled",
             post(crud::provider_toggle_enabled),
+        )
+        .route(
+            "/admin/share-cards/{id}/select",
+            post(crud::share_card_select),
         )
         .route("/admin/targets", get(crud::targets_list))
         .route("/admin/targets/new", get(crud::target_new).post(crud::target_create))
@@ -530,6 +549,8 @@ mod tests {
     use crate::{seed, Config};
     use axum::body::Body;
     use axum::http::Request;
+    use axum::Json;
+    use serde_json::{json, Value};
     use std::path::PathBuf;
     use tower::ServiceExt;
 
@@ -565,6 +586,7 @@ mod tests {
                     slug: "test".to_string(),
                     name: "测试环境".to_string(),
                     router_url: "https://router.example.com".to_string(),
+                    admin_email: String::new(),
                     default_base_url: String::new(),
                     default_api_key: String::new(),
                     read_token: String::new(),
@@ -721,12 +743,10 @@ mod tests {
             "/admin",
             "/admin/matrix",
             "/admin/runs",
-            "/admin/audits",
             "/admin/agents",
             "/admin/agents/new",
             "/admin/providers",
             "/admin/providers/new",
-            "/admin/targets",
             "/admin/targets/new",
             "/admin/environments",
             "/admin/environments/new",
@@ -744,6 +764,21 @@ mod tests {
                 &body[..200.min(body.len())]
             );
             assert!(body.contains("<html"), "{} renders the html shell", path);
+        }
+
+        for (path, location) in [
+            ("/admin/audits", "/admin/runs#audit"),
+            ("/admin/targets", "/admin/providers"),
+            ("/admin/targets?provider=claude-oauth", "/admin/providers?provider=claude-oauth"),
+        ] {
+            let response = get(&h.router, path, Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{} redirects", path);
+            assert_eq!(
+                response.headers().get("location").and_then(|v| v.to_str().ok()),
+                Some(location),
+                "{} redirect target",
+                path
+            );
         }
 
         // 9. Edit pages render for the seeded rows.
@@ -975,6 +1010,496 @@ mod tests {
             })
             .expect("audit count");
         assert!(audits >= 2, "login + settings writes audited, got {}", audits);
+
+        let response = post_form(&h.router, "/admin/environments/1/sync", "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "failed manual sync returns to merged page");
+        assert_eq!(
+            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/admin/providers?sync_failed=1")
+        );
+        let sync_status: String = h
+            .state
+            .db
+            .with(|conn| Ok(crate::store::get_setting(conn, "router_last_sync_status.1")?.unwrap_or_default()))
+            .expect("sync status");
+        assert_eq!(sync_status, "error");
+        let response = get(&h.router, "/admin/providers?sync_failed=1", Some(&cookie)).await;
+        let body = body_string(response).await;
+        assert!(body.contains("Router 重新获取失败"), "failure notice renders");
+    }
+
+
+    async fn mock_router_register(Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(body["protocolEpoch"], crate::router_client::PROTOCOL_EPOCH);
+        assert_eq!(body["kind"], "service");
+        assert!(body["signature"].as_str().is_some_and(|s| !s.is_empty()));
+        Json(json!({"authDeviceId":"device-test"}))
+    }
+
+    async fn mock_router_login(Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(body["email"], "admin@example.com");
+        assert_eq!(body["password"], "router-secret");
+        assert_eq!(body["authDeviceId"], "device-test");
+        assert!(body["signature"].as_str().is_some_and(|s| !s.is_empty()));
+        Json(json!({"accessToken":"access-test","refreshToken":"refresh-test"}))
+    }
+
+    async fn mock_router_refresh(Json(body): Json<Value>) -> Json<Value> {
+        let next = match body["refreshToken"].as_str() {
+            Some("refresh-test") => "refresh-rotated",
+            Some("refresh-rotated") => "refresh-rotated-2",
+            other => panic!("unexpected refresh token: {:?}", other),
+        };
+        Json(json!({"accessToken":"access-test","refreshToken":next}))
+    }
+
+    async fn mock_router_api_token() -> Json<Value> {
+        Json(json!({"apiToken":"user-api-token"}))
+    }
+
+    async fn mock_router_shares() -> Json<Value> {
+        Json(json!({"shares":[
+            {
+                "shareId":"share-a",
+                "shareName":"Share A",
+                "canInvoke":true,
+                "tunnelUrl":"https://share-a.example.com",
+                "appType":"codex",
+                "shareStatus":"active",
+                "expiresAt":"2999-01-01T00:00:00Z",
+                "isOnline":true,
+                "description":"primary test share",
+                "tokenLimit":5000000,
+                "parallelLimit":4,
+                "tokensUsed":1234567,
+                "requestsCount":88,
+                "activeRequests":1
+            },
+            {
+                "shareId":"share-b",
+                "shareName":"Share B",
+                "canInvoke":true,
+                "tunnelUrl":"https://share-b.example.com",
+                "appType":"codex",
+                "shareStatus":"active",
+                "expiresAt":"2027-05-01T00:00:00Z",
+                "isOnline":false,
+                "tokenLimit":-1,
+                "parallelLimit":-1,
+                "tokensUsed":4200,
+                "requestsCount":3,
+                "activeRequests":0
+            },
+            {
+                "shareId":"share-c",
+                "shareName":"Share C Claude",
+                "canInvoke":true,
+                "tunnelUrl":"https://share-c.example.com",
+                "appType":"claude",
+                "shareStatus":"active",
+                "expiresAt":"2999-01-01T00:00:00Z",
+                "isOnline":true,
+                "tokenLimit":-1,
+                "parallelLimit":2,
+                "tokensUsed":900,
+                "requestsCount":2,
+                "activeRequests":0
+            }
+        ]}))
+    }
+
+    async fn mock_router_routing() -> Json<Value> {
+        Json(json!({"eligibleShares":[
+            {
+                "shareId":"share-a",
+                "shareName":"Share A",
+                "subdomain":"share-a",
+                "directApiUrl":"https://share-a.example.com",
+                "access":"owner",
+                "apps":["codex"],
+                "isOnline":true,
+                "providerIdentity":{
+                    "familyId":"family.openai_oauth",
+                    "category":"subscription",
+                    "displayName":"OpenAI",
+                    "icon":"openai",
+                    "iconColor":"#000000"
+                },
+                "appCapabilities":[{
+                    "app":"codex",
+                    "providerName":"Codex",
+                    "providerType":"codex_oauth",
+                    "models":[{"slot":"alias-model","actualModel":"upstream-model"}]
+                }]
+            },
+            {
+                "shareId":"share-b",
+                "shareName":"Share B",
+                "subdomain":"share-b",
+                "directApiUrl":"https://share-b.example.com",
+                "access":"shared",
+                "apps":["codex"],
+                "isOnline":false,
+                "providerIdentity":{
+                    "familyId":"family.openai_oauth",
+                    "category":"subscription",
+                    "displayName":"OpenAI",
+                    "icon":"openai"
+                },
+                "appCapabilities":[{
+                    "app":"codex",
+                    "providerName":"Codex",
+                    "providerType":"codex_oauth",
+                    "models":[{"slot":"alias-b","actualModel":"upstream-b"}]
+                }]
+            },
+            {
+                "shareId":"share-c",
+                "shareName":"Share C Claude",
+                "subdomain":"share-c",
+                "directApiUrl":"https://share-c.example.com",
+                "access":"owner",
+                "apps":["claude"],
+                "isOnline":true,
+                "providerIdentity":{
+                    "familyId":"family.claude_oauth",
+                    "category":"subscription",
+                    "displayName":"Anthropic",
+                    "icon":"claude",
+                    "iconColor":"#D97757"
+                },
+                "appCapabilities":[{
+                    "app":"claude",
+                    "providerName":"Claude OAuth",
+                    "providerType":"claude_oauth",
+                    "modelPolicy":{"mode":"passthrough"},
+                    "models":[],
+                    "liveModelHealthStatus":{"model":"claude-haiku-4-5-20251001"}
+                }]
+            }
+        ]}))
+    }
+
+    #[tokio::test]
+    async fn environment_connect_import_end_to_end() {
+        use axum::routing::{get as axum_get, post};
+        let mock = axum::Router::new()
+            .route("/v1/auth/devices/register", post(mock_router_register))
+            .route("/v1/auth/password/login", post(mock_router_login))
+            .route("/v1/auth/session/refresh", post(mock_router_refresh))
+            .route("/v1/me/api-token", axum_get(mock_router_api_token))
+            .route("/v1/me/shares", axum_get(mock_router_shares))
+            .route("/v1/me/model-routing", axum_get(mock_router_routing));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+
+        let h = authed_harness();
+        let cookie = fully_authenticated_cookie(&h).await;
+        let router_url = format!("http://{}", addr)
+            .replace(':', "%3A")
+            .replace('/', "%2F");
+        let form = format!(
+            "name=&slug=&sort_order=0&allow_inference=on&router_url={router_url}&admin_email=admin%40example.com&admin_password=router-secret&connect_import=1"
+        );
+        let response = post_form(&h.router, "/admin/environments/new", &form, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK, "import report renders");
+        let body = body_string(response).await;
+        assert!(body.contains("Router 导入结果"), "report page: {}", body.chars().take(400).collect::<String>());
+        assert!(body.contains("share-a"));
+
+        let (env_count, provider_count, target_count, card_count, api_key, read_token, device_secret, device_id, refresh_token, password_setting_hits, password_audit_hits) = h
+            .state
+            .db
+            .with(|conn| {
+                let env_count: i64 = conn.query_row("SELECT COUNT(*) FROM environments WHERE slug='127'", [], |r| r.get(0))?;
+                let provider_count: i64 = conn.query_row("SELECT COUNT(*) FROM providers WHERE provider_type='codex_oauth'", [], |r| r.get(0))?;
+                let target_count: i64 = conn.query_row("SELECT COUNT(*) FROM targets WHERE share_id='share-a'", [], |r| r.get(0))?;
+                let card_count: i64 = conn.query_row("SELECT COUNT(*) FROM share_cards WHERE share_id IN ('share-a','share-b')", [], |r| r.get(0))?;
+                let claude_card_model: String = conn.query_row(
+                    "SELECT model_messages FROM share_cards WHERE share_id='share-c'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(
+                    claude_card_model, "claude-haiku-4-5-20251001",
+                    "passthrough claude share imports with its own probe test model"
+                );
+                let (api_key, read_token): (String, String) = conn.query_row(
+                    "SELECT default_api_key, read_token FROM environments WHERE slug='127'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let device_secret = crate::store::get_setting(conn, "router_device_secret.2")?.unwrap_or_default();
+                let device_id = crate::store::get_setting(conn, "router_device_id.2")?.unwrap_or_default();
+                let refresh_token = crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default();
+                let password_setting_hits: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM settings WHERE value LIKE '%router-secret%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let password_audit_hits: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE detail LIKE '%router-secret%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((env_count, provider_count, target_count, card_count, api_key, read_token, device_secret, device_id, refresh_token, password_setting_hits, password_audit_hits))
+            })
+            .expect("database assertions");
+        assert_eq!(env_count, 1);
+        assert_eq!(provider_count, 1, "reuses the seeded codex_oauth provider instead of duplicating it");
+        assert_eq!(target_count, 0, "import never writes targets on its own anymore");
+        assert_eq!(card_count, 2, "every invokable codex share becomes a card");
+        assert_eq!(api_key, "user-api-token");
+        assert_eq!(read_token, "user-api-token");
+        assert!(!device_secret.is_empty());
+        assert_eq!(device_id, "device-test");
+        assert_eq!(refresh_token, "refresh-test");
+        assert_eq!(password_setting_hits + password_audit_hits, 0, "Router password is never persisted or audited");
+
+        // Before any selection the providers page offers the cards but shows
+        // the provider column as unselected. The default tab is the first
+        // provider (in matrix order) that has any cards — here claude-oauth,
+        // because the passthrough share-c still imports as a card.
+        let response = get(&h.router, "/admin/providers", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        for expected in [
+            "Router 连接",
+            "admin@example.com",
+            "device-test",
+            "重新获取并更新",
+            "用于测试",
+            "未选择",
+            "Share C Claude",
+            "claude-haiku-4-5-20251001",
+        ] {
+            assert!(body.contains(expected), "providers default tab contains {expected}: missing");
+        }
+        let response = get(&h.router, "/admin/providers?provider=codex-oauth", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        for expected in ["Share A", "Share B", "alias-model", "离线"] {
+            assert!(body.contains(expected), "codex tab contains {expected}: missing");
+        }
+
+        // Clicking a card is what writes the target.
+        let card_a_id: i64 = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM share_cards WHERE share_id='share-a'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("share card a id");
+        let response = post_form(
+            &h.router,
+            &format!("/admin/share-cards/{card_a_id}/select"),
+            "",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "select redirects back to providers");
+        let (target_count, target_model, target_key) = h
+            .state
+            .db
+            .with(|conn| {
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, i64>(0))?,
+                    conn.query_row("SELECT model_responses FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, String>(0))?,
+                    conn.query_row("SELECT api_key FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, String>(0))?,
+                ))
+            })
+            .expect("post-select target assertions");
+        assert_eq!(target_count, 1, "selecting the card writes the target");
+        assert_eq!(target_model, "alias-model");
+        assert!(
+            target_key.is_empty(),
+            "selected target inherits the environment key, which apply_import set to the Router user token"
+        );
+
+        let response = get(&h.router, "/admin/providers?provider=codex-oauth", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("测试中"), "selected card is marked as under test");
+        assert!(body.contains("1.2M / 5.0M"), "usage counters render compactly");
+        assert!(body.contains("离线"), "offline share-b is labelled");
+        assert!(body.contains("共享"), "shared access badge renders");
+        assert!(body.contains("长期"), "far-future expiry renders as long-lived");
+
+        // A later sync uses the rotating refresh session and does not need the password.
+        let edit_form = format!(
+            "name=&slug=&sort_order=0&allow_inference=on&router_url={router_url}&admin_email=admin%40example.com&sync_import=1"
+        );
+        let response = post_form(&h.router, "/admin/environments/2", &edit_form, Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK, "refresh sync report renders");
+        let rotated: String = h
+            .state
+            .db
+            .with(|conn| Ok(crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default()))
+            .expect("rotated refresh token");
+        assert_eq!(rotated, "refresh-rotated");
+
+        let response = post_form(&h.router, "/admin/environments/2/sync", "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK, "manual router sync report renders");
+        let body = body_string(response).await;
+        assert!(body.contains("Router 导入结果"), "manual sync report: {}", body.chars().take(300).collect::<String>());
+        let (rotated, sync_status, sync_detail) = h
+            .state
+            .db
+            .with(|conn| {
+                Ok((
+                    crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default(),
+                    crate::store::get_setting(conn, "router_last_sync_status.2")?.unwrap_or_default(),
+                    crate::store::get_setting(conn, "router_last_sync_detail.2")?.unwrap_or_default(),
+                ))
+            })
+            .expect("manual sync state");
+        assert_eq!(rotated, "refresh-rotated-2");
+        assert_eq!(sync_status, "ok");
+        assert!(sync_detail.contains("读取 share"), "sync detail recorded: {sync_detail}");
+
+        let response = post_form(&h.router, "/admin/environments/2/delete", "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let leftover_router_keys: i64 = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key LIKE 'router_device_secret.2'
+                        OR key LIKE 'router_device_id.2'
+                        OR key LIKE 'router_refresh_token.2'
+                        OR key LIKE 'router_last_sync_at.2'
+                        OR key LIKE 'router_last_sync_status.2'
+                        OR key LIKE 'router_last_sync_detail.2'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("router cleanup count");
+        assert_eq!(leftover_router_keys, 0, "environment delete removes every scoped Router setting");
+        server.abort();
+    }
+
+    fn test_share_card(share_id: &str, present: bool) -> crate::models::ShareCard {
+        crate::models::ShareCard {
+            id: 0,
+            environment_id: 1,
+            share_id: share_id.to_string(),
+            provider_type: "codex_oauth".to_string(),
+            share_name: format!("Card {share_id}"),
+            description: String::new(),
+            provider_name: "OpenAI".to_string(),
+            base_url: format!("https://{share_id}.example.com"),
+            app_type: "codex".to_string(),
+            protocols: vec![crate::models::Protocol::Responses, crate::models::Protocol::Chat],
+            model_messages: String::new(),
+            model_responses: "alias-model".to_string(),
+            model_chat: "alias-model".to_string(),
+            model_generate_content: String::new(),
+            icon: "openai".to_string(),
+            icon_color: String::new(),
+            family_id: "family.openai_oauth".to_string(),
+            access: "owner".to_string(),
+            is_online: true,
+            can_invoke: true,
+            share_status: "active".to_string(),
+            tokens_used: 100,
+            token_limit: -1,
+            parallel_limit: 2,
+            active_requests: 0,
+            requests_count: 1,
+            expires_at: "2999-01-01T00:00:00Z".to_string(),
+            present,
+            first_seen_at: 0,
+            last_seen_at: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn share_card_select_endpoint_writes_and_switches_targets() {
+        let h = authed_harness();
+        let cookie = fully_authenticated_cookie(&h).await;
+        let now = util::now_millis();
+        let (present_id, ghost_id, second_id) = h
+            .state
+            .db
+            .with(|conn| {
+                let present = test_share_card("share-live", true);
+                let ghost = test_share_card("share-ghost", false);
+                let second = test_share_card("share-other", true);
+                let (present_id, _) = crate::store::upsert_share_card(conn, &present, now)?;
+                let (ghost_id, _) = crate::store::upsert_share_card(conn, &ghost, now)?;
+                let (second_id, _) = crate::store::upsert_share_card(conn, &second, now)?;
+                Ok((present_id, ghost_id, second_id))
+            })
+            .expect("insert share cards");
+
+        let response = post_form(&h.router, &format!("/admin/share-cards/{present_id}/select"), "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(location.contains("/admin/providers?provider=codex-oauth"), "redirects to the provider tab: {location}");
+
+        let response = post_form(&h.router, &format!("/admin/share-cards/{ghost_id}/select"), "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "ghosted cards cannot be selected");
+        let body = body_string(response).await;
+        assert!(body.contains("不能选择"), "ghost rejection explains itself");
+
+        // Operator tuning survives a reselect; the share projection switches.
+        h.state
+            .db
+            .with(|conn| {
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .find(|p| p.provider_type == "codex_oauth")
+                    .expect("codex provider");
+                let mut target = crate::store::get_target_by_pair(conn, provider.id, 1)?.expect("target after select");
+                target.min_interval_secs = 99;
+                crate::store::update_target(conn, &target, crate::models::KeyUpdate::Keep, now)?;
+                Ok(())
+            })
+            .expect("tune target");
+
+        let response = post_form(&h.router, &format!("/admin/share-cards/{second_id}/select"), "", Some(&cookie)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let (share_id, interval) = h
+            .state
+            .db
+            .with(|conn| {
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .find(|p| p.provider_type == "codex_oauth")
+                    .expect("codex provider");
+                let target = crate::store::get_target_by_pair(conn, provider.id, 1)?.expect("target after reselect");
+                Ok((target.share_id.clone(), target.min_interval_secs))
+            })
+            .expect("reselect assertions");
+        assert_eq!(share_id, "share-other", "reselect switches the share projection");
+        assert_eq!(interval, 99, "operator tuning survives the switch");
+
+        // Exactly one target exists for the pair across all three selections.
+        let target_rows: i64 = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM targets WHERE environment_id = 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("target count");
+        assert_eq!(target_rows, 1, "selection upserts one target per provider x environment");
     }
 
     #[test]

@@ -4,14 +4,14 @@
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use super::{
-    duration_text, rel_time, render, status_class, status_icon, step_dot_class, step_status_class,
-    FlashQuery, WebError, WebState, ASSET_VERSION,
+    audit, duration_text, rel_time, render, status_class, status_icon, step_dot_class,
+    step_status_class, ClientIp, FlashQuery, WebError, WebState, ASSET_VERSION,
 };
 use crate::models::{
     Agent, CellResult, CellStatus, Environment, Protocol, Provider, RunStatus, Scenario, StepStatus,
@@ -198,6 +198,7 @@ struct MatrixPage {
     count_problem: i64,
     count_notrun: i64,
     count_stale: i64,
+    automation_enabled: bool,
     cols: Vec<MatrixCol>,
     rows: Vec<MatrixRow>,
 }
@@ -234,6 +235,12 @@ struct MatrixCell {
     dots: Vec<ScenarioDot>,
     rel_time: String,
     aria: String,
+    active: bool,
+    can_run: bool,
+    auto_enabled: bool,
+    run_url: String,
+    stop_url: String,
+    auto_url: String,
 }
 
 struct ScenarioDot {
@@ -258,6 +265,8 @@ struct MatrixData {
     /// scenario status per (cell_result_id, scenario index)
     dots: std::collections::HashMap<i64, [Option<StepStatus>; 3]>,
     stale_after_days: i64,
+    automation_enabled: bool,
+    auto_cells: std::collections::HashSet<(i64, i64)>,
 }
 
 fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result<Option<MatrixData>> {
@@ -309,6 +318,7 @@ fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result
         }
     }
 
+    let env_id = env.id;
     Ok(Some(MatrixData {
         targets: store::list_targets_for_environment(conn, env.id)?,
         agents: store::list_agents(conn)?
@@ -323,6 +333,8 @@ fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result
         env,
         envs,
         dots,
+        automation_enabled: !settings.paused,
+        auto_cells: store::cell_auto_map(conn, env_id)?,
         stale_after_days: settings.stale_after_days,
     }))
 }
@@ -359,6 +371,42 @@ fn cell_visual(
     }
 }
 
+fn protocol_marks(protocols: &[Protocol]) -> String {
+    protocols
+        .iter()
+        .map(|protocol| match protocol {
+            Protocol::Messages => "M",
+            Protocol::Responses => "R",
+            Protocol::Chat => "C",
+            Protocol::GenerateContent => "G",
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Human explanation for a cell that cannot run because the target does not
+/// declare this agent's protocol surface (or a model for it).
+fn not_applicable_detail(agent: &Agent, target: &Target) -> String {
+    let exposed = if target.protocols.is_empty() {
+        "未声明任何协议".to_string()
+    } else {
+        format!("只声明 {}", protocol_marks(&target.protocols))
+    };
+    if !target.serves(agent.protocol) {
+        format!(
+            "当前目标{}；{} 需要 {}。通常表示 Router Share 没有启用对应的 App Surface/协议绑定。",
+            exposed,
+            agent.name,
+            agent.protocol.short()
+        )
+    } else {
+        format!(
+            "当前目标已声明 {}，但缺少该协议对应的请求模型。",
+            agent.protocol.short()
+        )
+    }
+}
+
 pub(crate) async fn matrix(
     State(state): State<WebState>,
     Query(query): Query<MatrixQuery>,
@@ -381,6 +429,7 @@ pub(crate) async fn matrix(
             count_problem: 0,
             count_notrun: 0,
             count_stale: 0,
+            automation_enabled: false,
             cols: vec![],
             rows: vec![],
         };
@@ -406,16 +455,7 @@ pub(crate) async fn matrix(
                     if t.protocols.is_empty() {
                         "未勾选协议".to_string()
                     } else {
-                        t.protocols
-                            .iter()
-                            .map(|pr| match pr {
-                                Protocol::Messages => "M",
-                                Protocol::Responses => "R",
-                                Protocol::Chat => "C",
-                                Protocol::GenerateContent => "G",
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" · ")
+                        protocol_marks(&t.protocols)
                     }
                 })
                 .unwrap_or_default();
@@ -480,9 +520,13 @@ pub(crate) async fn matrix(
                 _ => false,
             };
 
-            let (text_class, icon, state_label) = match visual {
+            let (mut text_class, mut icon, mut state_label) = match visual {
                 CellVisual::Unconfigured => ("tx-muted", "—", "未配置".to_string()),
-                CellVisual::NotApplicable => ("tx-muted", "▨", "不适用".to_string()),
+                CellVisual::NotApplicable => (
+                    "tx-muted",
+                    "▨",
+                    format!("无 {}", agent.protocol.short()),
+                ),
                 CellVisual::NotRun => ("tx-muted", "┆", "未运行".to_string()),
                 CellVisual::Status(status) => {
                     let class = match status {
@@ -535,6 +579,34 @@ pub(crate) async fn matrix(
                 }
             );
 
+            let base_url = format!(
+                "/admin/cells/{}/{}/{}",
+                data.env.slug, agent.key, provider.key
+            );
+            let running = state.app.orchestrator.cell_is_running(
+                data.env.id,
+                agent.id,
+                provider.id,
+            );
+            let queued = state.app.orchestrator.cell_is_queued(
+                data.env.id,
+                agent.id,
+                provider.id,
+            );
+            let active = running
+                || queued
+                || latest
+                    .map(|cell| cell.status.is_active())
+                    .unwrap_or(false);
+            if running || queued {
+                text_class = "tx-running";
+                icon = if running { "●" } else { "·" };
+                state_label = if running {
+                    "运行中".to_string()
+                } else {
+                    "排队中".to_string()
+                };
+            }
             cells.push(MatrixCell {
                 drawer_url,
                 dim,
@@ -546,6 +618,12 @@ pub(crate) async fn matrix(
                 dots,
                 rel_time: rel,
                 aria,
+                active,
+                can_run: matches!(visual, CellVisual::NotRun | CellVisual::Status(_)),
+                auto_enabled: data.auto_cells.contains(&(agent.id, provider.id)),
+                run_url: format!("{base_url}/run"),
+                stop_url: format!("{base_url}/stop"),
+                auto_url: format!("{base_url}/auto"),
             });
         }
         rows.push(MatrixRow {
@@ -575,6 +653,7 @@ pub(crate) async fn matrix(
         count_problem,
         count_notrun,
         count_stale,
+        automation_enabled: data.automation_enabled,
         cols,
         rows,
     };
@@ -791,7 +870,14 @@ pub(crate) async fn cell_drawer(
             .as_ref()
             .map(|c| format!("运行 #{}", c.run_id))
             .unwrap_or_default(),
-        summary: data.latest.as_ref().map(|c| c.summary.clone()).unwrap_or_default(),
+        summary: if visual == CellVisual::NotApplicable {
+            data.target
+                .as_ref()
+                .map(|target| not_applicable_detail(&data.agent, target))
+                .unwrap_or_default()
+        } else {
+            data.latest.as_ref().map(|c| c.summary.clone()).unwrap_or_default()
+        },
         agent_text,
         provider_text,
         model_text,
@@ -813,6 +899,15 @@ struct RunsPage {
     asset_version: &'static str,
     toast: String,
     runs: Vec<RunRow>,
+    audit_entries: Vec<AuditRow>,
+}
+
+struct AuditRow {
+    time_text: String,
+    actor_ip: String,
+    action: String,
+    action_class: &'static str,
+    detail: String,
 }
 
 struct RunRow {
@@ -920,15 +1015,50 @@ fn scenario_short_list(csv: &str) -> String {
         .join("+")
 }
 
+fn load_audit_entries(conn: &Connection, tz: i64, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT at, actor_ip, action, detail FROM audit_log ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (at, actor_ip, action, detail) = row?;
+        let action_class = if action.contains("failed") || action.contains("throttled") {
+            "st-fail"
+        } else if action.contains("success") || action.contains("bound") {
+            "st-pass"
+        } else if action.contains("delete") {
+            "st-partial"
+        } else {
+            "st-muted"
+        };
+        out.push(AuditRow {
+            time_text: util::format_time(at, tz),
+            actor_ip,
+            action,
+            action_class,
+            detail,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) async fn runs(
     State(state): State<WebState>,
     Query(flash): Query<FlashQuery>,
 ) -> Result<Response, WebError> {
-    let (rows, tz) = state
+    let (rows, audit_entries, tz) = state
         .app
         .db(|conn| {
             let tz = store::load_settings(conn)?.display_utc_offset_minutes;
-            Ok((load_runs(conn, 200)?, tz))
+            Ok((load_runs(conn, 200)?, load_audit_entries(conn, tz, 200)?, tz))
         })
         .await?;
 
@@ -968,6 +1098,7 @@ pub(crate) async fn runs(
         asset_version: ASSET_VERSION,
         toast: flash.toast("已保存"),
         runs,
+        audit_entries,
     };
     Ok(render(&page)?.into_response())
 }
@@ -1170,78 +1301,120 @@ pub(crate) async fn run_detail(
 // Audits
 // ---------------------------------------------------------------------------
 
-#[derive(Template)]
-#[template(path = "web/audits.html")]
-struct AuditsPage {
-    nav: &'static str,
-    asset_version: &'static str,
-    toast: String,
-    entries: Vec<AuditRow>,
+pub(crate) async fn audits() -> Response {
+    Redirect::to("/admin/runs#audit").into_response()
 }
 
-struct AuditRow {
-    time_text: String,
-    actor_ip: String,
-    action: String,
-    action_class: &'static str,
-    detail: String,
-}
 
-pub(crate) async fn audits(State(state): State<WebState>) -> Result<Response, WebError> {
-    let (rows, tz) = state
+async fn resolve_cell_ids(
+    state: &WebState,
+    env_slug: String,
+    agent_key: String,
+    provider_key: String,
+) -> Result<(i64, i64, i64), WebError> {
+    state
         .app
-        .db(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT at, actor_ip, action, detail FROM audit_log ORDER BY id DESC LIMIT 200",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            let tz = store::load_settings(conn)?.display_utc_offset_minutes;
-            Ok::<_, anyhow::Error>((out, tz))
+        .db(move |conn| {
+            let env = store::get_environment_by_slug(conn, &env_slug)?
+                .ok_or_else(|| anyhow::anyhow!("no such environment"))?;
+            let agent = store::list_agents(conn)?
+                .into_iter()
+                .find(|a| a.key == agent_key)
+                .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
+            let provider = store::list_providers(conn)?
+                .into_iter()
+                .find(|p| p.key == provider_key)
+                .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
+            Ok((env.id, agent.id, provider.id))
+        })
+        .await
+        .map_err(|e| WebError::not_found(e.to_string()))
+}
+
+fn refresh_response(text: &'static str) -> Response {
+    let mut response = (axum::http::StatusCode::OK, text).into_response();
+    response
+        .headers_mut()
+        .insert("HX-Trigger", axum::http::HeaderValue::from_static("matrix-refresh"));
+    response
+}
+
+/// POST trigger: cancel a queued or running cell.
+pub(crate) async fn cell_stop(
+    State(state): State<WebState>,
+    ip: ClientIp,
+    Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
+) -> Result<Response, WebError> {
+    let ids = resolve_cell_ids(&state, env_slug, agent_key, provider_key).await?;
+    let outcome = state
+        .app
+        .orchestrator
+        .cancel_cell(ids.0, ids.1, ids.2)
+        .map_err(|e| WebError::internal(anyhow::anyhow!(e)))?;
+    audit(
+        &state,
+        ip,
+        "cell_stop",
+        &format!("cell {}:{}:{} stop requested", ids.0, ids.1, ids.2),
+    )
+    .await;
+    Ok(refresh_response(match outcome {
+        crate::runner::orchestrator::CellCancelOutcome::QueuedRemoved(_) => "已移出队列",
+        crate::runner::orchestrator::CellCancelOutcome::RunningSignalled => "停止信号已发送",
+        crate::runner::orchestrator::CellCancelOutcome::NotFound => "格子未在运行",
+    }))
+}
+
+/// Toggle whether this individual cell is enrolled in automatic scheduling.
+pub(crate) async fn cell_auto_toggle(
+    State(state): State<WebState>,
+    ip: ClientIp,
+    Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
+) -> Result<Response, WebError> {
+    let ids = resolve_cell_ids(&state, env_slug, agent_key, provider_key).await?;
+    let now = util::now_millis();
+    let enabled = state
+        .app
+        .db(move |conn| {
+            let current = store::cell_auto_enabled(conn, ids.0, ids.1, ids.2)?;
+            store::set_cell_auto_enabled(conn, ids.0, ids.1, ids.2, !current, now)?;
+            Ok(!current)
         })
         .await?;
-
-    let entries = rows
-        .into_iter()
-        .map(|(at, actor_ip, action, detail)| {
-            let action_class = if action.contains("failed") || action.contains("throttled") {
-                "st-fail"
-            } else if action.contains("success") || action.contains("bound") {
-                "st-pass"
-            } else if action.contains("delete") {
-                "st-partial"
-            } else {
-                "st-muted"
-            };
-            AuditRow {
-                time_text: util::format_time(at, tz),
-                actor_ip,
-                action,
-                action_class,
-                detail,
-            }
-        })
-        .collect();
-
-    let page = AuditsPage {
-        nav: "audits",
-        asset_version: ASSET_VERSION,
-        toast: String::new(),
-        entries,
-    };
-    Ok(render(&page)?.into_response())
+    audit(
+        &state,
+        ip,
+        "cell_auto_toggled",
+        &format!("cell {}:{}:{} auto={}", ids.0, ids.1, ids.2, enabled),
+    )
+    .await;
+    Ok(refresh_response(if enabled { "自动已启用" } else { "自动已停用" }))
 }
 
+/// Global automatic execution switch. Manual cell starts remain available in
+/// both states; this controls only scheduler-originated work.
+pub(crate) async fn matrix_auto_toggle(
+    State(state): State<WebState>,
+    ip: ClientIp,
+) -> Result<Response, WebError> {
+    let enabled = state
+        .app
+        .db(|conn| {
+            let settings = store::load_settings(conn)?;
+            let enable = settings.paused;
+            store::set_setting(conn, "paused", if enable { "false" } else { "true" })?;
+            Ok(enable)
+        })
+        .await?;
+    audit(
+        &state,
+        ip,
+        "matrix_auto_toggled",
+        &format!("automatic scheduling enabled={enabled}"),
+    )
+    .await;
+    Ok(refresh_response(if enabled { "自动调度已启用" } else { "自动调度已停用" }))
+}
 
 /// POST trigger: enqueue a full three-scenario run for one cell (M2 wiring).
 pub(crate) async fn cell_run(
@@ -1278,6 +1451,6 @@ pub(crate) async fn cell_run(
         .into_response();
     response
         .headers_mut()
-        .insert("HX-Refresh", axum::http::HeaderValue::from_static("true"));
+        .insert("HX-Trigger", axum::http::HeaderValue::from_static("matrix-refresh"));
     Ok(response)
 }

@@ -37,9 +37,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::models::{OutputFormat, Scenario};
+use crate::models::{Machine, OutputFormat, Scenario};
 use crate::runner::parse::{parse_output, ParsedOutput, TokenUsage};
 use crate::runner::redact::{redact_text, safe_command_display};
+use crate::runner::ssh::{remote_exec_script, run_ssh_script, shell_quote, ssh_script_command};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use crate::runner::template::{
     CommandTemplates, FileBase, RenderedCommand, TemplateContext,
 };
@@ -146,6 +148,8 @@ pub struct RunOnceRequest {
     pub timeout: Duration,
     /// Optional cooperative cancellation channel.
     pub cancel: Option<CancellationReceiver>,
+    /// Remote machine on which the binary runs. `None` is the legacy local backend.
+    pub machine: Option<Machine>,
 }
 
 /// Input for the two-turn scenario orchestration.
@@ -177,6 +181,8 @@ pub struct ScenarioRunRequest {
     pub timeout: Duration,
     /// Optional cancellation channel shared by both turns.
     pub cancel: Option<CancellationReceiver>,
+    /// Remote machine on which the binary runs. `None` is the legacy local backend.
+    pub machine: Option<Machine>,
 }
 
 /// Normalized result of one process invocation.
@@ -322,9 +328,52 @@ impl Executor {
         self.sandbox_paths_named(run_id, &turn.to_string())
     }
 
+
+    /// Standalone turn paths for the backend that will execute the cell.
+    pub fn turn_sandbox_paths_for(
+        &self,
+        run_id: i64,
+        turn: u32,
+        machine: Option<&Machine>,
+    ) -> SandboxPaths {
+        if machine.is_some() {
+            self.remote_sandbox_paths_named(run_id, &turn.to_string())
+        } else {
+            self.turn_sandbox_paths(run_id, turn)
+        }
+    }
+
     /// Shared paths used by both turns of a scenario (PLAN.md §6.3).
     pub fn scenario_sandbox_paths(&self, run_id: i64, scenario: Scenario) -> SandboxPaths {
         self.sandbox_paths_named(run_id, scenario.as_str())
+    }
+
+    /// Scenario paths for the backend that will execute the cell. Remote paths
+    /// are deliberately outside `/data` because agent installations own that tree.
+    pub fn scenario_sandbox_paths_for(
+        &self,
+        run_id: i64,
+        scenario: Scenario,
+        machine: Option<&Machine>,
+    ) -> SandboxPaths {
+        if machine.is_some() {
+            self.remote_sandbox_paths_named(run_id, scenario.as_str())
+        } else {
+            self.scenario_sandbox_paths(run_id, scenario)
+        }
+    }
+
+    fn remote_sandbox_paths_named(&self, run_id: i64, name: &str) -> SandboxPaths {
+        let root = PathBuf::from("/tmp/tokenswitch-validator-sandboxes")
+            .join(run_id.to_string())
+            .join(name);
+        SandboxPaths {
+            home: root.join("home"),
+            work: root.join("work"),
+            tmp: root.join("tmp"),
+            cache: root.join("cache"),
+            root,
+        }
     }
 
     fn sandbox_paths_named(&self, run_id: i64, name: &str) -> SandboxPaths {
@@ -350,7 +399,7 @@ impl Executor {
     /// errors in the executor itself (sandbox or pipe I/O) are returned as
     /// `Err`.
     pub async fn run_once(&self, request: RunOnceRequest) -> Result<RunOutcome> {
-        let sandbox = self.turn_sandbox_paths(request.run_id, request.turn);
+        let sandbox = self.turn_sandbox_paths_for(request.run_id, request.turn, request.machine.as_ref());
         self.execute_rendered(
             request.turn,
             &request.binary_path,
@@ -360,6 +409,7 @@ impl Executor {
             &request.rendered,
             &request.rendered.argv,
             sandbox,
+            request.machine.as_ref(),
         )
         .await
     }
@@ -375,7 +425,7 @@ impl Executor {
     /// interpreted here.
     pub async fn run_scenario(&self, request: ScenarioRunRequest) -> Result<ScenarioRun> {
         let started = Instant::now();
-        let sandbox = self.scenario_sandbox_paths(request.run_id, request.scenario);
+        let sandbox = self.scenario_sandbox_paths_for(request.run_id, request.scenario, request.machine.as_ref());
         let base_context = request.context.clone();
 
         let mut first_context = base_context.clone();
@@ -391,6 +441,7 @@ impl Executor {
                 &first_rendered,
                 &first_rendered.argv,
                 sandbox.clone(),
+                request.machine.as_ref(),
             )
             .await?;
         let first_session_ref = turn1.session_ref.clone();
@@ -421,6 +472,7 @@ impl Executor {
                             &second_rendered,
                             &continue_argv,
                             sandbox,
+                            request.machine.as_ref(),
                         )
                         .await?;
                     turn2 = Some(outcome);
@@ -506,22 +558,42 @@ impl Executor {
         rendered: &RenderedCommand,
         argv: &[String],
         sandbox: SandboxPaths,
+        machine: Option<&Machine>,
     ) -> Result<RunOutcome> {
-        prepare_sandbox(&sandbox).await?;
-        write_rendered_files(&sandbox, &rendered.files).await?;
+        if let Some(machine) = machine {
+            prepare_remote_sandbox(machine, &sandbox).await?;
+            write_remote_rendered_files(machine, &sandbox, &rendered.files).await?;
+        } else {
+            prepare_sandbox(&sandbox).await?;
+            write_rendered_files(&sandbox, &rendered.files).await?;
+        }
 
         let started = Instant::now();
         let environment = child_environment(&sandbox, &rendered.env);
-        let mut command = Command::new(binary_path);
-        command
-            .args(argv)
-            .env_clear()
-            .envs(&environment)
-            .current_dir(&sandbox.work)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut remote_script = None;
+        let mut command = if let Some(machine) = machine {
+            let script = remote_exec_script(
+                &binary_path.to_string_lossy(),
+                argv,
+                &environment,
+                &sandbox.work.to_string_lossy(),
+                timeout.as_secs(),
+            );
+            remote_script = Some(script);
+            ssh_script_command(machine)
+        } else {
+            let mut command = Command::new(binary_path);
+            command
+                .args(argv)
+                .env_clear()
+                .envs(&environment)
+                .current_dir(&sandbox.work)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            command
+        };
         #[cfg(unix)]
         command.process_group(0);
 
@@ -548,6 +620,16 @@ impl Executor {
             }
         };
 
+        if let Some(script) = remote_script {
+            child
+                .stdin
+                .as_mut()
+                .context("spawned ssh child is missing stdin pipe")?
+                .write_all(script.as_bytes())
+                .await
+                .context("write remote execution script to ssh")?;
+            drop(child.stdin.take());
+        }
         let pid = child.id().context("spawned child has no process id")?;
         let stdout_pipe = child
             .stdout
@@ -674,6 +756,68 @@ fn status_signal(status: &std::process::ExitStatus) -> Option<i32> {
         let _ = status;
         None
     }
+}
+
+async fn run_remote_script(machine: &Machine, script: &str) -> Result<()> {
+    let output = run_ssh_script(machine, script)
+        .await
+        .with_context(|| format!("run remote command on {}", machine.ip))?;
+    ensure!(
+        output.status.success(),
+        "remote command on {} failed: {}",
+        machine.ip,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+async fn prepare_remote_sandbox(machine: &Machine, sandbox: &SandboxPaths) -> Result<()> {
+    let dirs = [
+        &sandbox.root,
+        &sandbox.home,
+        &sandbox.work,
+        &sandbox.tmp,
+        &sandbox.cache,
+        &sandbox.xdg_config_home(),
+        &sandbox.xdg_data_home(),
+        &sandbox.xdg_state_home(),
+    ];
+    let mut script = String::from("set -e\n");
+    for dir in dirs {
+        script.push_str("mkdir -p ");
+        script.push_str(&shell_quote(&dir.to_string_lossy()));
+        script.push_str(" && chmod 700 ");
+        script.push_str(&shell_quote(&dir.to_string_lossy()));
+        script.push('\n');
+    }
+    run_remote_script(machine, &script).await
+}
+
+async fn write_remote_rendered_files(
+    machine: &Machine,
+    sandbox: &SandboxPaths,
+    files: &[crate::runner::template::RenderedFile],
+) -> Result<()> {
+    for file in files {
+        validate_safe_relative_path(&file.path)?;
+        let base = match file.base {
+            FileBase::Home => &sandbox.home,
+            FileBase::Workdir => &sandbox.work,
+        };
+        let target = base.join(&file.path);
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("remote sandbox file {} has no parent", target.display()))?;
+        let encoded = B64.encode(file.content.as_bytes());
+        let script = format!(
+            "set -e\nmkdir -p {parent}\nprintf %s {encoded} | base64 -d > {target}\nchmod 600 {target}\n",
+            parent = shell_quote(&parent.to_string_lossy()),
+            encoded = shell_quote(&encoded),
+            target = shell_quote(&target.to_string_lossy()),
+        );
+        run_remote_script(machine, &script).await?;
+    }
+    Ok(())
 }
 
 async fn prepare_sandbox(sandbox: &SandboxPaths) -> Result<()> {
@@ -1257,6 +1401,7 @@ mod tests {
             output_format: OutputFormat::PlainText,
             timeout: Duration::from_secs(5),
             cancel: None,
+            machine: None,
         }
     }
 
@@ -1468,6 +1613,7 @@ printf 'file='; cat ./validator-secret.txt
             output_format: OutputFormat::PlainText,
             timeout: Duration::from_secs(5),
             cancel: None,
+            machine: None,
         };
 
         let run = executor.run_scenario(request).await.unwrap();

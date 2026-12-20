@@ -1,9 +1,9 @@
 {% extends "web/layout.html" %}
-{% block title %}{% if is_new %}新建环境{% else %}编辑环境{% endif %}{% endblock %}
+{% block title %}{% if is_new %}添加 Router{% else %}编辑 Router{% endif %}{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1 class="page-title">{% if is_new %}新建环境{% else %}编辑环境 · {{ name }}{% endif %}</h1>
-  <span class="page-sub"><a href="/admin/environments">← 环境</a></span>
+  <h1 class="page-title">{% if is_new %}添加 Router{% else %}编辑 Router · {{ name }}{% endif %}</h1>
+  <span class="page-sub"><a href="/admin/providers">← 供应商与目标</a></span>
 </div>
 
 {% if !error.is_empty() %}
@@ -12,16 +12,22 @@
 
 <form method="post" action="{{ form_action }}" class="mt18">
   <div class="card">
-    <div class="section-label" style="margin-top:0;">基本 <span class="count">Identity</span></div>
+    <div class="section-label" style="margin-top:0;">Router 连接 <span class="count">Required</span></div>
+    <p class="small muted">正常使用只需要下面三项：Router 地址、管理员邮箱、管理员密码。密码只用于首次连接导入，不会保存；成功后会保存可旋转的 Router 同步会话，后续新增 Share 可免密码同步。</p>
+  </div>
+
+  <details class="card fold">
+    <summary class="small muted">高级：环境标识与推理权限（可留空自动派生）</summary>
+    <div class="mt14">
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="name">名称<span class="en">Name</span></label>
-        <input class="input" id="name" name="name" value="{{ name }}" placeholder="测试环境" required>
+        <input class="input" id="name" name="name" value="{{ name }}" placeholder="留空按 Router 域名派生">
       </div>
       <div class="field">
         <label class="field-label" for="slug">slug<span class="en">URL 标识</span></label>
-        <input class="input mono" id="slug" name="slug" value="{{ slug }}" pattern="[a-z0-9\-]{1,32}"{% if slug_locked %} disabled{% endif %} required>
-        {% if slug_locked %}<div class="field-hint">🔒 已公开，slug 锁定——它已经出现在别人的嵌入地址里。</div>{% else %}<div class="field-hint">小写字母、数字、连字符，最长 32。</div>{% endif %}
+        <input class="input mono" id="slug" name="slug" value="{{ slug }}" pattern="[a-z0-9\-]{1,32}"{% if slug_locked %} disabled{% endif %}>
+        {% if slug_locked %}<div class="field-hint">🔒 已公开，slug 锁定——它已经出现在别人的嵌入地址里。</div>{% else %}<div class="field-hint">留空按 Router 域名派生；小写字母、数字、连字符，最长 32。</div>{% endif %}
       </div>
       <div class="field">
         <label class="field-label" for="sort_order">排序<span class="en">Sort</span></label>
@@ -29,46 +35,63 @@
       </div>
     </div>
     <label class="check"><input type="checkbox" name="allow_inference" {% if allow_inference %}checked{% endif %}> 允许推理<span class="en" style="margin-left:4px;">生产环境关掉：只读版本和健康状态</span></label>
-  </div>
+    </div>
+  </details>
 
   <div class="card">
-    <div class="section-label" style="margin-top:0;">连接 <span class="count">Connection</span></div>
+    <div class="section-label" style="margin-top:0;">Router 自动导入 <span class="count">Auto-discovery</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="router_url">Router 地址<span class="en">管理接口域名</span></label>
         <input class="input mono" id="router_url" name="router_url" value="{{ router_url }}" placeholder="https://router.example.com">
       </div>
       <div class="field">
-        <label class="field-label" for="default_base_url">默认推理地址<span class="en">统一入口</span></label>
-        <input class="input mono" id="default_base_url" name="default_base_url" value="{{ default_base_url }}" placeholder="https://api.example.com">
-        <div class="field-hint">目标没填 Base URL 时用这里。</div>
-      </div>
-    </div>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="default_api_key">默认 Key<span class="en">share:invoke · 只写不回显</span></label>
-        <input class="input mono" id="default_api_key" name="default_api_key" type="password" value="" autocomplete="off"
-               placeholder="{% if has_key %}已设置 · 留空保持不变{% else %}未设置{% endif %}">
-        {% if has_key %}
-        <div class="field-hint">已保存{% if !key_tail.is_empty() %} <span class="mono">••••{{ key_tail }}</span>{% endif %}。输入新值替换，或勾选清除。</div>
-        <label class="check mt6"><input type="checkbox" name="default_api_key_clear"> 清除已保存的 Key</label>
-        {% endif %}
+        <label class="field-label" for="admin_email">管理员邮箱<span class="en">Router admin email</span></label>
+        <input class="input mono" id="admin_email" name="admin_email" value="{{ admin_email }}" placeholder="admin@example.com" autocomplete="off">
       </div>
       <div class="field">
-        <label class="field-label" for="read_token">只读 Token<span class="en">share:read · 只写不回显</span></label>
-        <input class="input mono" id="read_token" name="read_token" type="password" value="" autocomplete="off"
-               placeholder="{% if has_token %}已设置 · 留空保持不变{% else %}未设置{% endif %}">
-        {% if has_token %}
-        <div class="field-hint">已保存{% if !token_tail.is_empty() %} <span class="mono">••••{{ token_tail }}</span>{% endif %}。输入新值替换，或勾选清除。</div>
-        <label class="check mt6"><input type="checkbox" name="read_token_clear"> 清除已保存的 Token</label>
-        {% endif %}
+        <label class="field-label" for="admin_password">管理员密码<span class="en">只用于本次登录</span></label>
+        <input class="input mono" id="admin_password" name="admin_password" type="password" value="" autocomplete="off" placeholder="连接导入时输入">
+        <div class="field-hint">密码不保存。登录成功后取回长期用户 API Token，并保存可旋转的同步会话；后续点「免密码同步导入」即可发现新增 Share。</div>
       </div>
     </div>
-    <p class="small faint">「检查」按钮（读取版本和健康状态）在执行引擎接入后开放。</p>
+    <p class="small muted">点「保存并连接导入」后：注册本环境的 service 设备密钥，登录 Router，拉取 shares 与模型路由能力，并按 providerType 每类型导入一个 target。重复或手工冲突的 share 不会覆盖。</p>
+
+    <details class="mt10">
+      <summary class="small muted">高级：手工连接参数与已保存凭据</summary>
+      <div class="field-row mt10">
+        <div class="field">
+          <label class="field-label" for="default_base_url">默认推理地址<span class="en">统一入口</span></label>
+          <input class="input mono" id="default_base_url" name="default_base_url" value="{{ default_base_url }}" placeholder="https://api.example.com">
+          <div class="field-hint">目标没填 Base URL 时用这里；自动导入的 target 会填自己的 tunnelUrl。</div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="default_api_key">默认 Key<span class="en">share:invoke · 只写不回显</span></label>
+          <input class="input mono" id="default_api_key" name="default_api_key" type="password" value="" autocomplete="off"
+                 placeholder="{% if has_key %}已设置 · 留空保持不变{% else %}未设置{% endif %}">
+          {% if has_key %}
+          <div class="field-hint">已保存{% if !key_tail.is_empty() %} <span class="mono">••••{{ key_tail }}</span>{% endif %}。输入新值替换，或勾选清除。</div>
+          <label class="check mt6"><input type="checkbox" name="default_api_key_clear"> 清除已保存的 Key</label>
+          {% endif %}
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label class="field-label" for="read_token">只读 Token<span class="en">share:read · 只写不回显</span></label>
+          <input class="input mono" id="read_token" name="read_token" type="password" value="" autocomplete="off"
+                 placeholder="{% if has_token %}已设置 · 留空保持不变{% else %}未设置{% endif %}">
+          {% if has_token %}
+          <div class="field-hint">已保存{% if !token_tail.is_empty() %} <span class="mono">••••{{ token_tail }}</span>{% endif %}。输入新值替换，或勾选清除。</div>
+          <label class="check mt6"><input type="checkbox" name="read_token_clear"> 清除已保存的 Token</label>
+          {% endif %}
+        </div>
+      </div>
+    </details>
   </div>
 
-  <div class="card">
-    <div class="section-label" style="margin-top:0;">公开 <span class="count">Publishing</span></div>
+  <details class="card fold">
+    <summary class="small muted">高级：公开矩阵与标题（默认不公开）</summary>
+    <div class="mt14">
     <label class="check mb14"><input type="checkbox" name="public" {% if public %}checked{% endif %}> 公开此环境<span class="en" style="margin-left:4px;">允许匿名查看矩阵和嵌入</span></label>
     <div class="field-row">
       <div class="field">
@@ -80,7 +103,8 @@
         <input class="input" id="public_title_en" name="public_title_en" value="{{ public_title_en }}" placeholder="Test">
       </div>
     </div>
-  </div>
+    </div>
+  </details>
 
   <div class="card">
     <div class="field">
@@ -90,7 +114,9 @@
     </div>
     <div class="form-actions">
       <button type="submit" class="btn btn-primary-outline">保存</button>
-      <a class="btn btn-ghost" href="/admin/environments">取消</a>
+      <button type="submit" class="btn" name="connect_import" value="1">保存并连接导入</button>
+      {% if !is_new %}<button type="submit" class="btn" name="sync_import" value="1" title="使用已保存的可旋转 Router 同步会话，无需再次输入密码">免密码同步导入</button>{% endif %}
+      <a class="btn btn-ghost" href="/admin/providers">取消</a>
     </div>
   </div>
 </form>

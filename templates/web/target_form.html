@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">{% if is_new %}新建目标{% else %}编辑目标 · {{ provider_name }} × {{ env_name }}{% endif %}</h1>
-  <span class="page-sub"><a href="/admin/targets">← 目标</a></span>
+  <span class="page-sub"><a href="/admin/providers">← 供应商与目标</a></span>
 </div>
 
 {% if !error.is_empty() %}
@@ -96,7 +96,7 @@
     </div>
     <div class="form-actions">
       <button type="submit" class="btn btn-primary-outline">保存</button>
-      <a class="btn btn-ghost" href="/admin/targets">取消</a>
+      <a class="btn btn-ghost" href="/admin/providers">取消</a>
       <span class="small faint">「测试连接」在协议探测（M3）接入后开放。</span>
     </div>
   </div>

@@ -1,0 +1,72 @@
+{% extends "web/layout.html" %}
+{% block title %}Router 导入结果{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Router 导入结果 · {{ environment_name }}</h1>
+  <span class="page-sub"><a href="/admin/environments/{{ environment_id }}">← 编辑 Router</a></span>
+</div>
+
+<div class="card">
+  <div class="section-label" style="margin-top:0;">摘要 <span class="count">Summary</span></div>
+  <p class="mb14">
+    读取 share <strong>{{ report.shares_total }}</strong> 个；
+    导入卡片 <strong>{{ report.cards.len() }}</strong> 张
+    （新建 {{ report.cards_created }}，更新 {{ report.cards_updated }}）；
+    新建供应商 {{ report.providers_created }} 个，复用 {{ report.providers_reused }} 个；
+    刷新已选目标 {{ report.targets_refreshed }} 个；
+    跳过 {{ report.skipped.len() }} 个。
+    {% if report.cards_ghosted > 0 %}<span class="badge st-partial">{{ report.cards_ghosted }} 张已选卡片在 Router 消失</span>{% endif %}
+  </p>
+  <p class="small muted mb14">导入只加载卡片，不会自动启用任何 Share；到「供应商」页点击卡片来选择用哪个 Share 做测试。</p>
+  {% if !report.warnings.is_empty() %}
+  <div class="alert alert-warn">
+    {% for warning in report.warnings %}<div>{{ warning }}</div>{% endfor %}
+  </div>
+  {% endif %}
+  <div class="toolbar">
+    <a class="btn" href="/admin/providers">去选择 Share 卡片</a>
+    <a class="btn btn-ghost" href="/admin/matrix">返回矩阵</a>
+  </div>
+</div>
+
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>状态</th><th>Share</th><th>providerType</th><th>供应商</th><th>协议</th><th>模型</th></tr></thead>
+    <tbody>
+      {% for c in report.cards %}
+      <tr>
+        <td class="nowrap">
+          {% if c.is_selected %}<span class="badge st-pass">测试中</span>{% else %}<span class="badge st-muted">待选择</span>{% endif %}
+          {% if !c.is_online %}<span class="badge st-partial">离线</span>{% endif %}
+        </td>
+        <td><strong>{{ c.share_name }}</strong><div class="mono small muted">{{ c.share_id }}</div></td>
+        <td class="mono small">{{ c.provider_type }}</td>
+        <td class="small"><a href="/admin/providers?provider={{ c.provider_key }}">{{ c.provider_key }}</a></td>
+        <td class="small mono">{{ c.protocols.join(", ") }}</td>
+        <td class="mono small">{{ c.model }}</td>
+      </tr>
+      {% endfor %}
+      {% if report.cards.is_empty() %}
+      <tr><td colspan="6" class="faint">没有可导入的 share 卡片。</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{% if !report.skipped.is_empty() %}
+<div class="card table-wrap" style="padding:6px 0;">
+  <table class="table">
+    <thead><tr><th>跳过的 Share</th><th>providerType</th><th>原因</th></tr></thead>
+    <tbody>
+      {% for s in report.skipped %}
+      <tr>
+        <td><strong>{{ s.share_name }}</strong><div class="mono small muted">{{ s.share_id }}</div></td>
+        <td class="mono small">{% if s.provider_type.is_empty() %}<span class="faint">未知</span>{% else %}{{ s.provider_type }}{% endif %}</td>
+        <td class="small">{{ s.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

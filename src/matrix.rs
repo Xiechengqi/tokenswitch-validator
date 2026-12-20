@@ -1111,6 +1111,7 @@ mod tests {
             slug: "test".to_string(),
             name: "测试环境".to_string(),
             router_url: "https://router.test".to_string(),
+            admin_email: "".to_string(),
             default_base_url: "https://secret-base-host.example".to_string(),
             default_api_key: "target-secret-api-key".to_string(),
             read_token: "read-token".to_string(),

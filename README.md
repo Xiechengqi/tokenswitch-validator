@@ -8,8 +8,8 @@ Provider × Agent client compatibility validator for TokenSwitch.
 
 「这个 Agent CLI 用这个供应商的模型，到底能不能正常工作？」不是推测，是实测：
 
-1. 在隔离沙箱里启动真实的 CLI 二进制（claude-code、codex、opencode、pi、grok、codebuddy……）
-2. 让它经过旁路代理（tap）访问目标供应商的 Share 地址，发起真实推理请求
+1. 在执行机器上通过 SSH 启动真实的 CLI 二进制（claude-code、codex、opencode、pi、grok、codebuddy、freehand……），每次运行使用隔离沙箱 HOME/work/tmp
+2. 本地执行时可经过旁路代理（tap）访问目标供应商的 Share 地址；远程 SSH 执行当前直连目标地址，不使用本机 tap
 3. 跑三个场景：**基础对话**、**工具调用**、**多轮会话**，逐场景判定 pass/fail/error
 4. 全量 HTTP 交换落库（SSE 事件计数、终止事件、request-id、错误摘录），可与 Router 请求日志对账
 5. 结果汇入矩阵，公开发布为 JSON API 和可嵌入 README 的 SVG 徽章
@@ -79,19 +79,23 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 ## 核心概念
 
 ```
-环境 (Environment)          一套共享配置的命名空间（如 default）
-  ├── Agent CLI             claude-code / codex / opencode / pi / grok / codebuddy
-  ├── Provider              Devin / OpenCode Zen / WorkBuddy / ……
-  └── Target                Provider × 模型 × Share 地址 的组合
+Router 连接                 一套 Router 及其自动发现的 Share 资源
+  ├── Agent CLI             claude-code / codex / opencode / pi / grok / codebuddy / freehand
+  └── Provider + Target     供应商及其 Share 地址/协议/模型（同一页管理）
         └── 格子 (Cell)     Agent × Provider 的一个交叉点
-              └── 运行 (Run)  一次实测：逐场景执行、判定、留证
+              └── 运行 (Run)  一次实测：逐场景执行、判定、留证；操作审计在同一页查看
 ```
 
 ### 配置一个矩阵的步骤
 
-1. **环境**：在「环境」页新建一个环境（如 `default`），按需填 Router 地址和 read token（对账用），勾选「公开」后其矩阵才会出现在公开端点
-2. **Target**：在「Targets」添加供应商目标——填 Share 地址、API Key、模型名
-3. **触发**：在「矩阵」页逐格点 run，或等调度器自动跑
+1. **Router**：在「供应商」页点「添加 Router」，只需要填 Router 地址、管理员邮箱、管理员密码，点「保存并连接导入」。密码只用于本次登录；系统注册设备密钥、取回用户 API Token，并把账号下**所有可调用的 Share 全部导入为 Share 卡片**
+2. **选择 Share**：导入后「供应商」页按「供应商 logo + 名称」分页签，每个页签里是该供应商的全部 Share 卡片（在线状态、协议与模型、用量/并发/有效期）。**点击卡片上的「用于测试」选择用哪个 Share 做测试**——导入本身不再自动挑选；换选直接点另一张卡片，自定义 Key 和频率等手工调优会保留
+3. **Agents CLI（执行机器）**：在「Agents CLI」页只填执行机器 IP。机器需提前配置 root SSH 密钥免密；系统通过 SSH 扫描 `/data/<cli>/bin`，自动发现 CLI（含 Freehand）、接入远程二进制并启用对应矩阵行
+4. **触发**：在「矩阵」页把鼠标悬停到格子上点「启动」。默认没有任何自动执行；如需自动化，先打开矩阵顶部全局开关，再逐格打开「自动」
+
+「供应商」页同时展示 Router 连接、供应商 Share 卡片和当前选择：每个 Router 会显示管理员邮箱、设备 ID、免密码同步会话状态、卡片/目标数量、上次同步结果；点击「重新获取并更新」会使用可旋转 refresh session 拉取最新 Share 卡片——新 Share 出现为新卡片，消失的 Share 若仍被目标引用会标记「已消失」并阻止选择，已选目标的地址/协议/模型会静默跟随上游刷新。旧的「目标」入口会重定向到这里。「运行」页同时包含运行历史与审计日志，旧的「审计」入口会重定向到该页的审计区。
+
+高级手工 Target/Agent 模板仍保留在折叠区，正常 Router 导入 + 机器扫描流程不需要配置。
 
 ### 三个判定场景
 
@@ -103,14 +107,14 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 
 判定结论三态：**pass**（实测通过）、**fail**（跑通了但行为不对）、**error**（无法判定：CLI 崩溃、协议被拒、超时等）。fail 和 error 都是真实信息——矩阵存在的意义就是区分这三种。
 
-### 调度与自动化
+### 调度与执行控制
 
-调度器每分钟扫一遍（可在设置页调整）：
+**默认严格手工：服务启动后不会自动运行任何矩阵格子。** 自动执行需要两道显式开关同时成立：
 
-- `daily@HH:MM` 每日全量扫尾
-- 过期格子（结果太老）自动重测，同一格子 24h 冷却
-- CLI 版本变化自动重测（周期性探测二进制版本/哈希）
-- 每日 token 预算限额，超预算自动停止消耗
+1. 矩阵顶部的全局「自动调度」开关打开
+2. 该格子自己的「自动」开关打开（鼠标悬停格子可见）
+
+手工「启动」永远可用，不受自动调度开关影响。格子运行/排队时悬停可点「停止」：未开始的队列项直接移除，正在执行的 CLI 收到协作式取消。自动模式打开后，调度器仍保留原有的每日定时、过期复验、版本变化复验、24h 冷却、预算和磁盘护栏。
 
 ## 嵌入徽章
 
