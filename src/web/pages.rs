@@ -768,7 +768,10 @@ fn drawer_diagnostics(
 async fn review_router_logs(
     job: &crate::reconcile::ReconcileJob,
     base_host: &str,
-) -> anyhow::Result<(crate::reconcile::ReconcileVerdict, Vec<(String, u16)>)> {
+) -> anyhow::Result<(
+    crate::reconcile::ReconcileVerdict,
+    Vec<crate::reconcile::Confirmation>,
+)> {
     let router = reqwest::Url::parse(&job.router_url)?;
     anyhow::ensure!(
         router.scheme() == "https"
@@ -908,6 +911,11 @@ pub(crate) async fn cell_drawer(
                     }
                     _ => "Router 日志缺失、冲突或不完整，无法确认请求次数。".into(),
                 };
+                for hint in confirmed.iter().filter_map(|receipt| receipt.hint) {
+                    if !review_text.contains(hint) {
+                        review_text.push_str(hint);
+                    }
+                }
                 confirmations = confirmed;
             }
         }
@@ -926,8 +934,8 @@ pub(crate) async fn cell_drawer(
                     let id = error.request_id.as_ref()?;
                     confirmations
                         .iter()
-                        .find(|(key, _)| key == id)
-                        .map(|(_, status)| *status)
+                        .find(|receipt| &receipt.request_id == id)
+                        .map(|receipt| receipt.status)
                 });
                 let preview = crate::runner::orchestrator::preview_failure(error, confirmed);
                 if !detail.is_empty() {

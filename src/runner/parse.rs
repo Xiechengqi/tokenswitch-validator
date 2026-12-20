@@ -110,6 +110,21 @@ impl TerminalError {
                     result.http_status.get_or_insert(status);
                 }
             }
+            // Codex 0.169 omits the original JSON on an exhausted HTTP
+            // retry. Take the Router ID only from this exact terminal form.
+            if let Some(rest) = text.strip_prefix("exceeded retry limit, last status: ") {
+                if let Some(status) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|n| (400..=599).contains(n))
+                {
+                    result.http_status.get_or_insert(status);
+                    if let Some((_, id)) = rest.split_once(", request id: ") {
+                        result.request_id = result.request_id.or_else(|| token(&Value::from(id)));
+                    }
+                }
+            }
             if text.len() <= 65536 && text.starts_with('{') {
                 if let Ok(inner @ Value::Object(_)) = serde_json::from_str(text) {
                     nested.push(inner);
@@ -1614,6 +1629,22 @@ mod tests {
             parsed.errors,
             vec!["model response stream ended unexpectedly"]
         );
+    }
+
+    #[test]
+    fn codex_jsonl_retry_limit_keeps_terminal_http_status_and_request_id() {
+        let output = parse_codex_jsonl(concat!(
+            r#"{"type":"error","message":"Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests, request id: earlier)"}"#,
+            "\n",
+            r#"{"type":"turn.failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests, request id: 19274c08-test"}}"#,
+        ));
+        let failure = output.terminal_error.unwrap();
+        assert_eq!(failure.http_status, Some(429));
+        assert_eq!(failure.request_id.as_deref(), Some("19274c08-test"));
+        let unsafe_id = parse_codex_jsonl(
+            r#"{"type":"turn.failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests, request id: private content"}}"#,
+        );
+        assert!(unsafe_id.terminal_error.unwrap().request_id.is_none());
     }
 
     #[test]

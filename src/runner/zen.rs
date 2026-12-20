@@ -241,7 +241,9 @@ impl Profile {
                 &(top + "[model_providers.tokenswitch]"),
                 1,
             );
-            templates.files.push_str("requires_openai_auth = false\nsupports_websockets = false\nmodel_catalog_url = \"{{openai_base_url}}/models?");
+            // Bound a diagnostic run to the first stream attempt. Codex
+            // otherwise waits out even an hour-long Zen Retry-After.
+            templates.files.push_str("requires_openai_auth = false\nsupports_websockets = false\nstream_max_retries = 0\nmodel_catalog_url = \"{{openai_base_url}}/models?");
             templates.files.push_str(query);
             templates.files.push_str("\"\n");
         }
@@ -370,6 +372,10 @@ mod tests {
             }
             if app == "codex" {
                 let toml = &cmd.files[0].content;
+                assert!(
+                    toml.find("stream_max_retries = 0").unwrap()
+                        > toml.find("[model_providers.tokenswitch]").unwrap()
+                );
                 assert!(toml.contains("model_catalog_url = \"https://share.router.test/v1/models?app=codex&expectedShareId=share-id&expectedProviderId=app-provider\""));
                 assert!(
                     toml.find("web_search = \"disabled\"").unwrap()

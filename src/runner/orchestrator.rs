@@ -993,9 +993,20 @@ impl Orchestrator {
             crate::runner::executor::DEFAULT_TIMEOUT
         };
 
+        let mut zen_limited = false;
         for &scenario in scenarios {
             if cancellation.is_cancelled() {
                 out.push(ScenarioEvidence::cancelled_before_start(scenario));
+                continue;
+            }
+            if zen_limited {
+                out.push(ScenarioEvidence::not_started(
+                    scenario,
+                    StepStatus::Skipped,
+                    "skipped:zen_rate_limit",
+                    "前一场景已触发 Zen 限流，本轮不再发送生成请求。".into(),
+                    String::new(),
+                ));
                 continue;
             }
 
@@ -1015,7 +1026,10 @@ impl Orchestrator {
                 )
                 .await
             {
-                Ok(result) => out.push(result),
+                Ok(result) => {
+                    zen_limited = assembly.zen && result.reason_code == "rate_limited";
+                    out.push(result);
+                }
                 Err(error) => {
                     let text = error.to_string();
                     if execution_error.is_none() {
@@ -2809,6 +2823,39 @@ exit 0
             .join(report.run_id.to_string())
             .join("basic")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zen_rate_limit_stops_new_scenarios_without_counting_skips_as_requests() {
+        let fixture = Fixture::new("rate");
+        fixture
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE providers SET provider_type='opencode_zen' WHERE key='devin'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let report = fixture
+            .orchestrator()
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::Basic, Scenario::Tool, Scenario::MultiTurn],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.scenarios[0].reason_code, "rate_limited");
+        assert_eq!(report.scenarios.len(), 3);
+        for s in &report.scenarios[1..] {
+            assert_eq!(s.status, StepStatus::Skipped);
+            assert_eq!(s.reason_code, "skipped:zen_rate_limit");
+            assert_eq!(s.attempts, 0);
+        }
     }
 
     #[cfg(unix)]

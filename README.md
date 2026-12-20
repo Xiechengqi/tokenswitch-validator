@@ -109,6 +109,8 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 
 ### OpenCode Zen 的两种连接方式
 
+推荐连接的 Codex 沙箱使用 `stream_max_retries=0`，长 Retry-After 也能及时显示首个失败结果。原始模板继续保留 CLI 自身的重连行为。Zen 测试遇到限流时会跳过本轮其余场景。若 Codex 终态只报告 HTTP 状态和请求 ID，Validator 用同一 ID 的 Router 日志区分免费通道要求和本地冷却，管理端只显示固定的分类提示。
+
 1. 先更新 Client 和 Router，再启动新版 Validator。启动前备份数据库。迁移 0007 保留已有判定和自定义模板。重新同步测试环境的 Share，获取每个 App 的远端绑定。
 2. 在管理矩阵打开 OpenCode Zen 的 Codex 或 Claude Code 格子。默认执行原始配置，继续使用数据库中的模板。切到「推荐连接」后单独运行三个场景。两组分别显示最近结果和历史，调度及公开 JSON、SVG 只用原始配置。
 3. 推荐连接只识别未修改的内置模板。它从已导入的 HTTPS Share 查询带 `expectedShareId`、`expectedProviderId` 的当前目录，核对工具、推理档位、模型与目录时间。绑定变化、目录过期、缺少模型或模板被修改时显示预检原因，不改写模板或用户的全局配置。

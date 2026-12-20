@@ -120,8 +120,68 @@ struct LogEntry {
     agent_key: Option<String>,
     #[serde(alias = "status", alias = "status_code")]
     status_code: Option<u16>,
+    #[serde(
+        rename = "errorMessage",
+        alias = "error_message",
+        deserialize_with = "zen_429_hint"
+    )]
+    zen_hint: Option<ZenLimit>,
     #[serde(alias = "request_kind")]
     request_kind: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ZenLimit {
+    Gate,
+    Cooldown,
+}
+
+impl ZenLimit {
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Gate => {
+                "Zen 免费通道要求此类请求在 OpenCode 中使用（HTTP 429，free_lane_gate）。"
+            }
+            Self::Cooldown => {
+                "Zen 本地冷却中，本次未发送上游生成请求（HTTP 429，local_cooldown）。"
+            }
+        }
+    }
+}
+
+// Codex reports only an HTTP status and request ID after retries. Project
+// the authorized Router error to a fixed diagnostic, never store raw text.
+fn zen_429_hint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ZenLimit>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+    let message = text
+        .strip_prefix("[CC_RETRY_AFTER_SECONDS=")
+        .and_then(|s| s.split_once(']'))
+        .filter(|(n, _)| n.parse::<u64>().is_ok())
+        .map_or(text.as_str(), |(_, message)| message);
+    Ok(
+        if message.starts_with("OpenCode Zen upstream request_gate: HTTP 429;")
+            && message
+                .split("; ")
+                .any(|field| field == "category=free_lane_gate")
+        {
+            Some(ZenLimit::Gate)
+        } else if message
+            .starts_with("OpenCode Zen public lane is cooling down; category=local_cooldown;")
+        {
+            Some(ZenLimit::Cooldown)
+        } else {
+            None
+        },
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Confirmation {
+    pub request_id: String,
+    pub status: u16,
+    pub hint: Option<&'static str>,
 }
 
 fn eligible(entry: &LogEntry, job: &ReconcileJob) -> bool {
@@ -225,7 +285,7 @@ fn judge(entries: &[LogEntry], job: &ReconcileJob) -> ReconcileVerdict {
             }
             continue;
         }
-        let receipt = (at, entry.status_code);
+        let receipt = (at, entry.status_code, entry.zen_hint);
         if matches
             .insert(&entry.request_id, receipt)
             .is_some_and(|old| old != receipt)
@@ -239,7 +299,7 @@ fn judge(entries: &[LogEntry], job: &ReconcileJob) -> ReconcileVerdict {
         || job
             .windows
             .iter()
-            .any(|(from, to)| !matches.values().any(|(at, _)| (*from..=*to).contains(at)))
+            .any(|(from, to)| !matches.values().any(|(at, ..)| (*from..=*to).contains(at)))
     {
         return ReconcileVerdict::Pending;
     }
@@ -298,12 +358,20 @@ fn persist_verdict(
     conn: &Connection,
     job: &ReconcileJob,
     verdict: &ReconcileVerdict,
-    confirmations: &[(String, u16)],
+    confirmations: &[Confirmation],
     now: i64,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    for (id, status) in confirmations {
-        tx.execute("UPDATE scenario_results SET router_http_status=?1 WHERE cell_result_id=?2 AND terminal_request_id=?3", rusqlite::params![status, job.cell_result_id, id])?;
+    let mut detail = verdict.detail();
+    for receipt in confirmations {
+        let updated = tx.execute("UPDATE scenario_results SET router_http_status=?1 WHERE cell_result_id=?2 AND terminal_request_id=?3", rusqlite::params![receipt.status, job.cell_result_id, receipt.request_id])?;
+        if let Some(hint) = receipt
+            .hint
+            .filter(|hint| updated == 1 && !detail.contains(*hint))
+        {
+            detail.push_str(" · ");
+            detail.push_str(hint);
+        }
     }
     let retry_at = next_recheck_delay_secs(job, now / 1000).map(|seconds| now + seconds * 1000);
     tx.execute(
@@ -312,7 +380,7 @@ fn persist_verdict(
         rusqlite::params![
             job.cell_result_id,
             verdict.status(),
-            verdict.detail(),
+            detail,
             retry_at
                 .unwrap_or(now)
                 .min(job.finished_at + NOT_FOUND_AFTER_SECS * 1000)
@@ -380,7 +448,32 @@ mod tests {
             client_version: Some(version.into()),
             agent_key: Some(agent.into()),
             status_code: Some(200),
+            zen_hint: None,
             request_kind: "inference".into(),
+        }
+    }
+
+    #[test]
+    fn zen_gate_confirmation_exposes_only_the_class_and_rejects_conflicting_duplicates() {
+        let text = "[CC_RETRY_AFTER_SECONDS=4366]OpenCode Zen upstream request_gate: HTTP 429; request_id=private; category=free_lane_gate";
+        let log: LogEntry =
+            serde_json::from_value(serde_json::json!({"errorMessage":text})).unwrap();
+        assert!(log.zen_hint.unwrap().hint().contains("free_lane_gate"));
+        assert!(!format!("{log:?}").contains("private"));
+        let mut a = entry("pi", "1.7.0", "pi");
+        a.status_code = Some(429);
+        let mut b = entry("pi", "1.7.0", "pi");
+        b.status_code = Some(429);
+        b.zen_hint = log.zen_hint;
+        assert_eq!(judge(&[a, b], &job()), ReconcileVerdict::Pending);
+        for text in [
+            "HTTP 429",
+            "unrelated; category=free_lane_gate",
+            "OpenCode Zen upstream rate_limit: HTTP 429; category=free_usage_limit",
+        ] {
+            let log: LogEntry =
+                serde_json::from_value(serde_json::json!({"errorMessage":text})).unwrap();
+            assert!(log.zen_hint.is_none());
         }
     }
 
@@ -582,7 +675,14 @@ mod tests {
         job.add_anchor("terminal".into(), job.windows[0]);
         let (verdict, confirmed) = review_logs(&log_client().unwrap(), &job).await.unwrap();
         assert_eq!(verdict, ReconcileVerdict::Matched { request_count: 2 });
-        assert_eq!(confirmed, vec![("terminal".to_owned(), 400)]);
+        assert_eq!(
+            confirmed,
+            vec![Confirmation {
+                request_id: "terminal".into(),
+                status: 400,
+                hint: None
+            }]
+        );
         db.with(|conn| {
             let old: (String, Option<u16>) = conn.query_row(
                 "SELECT reconcile_detail,router_http_status FROM cell_results c JOIN scenario_results s ON c.id=s.cell_result_id WHERE c.id=1",
@@ -709,7 +809,7 @@ fn load_jobs(conn: &Connection, now: i64, historical: Option<i64>) -> Result<Vec
 pub(crate) async fn review_logs(
     client: &reqwest::Client,
     job: &ReconcileJob,
-) -> Result<(ReconcileVerdict, Vec<(String, u16)>)> {
+) -> Result<(ReconcileVerdict, Vec<Confirmation>)> {
     if job.windows.is_empty() {
         return Ok((judge(&[], job), Vec::new()));
     }
@@ -722,7 +822,11 @@ pub(crate) async fn review_logs(
             .filter(|e| eligible(e, job) && job.request_ids.contains_key(&e.request_id))
         {
             if let Some(status @ 400..=599) = e.status_code {
-                confirmations.push((e.request_id.clone(), status));
+                confirmations.push(Confirmation {
+                    request_id: e.request_id.clone(),
+                    status,
+                    hint: e.zen_hint.filter(|_| status == 429).map(ZenLimit::hint),
+                });
             }
         }
     }
