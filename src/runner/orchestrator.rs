@@ -7,10 +7,9 @@
 //!
 //! Scope notes matching the current M2 codebase:
 //!
-//! - HTTP evidence is read from agent stdout/stderr because the M3 tap does not
-//!   exist yet. `use_tap` is therefore accepted but does not change the base URL.
-//! - Router health/version probing and reconciliation are M3 concerns; the
-//!   corresponding snapshot fields are empty rather than invented here.
+//! - CLI terminal events determine the original verdict. An optional local
+//!   tap records transport evidence. Later Router confirmation can supplement
+//!   the administrator's read-only preview without rewriting that verdict.
 //! - Retries and daily invocation budgets belong to the scheduler/planner layer.
 //!   Every scenario execution is persisted with the exact number of attempts it
 //!   used (currently one for a started attempt, zero for one never started).
@@ -153,6 +152,7 @@ pub struct CellRunRequest {
     pub provider_id: i64,
     pub scenarios: Vec<Scenario>,
     pub trigger: Trigger,
+    pub recommended: bool,
 }
 
 impl CellRunRequest {
@@ -168,6 +168,7 @@ impl CellRunRequest {
             provider_id,
             scenarios,
             trigger: Trigger::Manual,
+            recommended: false,
         }
     }
 
@@ -340,15 +341,9 @@ impl Orchestrator {
         scenarios: Vec<Scenario>,
         cancellation: CancellationToken,
     ) -> Result<RunReport> {
-        self.run_cell_impl(
-            environment_id,
-            agent_id,
-            provider_id,
-            scenarios,
-            self.config.trigger,
-            cancellation,
-        )
-        .await
+        let job = CellRunRequest::new(environment_id, agent_id, provider_id, scenarios)
+            .with_trigger(self.config.trigger);
+        self.run_cell_impl(job, cancellation).await
     }
 
     /// Add a cell to the in-memory FIFO queue. This is intentionally only a
@@ -509,16 +504,7 @@ impl Orchestrator {
         let Some(job) = self.pop_queue()? else {
             return Ok(None);
         };
-        let result = self
-            .run_cell_impl(
-                job.environment_id,
-                job.agent_id,
-                job.provider_id,
-                job.scenarios.clone(),
-                job.trigger,
-                cancellation,
-            )
-            .await;
+        let result = self.run_cell_impl(job.clone(), cancellation).await;
         if let Err(error) = &result {
             if error.downcast_ref::<CellAlreadyRunning>().is_some() {
                 self.enqueue_job(job)?;
@@ -554,16 +540,7 @@ impl Orchestrator {
                     child.cancel();
                 })
             };
-            let result = self
-                .run_cell_impl(
-                    job.environment_id,
-                    job.agent_id,
-                    job.provider_id,
-                    job.scenarios.clone(),
-                    job.trigger,
-                    cell_token,
-                )
-                .await;
+            let result = self.run_cell_impl(job.clone(), cell_token).await;
             link.abort();
             if let Err(error) = &result {
                 if error.downcast_ref::<CellAlreadyRunning>().is_some() {
@@ -628,13 +605,17 @@ impl Orchestrator {
 
     async fn run_cell_impl(
         &self,
-        environment_id: i64,
-        agent_id: i64,
-        provider_id: i64,
-        scenarios: Vec<Scenario>,
-        trigger: Trigger,
+        job: CellRunRequest,
         cancellation: CancellationToken,
     ) -> Result<RunReport> {
+        let CellRunRequest {
+            environment_id,
+            agent_id,
+            provider_id,
+            scenarios,
+            trigger,
+            recommended,
+        } = job;
         let scenarios = dedupe_scenarios(scenarios);
         ensure!(!scenarios.is_empty(), "cannot run a cell with no scenarios");
 
@@ -676,7 +657,8 @@ impl Orchestrator {
             }
         }
 
-        let snapshot = CellSnapshot::from_assembly(&assembly, detected_version.as_ref());
+        let mut snapshot = CellSnapshot::from_assembly(&assembly, detected_version.as_ref());
+        snapshot.recommended = recommended;
         let initial = self
             .insert_initial_rows(&assembly, &snapshot, &scenarios, trigger)
             .await?;
@@ -784,6 +766,7 @@ impl Orchestrator {
                 agent,
                 machine,
                 provider_enabled: provider.enabled,
+                zen: provider.provider_type == "opencode_zen",
                 target,
                 settings,
                 availability,
@@ -840,7 +823,11 @@ impl Orchestrator {
         let environment_id = assembly.environment.id;
         let agent_id = assembly.agent.id;
         let provider_id = assembly.target.as_ref().map(|t| t.provider_id).unwrap_or(0);
-        let scope = format!("cell:{agent_id}:{provider_id}");
+        let scope = if snapshot.recommended {
+            format!("cell:{agent_id}:{provider_id} · Zen 推荐连接")
+        } else {
+            format!("cell:{agent_id}:{provider_id}")
+        };
         let scenario_csv = Scenario::list_to_csv(scenarios);
         let trigger = trigger.as_str().to_string();
         let snapshot = snapshot.clone();
@@ -871,8 +858,8 @@ impl Orchestrator {
                 "INSERT INTO cell_results (
                    run_id, environment_id, agent_id, provider_id, status, summary,
                    agent_version, binary_sha256, protocol, model, base_host, share_id,
-                   router_version, started_at, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,'',?12,?12)",
+                   router_version, started_at, created_at, cli_mode, judgement_version
+                 ) VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,'',?12,?12,?13,2)",
                 params![
                     run_id,
                     environment_id,
@@ -886,6 +873,7 @@ impl Orchestrator {
                     snapshot.base_host,
                     snapshot.share_id,
                     now,
+                    if snapshot.recommended { "recommended" } else { "default" },
                 ],
             )?;
             let cell_result_id = tx.last_insert_rowid();
@@ -913,6 +901,49 @@ impl Orchestrator {
         .await
     }
 
+    async fn configure_zen(
+        &self,
+        assembly: &CellAssembly,
+        snapshot: &CellSnapshot,
+        templates: &mut CommandTemplates,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        ensure!(assembly.zen, "推荐连接仅适用于 OpenCode Zen");
+        let app = crate::seed::zen_preset_app(&assembly.agent)
+            .context("当前模板与内置版本不同，已保留自定义设置，未运行推荐配置")?;
+        let env = assembly.environment.id;
+        let share = snapshot.share_id.clone();
+        let (provider, base) = self
+            .db_call(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT provider_id, base_url FROM zen_share_bindings
+                 WHERE environment_id=?1 AND share_id=?2 AND app=?3",
+                        params![env, share, app],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                Ok(row)
+            })
+            .await?
+            .context("未获取当前 App 的远端绑定，请同步支持分 App 绑定的 Router")?;
+        ensure!(
+            base.trim_end_matches('/') == snapshot.base_url.trim_end_matches('/'),
+            "当前目标与导入的 Share 地址不一致"
+        );
+        super::zen::Scope {
+            router: &assembly.environment.router_url,
+            base: &base,
+            share: &snapshot.share_id,
+            provider: &provider,
+            app,
+            model: &snapshot.model,
+            version: &snapshot.agent_version,
+        }
+        .configure(&snapshot.api_key, templates)
+        .await
+    }
+
     /// Attach a running tap. Must be called before the worker starts.
     pub fn set_tap(&mut self, tap: crate::runner::tap::Tap) {
         self.tap = Some(tap);
@@ -931,7 +962,23 @@ impl Orchestrator {
     ) -> Vec<ScenarioEvidence> {
         let mut out = Vec::with_capacity(scenarios.len());
         let mut secrets = collect_configured_secrets(assembly);
-        let templates = command_templates_from_agent(&assembly.agent);
+        let mut templates = command_templates_from_agent(&assembly.agent);
+        if snapshot.recommended {
+            if let Err(error) = self.configure_zen(assembly, snapshot, &mut templates).await {
+                let detail = redact_text(&error.to_string(), &secrets);
+                *execution_error = Some(detail.clone());
+                return scenarios
+                    .iter()
+                    .map(|&scenario| {
+                        ScenarioEvidence::error_before_start(
+                            scenario,
+                            "zen_preflight",
+                            detail.clone(),
+                        )
+                    })
+                    .collect();
+            }
+        }
         let base_context = TemplateContext {
             model: snapshot.model.clone(),
             base_url: snapshot.base_url.clone(),
@@ -1051,19 +1098,20 @@ impl Orchestrator {
         context.prompt = spec.first_prompt.clone();
         let mut tap_token = None;
         if assembly.machine.is_none() && assembly.agent.use_tap {
-          if let Some(tap) = &self.tap {
-            let token = tap
-                .register(crate::runner::tap::TapTarget {
-                    base_url: base_context.base_url.clone(),
-                    protocol: snapshot.protocol.clone(),
-                    scenario_result_id,
-                    turn: 1,
-                    secrets: secrets.clone(),
-                })
-                .await;
-            context.base_url = format!("http://127.0.0.1:{}/{}", tap.port(), token);
-            tap_token = Some((tap.clone(), token));
-          }
+            if let Some(tap) = &self.tap {
+                let token = tap
+                    .register(crate::runner::tap::TapTarget {
+                        base_url: base_context.base_url.clone(),
+                        protocol: snapshot.protocol.clone(),
+                        scenario_result_id,
+                        turn: 1,
+                        secrets: secrets.clone(),
+                    })
+                    .await;
+                context.base_url = format!("http://127.0.0.1:{}/{}", tap.port(), token);
+                secrets.push(token.clone());
+                tap_token = Some((tap.clone(), token));
+            }
         }
         let request = ScenarioRunRequest {
             run_id,
@@ -1077,14 +1125,11 @@ impl Orchestrator {
             cancel: Some(cancellation.receiver()),
             machine: assembly.machine.clone(),
         };
-        let run = self
-            .executor
-            .run_scenario(request)
-            .await
-            .context("execute scenario process")?;
+        let run = self.executor.run_scenario(request).await;
         if let Some((tap, token)) = &tap_token {
             tap.unregister(token).await;
         }
+        let run = run.context("execute scenario process")?;
 
         let mut artifact_paths = std::collections::HashMap::new();
         for outcome in scenario_outcomes(&run) {
@@ -1234,7 +1279,9 @@ impl Orchestrator {
                        status = ?3, reason_code = ?4, detail = ?5, attempts = ?6,
                        exit_code = ?7, duration_ms = ?8, command = ?9, expected = ?10,
                        assistant_text = ?11, tool_calls = ?12, stdout_excerpt = ?13,
-                       stderr_excerpt = ?14, artifact_path = ?15
+                       stderr_excerpt = ?14, artifact_path = ?15, process_count = ?16,
+                       warning_count = ?17, terminal_request_id = ?18, finished_at = ?19,
+                       metadata_warning_count = ?20
                      WHERE cell_result_id = ?1 AND scenario = ?2",
                     params![
                         cell_result_id,
@@ -1252,6 +1299,11 @@ impl Orchestrator {
                         item.stdout_excerpt,
                         item.stderr_excerpt,
                         item.artifact_path,
+                        item.process_count,
+                        item.warning_count,
+                        item.terminal_request_id,
+                        item.finished_at,
+                        item.metadata_warning_count,
                     ],
                 )?;
                 if updated == 0 {
@@ -1354,6 +1406,7 @@ struct CellAssembly {
     agent: Agent,
     machine: Option<Machine>,
     provider_enabled: bool,
+    zen: bool,
     target: Option<Target>,
     settings: Settings,
     availability: CellAvailability,
@@ -1384,6 +1437,7 @@ fn validate_assembly(assembly: &CellAssembly, respect_paused: bool) -> Result<()
 
 #[derive(Clone)]
 struct CellSnapshot {
+    recommended: bool,
     provider_id: i64,
     base_url: String,
     api_key: String,
@@ -1409,6 +1463,7 @@ impl CellSnapshot {
         let api_key = target.effective_api_key(&assembly.environment);
         let model = target.model_for(assembly.agent.protocol).trim().to_string();
         Self {
+            recommended: false,
             provider_id: target.provider_id,
             base_host: base_host(&base_url),
             base_url,
@@ -1652,6 +1707,24 @@ fn judge_scenario_run(scenario: Scenario, run: &ScenarioRun, expected: &str) -> 
                     "cancelled before the continuation turn started",
                 );
             }
+            Turn2Disposition::SkippedFirstTurnFailed => {
+                let mut judgement = judge_outcome(scenario, &run.turn1, expected);
+                // The first prompt contains the code word. It can never
+                // prove resume succeeded, even when echoed before a timeout.
+                if judgement.status == StepStatus::Pass {
+                    judgement = Judgement::new(
+                        StepStatus::Error,
+                        if run.turn1.timed_out {
+                            "timeout"
+                        } else {
+                            "agent_error"
+                        },
+                        "first turn did not finish",
+                    );
+                }
+                judgement.detail = format!("turn 1 failed, turn 2 skipped. {}", judgement.detail);
+                return judgement;
+            }
             Turn2Disposition::Ran | Turn2Disposition::NotRequested => {}
         }
     }
@@ -1683,6 +1756,9 @@ fn judge_outcome(scenario: Scenario, outcome: &RunOutcome, expected: &str) -> Ju
         return Judgement::new(StepStatus::Cancelled, "cancelled", "cancelled");
     }
 
+    if let Some(failure) = &outcome.parsed.terminal_error {
+        return judge_terminal_error(failure);
+    }
     let answer = outcome.parsed.final_answer();
     let answer_matches = match scenario {
         Scenario::Basic => answer_contains_digits(&answer, expected),
@@ -1702,9 +1778,15 @@ fn judge_outcome(scenario: Scenario, outcome: &RunOutcome, expected: &str) -> Ju
         };
     }
 
-    let stdout = outcome.stdout_text();
+    // Ignore successful tool output, echoed prompts and transient errors
+    // from a completed turn when looking for fallback HTTP diagnostics.
     let stderr = outcome.stderr_text();
-    if let Some((reason, detail)) = classify_http_evidence(&stdout, &stderr) {
+    let evidence = if outcome.parsed.has_terminal_event {
+        String::new()
+    } else {
+        fallback_diagnostics(&outcome.stdout_text())
+    };
+    if let Some((reason, detail)) = classify_http_evidence(&evidence, &stderr) {
         let status = if reason.starts_with("http_") {
             StepStatus::Fail
         } else {
@@ -1743,6 +1825,68 @@ fn judge_outcome(scenario: Scenario, outcome: &RunOutcome, expected: &str) -> Ju
     Judgement::new(StepStatus::Error, "agent_error", detail)
 }
 
+/// Admin-only, read-only reinterpretation of an already redacted excerpt.
+/// Missing terminal events never justify reclassifying a historical run.
+#[cfg(test)]
+pub(crate) fn preview_terminal(
+    format: &str,
+    stdout: &str,
+    confirmed: Option<u16>,
+) -> Option<String> {
+    let error = super::parse::parse_output(format, stdout).terminal_error?;
+    Some(preview_failure(error, confirmed))
+}
+
+pub(crate) fn preview_failure(
+    mut error: super::parse::TerminalError,
+    confirmed: Option<u16>,
+) -> String {
+    if error.http_status.is_none() {
+        error.http_status = confirmed;
+    }
+    let result = judge_terminal_error(&error);
+    format!(
+        "{} · {} · {}",
+        result.status.label(),
+        result.reason_code,
+        truncate_chars(&redact_text::<&str>(&result.detail, &[]), 500)
+    )
+}
+
+fn judge_terminal_error(error: &super::parse::TerminalError) -> Judgement {
+    let status = error.http_status.map(|n| format!("HTTP {n}"));
+    let reason = classify_http_evidence(status.as_deref().unwrap_or(&error.message), "")
+        .map(|(code, _)| code)
+        .unwrap_or_else(|| "agent_error".into());
+    let mut details = Vec::new();
+    if let Some(id) = &error.request_id {
+        details.push(format!("request_id={id}"));
+    }
+    if let Some(code) = &error.code {
+        details.push(code.clone());
+    }
+    if let Some(param) = &error.param {
+        details.push(format!("param={param}"));
+    }
+    if let Some(retryable) = error.retryable {
+        details.push(format!("retryable={retryable}"));
+    }
+    let message = if details.is_empty() {
+        error.message.clone()
+    } else {
+        format!("{} ({})", error.message, details.join(", "))
+    };
+    Judgement::new(
+        if reason.starts_with("http_") {
+            StepStatus::Fail
+        } else {
+            StepStatus::Error
+        },
+        &reason,
+        message,
+    )
+}
+
 /// Rate-limit detector for agent stdout/stderr. This is the orchestrator-local
 /// fallback used until tap supplies authoritative HTTP evidence in M3.
 pub fn detect_rate_limit(text: &str) -> bool {
@@ -1755,6 +1899,24 @@ pub fn detect_rate_limit(text: &str) -> bool {
         || lower.contains("too many requests")
 }
 
+fn fallback_diagnostics(stdout: &str) -> String {
+    stdout
+        .lines()
+        .filter(
+            |line| match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(value) if value.is_object() => {
+                    matches!(
+                        value["type"].as_str(),
+                        Some("error" | "api_error" | "response.failed")
+                    ) || (value.get("type").is_none() && value.get("error").is_some())
+                }
+                _ => true,
+            },
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn classify_http_evidence(stdout: &str, stderr: &str) -> Option<(String, String)> {
     let mut combined = String::with_capacity(stdout.len() + stderr.len() + 1);
     combined.push_str(stdout);
@@ -1762,7 +1924,12 @@ fn classify_http_evidence(stdout: &str, stderr: &str) -> Option<(String, String)
     combined.push_str(stderr);
     let statuses = detect_http_statuses(&combined);
     if statuses.is_empty() {
-        return None;
+        return detect_rate_limit(&combined).then(|| {
+            (
+                "rate_limited".to_owned(),
+                "Agent reported a rate limit".to_owned(),
+            )
+        });
     }
 
     let evidence = |code: u16| format!("HTTP {code} observed in agent output (no tap evidence)");
@@ -1780,7 +1947,15 @@ fn classify_http_evidence(stdout: &str, stderr: &str) -> Option<(String, String)
     if statuses.contains(&408) {
         return Some(("timeout".to_string(), evidence(408)));
     }
-    if statuses.contains(&429) || detect_rate_limit(&combined) {
+    if statuses.contains(&429) {
+        if combined.contains("OpenCode Zen upstream request_gate")
+            && combined.contains("category=free_lane_gate")
+        {
+            return Some((
+                "rate_limited".to_string(),
+                "OpenCode Zen 免费通道拒绝本次请求（HTTP 429，free_lane_gate）。请遵守上游使用条件和重试时间。".into(),
+            ));
+        }
         return Some(("rate_limited".to_string(), evidence(429)));
     }
     if let Some(code) = statuses
@@ -1814,10 +1989,7 @@ fn detect_http_statuses(text: &str) -> Vec<u16> {
 
     // Textual fallback for common CLI renderings: "HTTP 429", "status: 429",
     // "statusCode=429", and JSON snippets that were not complete JSON lines.
-    let regex = regex::Regex::new(
-        r#"(?ix)\bhttp(?:/\d(?:\.\d)?)?\s+([1-5][0-9]{2})\b|\b(?:status|status[_-]?code|statuscode|code)\b[\"']?\s*[:=]\s*[\"']?([1-5][0-9]{2})[\"']?"#,
-    )
-    .expect("HTTP status regex compiles");
+    let regex = regex::Regex::new(r#"(?ix)\b(?:http(?:/\d(?:\.\d)?)?|api\s+error:)\s+([1-5][0-9]{2})\b|\b(?:status|status[_-]?code|statuscode|code)\b[\"']?\s*[:=]\s*[\"']?([1-5][0-9]{2})[\"']?"#).expect("HTTP status regex compiles");
     for captures in regex.captures_iter(text) {
         for index in 1..=2 {
             if let Some(matched) = captures.get(index) {
@@ -1859,7 +2031,13 @@ fn collect_json_status_codes(value: &serde_json::Value, out: &mut Vec<u16>, dept
                 let normalized = key.to_ascii_lowercase();
                 if matches!(
                     normalized.as_str(),
-                    "status" | "statuscode" | "status_code" | "code" | "http_status" | "httpstatus"
+                    "status"
+                        | "statuscode"
+                        | "status_code"
+                        | "code"
+                        | "http_status"
+                        | "httpstatus"
+                        | "api_error_status"
                 ) {
                     let code = value
                         .as_u64()
@@ -1894,6 +2072,11 @@ struct ScenarioEvidence {
     reason_code: String,
     detail: String,
     attempts: i64,
+    process_count: i64,
+    warning_count: i64,
+    metadata_warning_count: i64,
+    terminal_request_id: String,
+    finished_at: i64,
     exit_code: Option<i32>,
     duration_ms: Option<i64>,
     command: String,
@@ -1963,6 +2146,11 @@ impl ScenarioEvidence {
             reason_code: reason_code.to_string(),
             detail,
             attempts: 0,
+            process_count: 0,
+            warning_count: 0,
+            metadata_warning_count: 0,
+            terminal_request_id: String::new(),
+            finished_at: util::now_millis(),
             exit_code: None,
             duration_ms: None,
             command: String::new(),
@@ -2005,6 +2193,30 @@ impl ScenarioEvidence {
             reason_code: judgement.reason_code,
             detail,
             attempts: 1,
+            process_count: scenario_outcomes(run)
+                .into_iter()
+                .filter(|o| o.spawn_error.is_none())
+                .count() as i64,
+            warning_count: scenario_outcomes(run)
+                .into_iter()
+                .map(|o| o.parsed.warnings.len() as i64)
+                .sum(),
+            metadata_warning_count: scenario_outcomes(run)
+                .into_iter()
+                .flat_map(|o| &o.parsed.warnings)
+                .filter(|message| {
+                    message.starts_with("Model metadata") && message.contains("not found")
+                })
+                .count() as i64,
+            terminal_request_id: outcome
+                .parsed
+                .terminal_error
+                .as_ref()
+                .and_then(|e| e.request_id.as_deref())
+                .filter(|id| redact_text(id, secrets) == *id)
+                .unwrap_or_default()
+                .to_owned(),
+            finished_at: util::now_millis(),
             exit_code: outcome.exit_code,
             duration_ms: Some(run.duration_ms.min(i64::MAX as u64) as i64),
             command,
@@ -2233,6 +2445,12 @@ if [ "$FAKE_MODE" = "sleep" ]; then
   exit 0
 fi
 
+if [ "$FAKE_MODE" = "terminal" ]; then
+  printf '%s\n' '{"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"API Error: 400"}]}}'
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"api_error_status":400,"result":"API Error: 400 Claude adaptive thinking"}'
+  exit 1
+fi
+
 if [ "$FAKE_MODE" = "rate" ]; then
   printf '%s\n' '{"type":"error","error":{"message":"Rate limit exceeded","statusCode":429}}'
   printf '%s\n' 'HTTP 429 too many requests' >&2
@@ -2431,6 +2649,139 @@ exit 0
                 fixture.data_dir.join(&row.artifact_path).is_file(),
                 "artifact path {} does not exist",
                 row.artifact_path
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_400_stops_before_resume_and_modes_do_not_merge() {
+        let fixture = Fixture::new("terminal");
+        let runner = fixture.orchestrator();
+        let report = runner
+            .run_cell(
+                fixture.environment_id,
+                fixture.agent_id,
+                fixture.provider_id,
+                vec![Scenario::MultiTurn],
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.scenarios[0].reason_code, "http_400");
+        assert_eq!(report.scenarios[0].status, StepStatus::Fail);
+        let mut job = CellRunRequest::new(
+            fixture.environment_id,
+            fixture.agent_id,
+            fixture.provider_id,
+            vec![Scenario::Basic],
+        );
+        job.recommended = true;
+        runner.enqueue_job(job).unwrap();
+        let unavailable = runner.run_next().await.unwrap().unwrap();
+        assert_eq!(unavailable.scenarios[0].reason_code, "zen_preflight");
+        fixture
+            .db
+            .with(|conn| {
+                let primary = &store::latest_cell_results(conn, fixture.environment_id)?[0];
+                assert_eq!(primary.run_id, report.run_id);
+                let second = store::cell_result_in_mode(
+                    conn,
+                    fixture.environment_id,
+                    fixture.agent_id,
+                    fixture.provider_id,
+                    "recommended",
+                    None,
+                )?
+                .unwrap();
+                assert_eq!(second.run_id, unavailable.run_id);
+                let (count, detail): (i64, String) = conn.query_row(
+                    "SELECT process_count,detail FROM scenario_results WHERE cell_result_id=?1",
+                    [primary.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(count, 1);
+                assert!(detail.contains("turn 2 skipped") && detail.contains("adaptive thinking"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn fallback_status_never_comes_from_a_tool_result_or_user_prompt() {
+        let stdout = r#"{"type":"user","content":"API Error: 400"}
+{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"HTTP 429"}}
+{"type":"assistant","message":{"content":"HTTP 401"}}"#;
+        assert!(classify_http_evidence(&fallback_diagnostics(stdout), "").is_none());
+        let diag = fallback_diagnostics(r#"{"type":"error","error":{"statusCode":503}}"#);
+        assert_eq!(
+            classify_http_evidence(&diag, "").unwrap().0,
+            "upstream_unavailable"
+        );
+    }
+
+    #[test]
+    fn cli_preview_prefers_nested_failure_and_requires_http_evidence() {
+        let wrapped = r#"{"type":"turn.failed","error":{"message":"unexpected status 502 Bad Gateway: upstream body"}}"#;
+        assert!(preview_terminal("codex_jsonl", wrapped, None)
+            .unwrap()
+            .contains("upstream_unavailable"));
+        let gate = classify_http_evidence(
+            "OpenCode Zen upstream request_gate: HTTP 429; category=free_lane_gate",
+            "",
+        )
+        .unwrap();
+        assert_eq!(gate.0, "rate_limited");
+        assert!(gate.1.contains("free_lane_gate"));
+        let mut failure = serde_json::json!({"error":{"message":"hosted web_search","code":"tokenswitch_invalid_request","param":"tools","details":{"retryable":false}}});
+        failure["padding"] = serde_json::json!("x".repeat(800));
+        failure["request_id"] = serde_json::json!("test-40");
+        let warning = r#"{"type":"item.completed","item":{"type":"error","message":"Model metadata not found"}}"#;
+        let stdout = format!(
+            "{warning}\n{}",
+            serde_json::json!({"type":"turn.failed","error":{"message":failure.to_string()}})
+        );
+        let parsed = super::super::parse::parse_codex_jsonl(&stdout);
+        assert_eq!(parsed.first_error(), Some("hosted web_search"));
+        assert_eq!(parsed.warnings.len(), 1);
+        let err = parsed.terminal_error.unwrap();
+        assert_eq!(err.request_id.as_deref(), Some("test-40"));
+        assert_eq!(err.retryable, Some(false));
+        assert_eq!(err.param.as_deref(), Some("tools"));
+        assert_eq!(err.code.as_deref(), Some("tokenswitch_invalid_request"));
+        assert!(preview_terminal("codex_jsonl", &stdout, None)
+            .unwrap()
+            .contains("agent_error"));
+        assert!(preview_terminal("codex_jsonl", &stdout, Some(400))
+            .unwrap()
+            .contains("http_400"));
+        let failure = r#"{"type":"result","is_error":true,"result":"API Error: 400 invalid rate limit setting"}"#;
+        assert!(preview_terminal("claude_stream_json", failure, None)
+            .unwrap()
+            .contains("http_400"));
+        let ok = format!(
+            "{warning}\n{}\n{}\n{}",
+            r#"{"type":"error","message":"HTTP 503 reconnecting"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"success"}}"#,
+            r#"{"type":"turn.completed"}"#
+        );
+        assert_eq!(
+            super::super::parse::parse_codex_jsonl(&ok).final_answer(),
+            "success"
+        );
+        assert!(preview_terminal("codex_jsonl", &ok, Some(503)).is_none());
+        for (status, reason) in [
+            (400, "http_400"),
+            (401, "auth"),
+            (402, "billing"),
+            (408, "timeout"),
+            (429, "rate_limited"),
+            (503, "upstream_unavailable"),
+        ] {
+            let json = serde_json::json!({"type":"result","is_error":true,"subtype":"success","result":format!("API Error: {status} rejected")});
+            assert!(
+                preview_terminal("claude_stream_json", &json.to_string(), None)
+                    .unwrap()
+                    .contains(reason)
             );
         }
     }

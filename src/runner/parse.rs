@@ -32,6 +32,102 @@ impl TokenUsage {
     }
 }
 
+/// Only populated from the terminal event. Never inspect tool output, prompts
+/// or assistant prose for these fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalError {
+    pub message: String,
+    pub request_id: Option<String>,
+    pub code: Option<String>,
+    pub param: Option<String>,
+    pub retryable: Option<bool>,
+    pub http_status: Option<u16>,
+}
+
+impl TerminalError {
+    fn extract(event: &Value, fallback: &str) -> Self {
+        fn token(value: &Value) -> Option<String> {
+            let s = value.as_str()?;
+            (!s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-[]".contains(&b)))
+            .then(|| s.to_owned())
+        }
+        let mut result = Self::default();
+        let mut node = event;
+        let mut nested = Vec::new();
+        for _ in 0..6 {
+            result.request_id = result
+                .request_id
+                .or_else(|| token(&node["request_id"]))
+                .or_else(|| token(&node["requestId"]));
+            result.code = result.code.or_else(|| token(&node["code"]));
+            result.param = result.param.or_else(|| token(&node["param"]));
+            result.retryable = result
+                .retryable
+                .or_else(|| node.pointer("/details/retryable").and_then(Value::as_bool));
+            result.http_status = result.http_status.or_else(|| {
+                [
+                    "api_error_status",
+                    "status_code",
+                    "statusCode",
+                    "http_status",
+                    "status",
+                ]
+                .iter()
+                .find_map(|key| {
+                    let n = node[*key]
+                        .as_u64()
+                        .or_else(|| node[*key].as_str()?.parse().ok())?;
+                    (400..=599).contains(&n).then_some(n as u16)
+                })
+            });
+            let Some(value) = node
+                .get("error")
+                .filter(|v| v.is_object() || v.is_string())
+                .or_else(|| node.get("message"))
+                .or_else(|| node.get("result"))
+            else {
+                break;
+            };
+            if value.is_object() {
+                node = value;
+                continue;
+            }
+            let Some(text) = value.as_str().map(str::trim) else {
+                break;
+            };
+            // Codex also emits a plain HTTP wrapper around the response
+            // body. Only trust a leading status in a terminal event.
+            if let Some(rest) = text.strip_prefix("unexpected status ") {
+                if let Some(status) = rest
+                    .split([' ', ':'])
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|s| (400..=599).contains(s))
+                {
+                    result.http_status.get_or_insert(status);
+                }
+            }
+            if text.len() <= 65536 && text.starts_with('{') {
+                if let Ok(inner @ Value::Object(_)) = serde_json::from_str(text) {
+                    nested.push(inner);
+                    node = nested.last().unwrap();
+                    continue;
+                }
+            }
+            result.message = clean_error_message(text).unwrap_or_default();
+            break;
+        }
+        if result.message.is_empty() {
+            result.message =
+                error_message_from_value(event, 6).unwrap_or_else(|| fallback.to_owned());
+        }
+        result
+    }
+}
+
 /// Normalized view of one agent invocation's stdout.
 ///
 /// `assistant_text` is the concatenation of `assistant_messages`, separated by
@@ -54,6 +150,9 @@ pub struct ParsedOutput {
     /// Errors reported by the agent stream itself. Multiple entries are kept
     /// because some formats can emit transient errors before a successful end.
     pub errors: Vec<String>,
+    /// Advisory items can precede either a successful turn or an API failure.
+    pub warnings: Vec<String>,
+    pub terminal_error: Option<TerminalError>,
     /// Final or latest token usage observed in the stream.
     pub usage: Option<TokenUsage>,
     /// Whether a result/terminal event was observed. Plain text has no such
@@ -76,11 +175,17 @@ pub struct ParsedOutput {
 impl ParsedOutput {
     /// Whitespace-normalized assistant answer used by scenario matching.
     pub fn final_answer(&self) -> String {
+        if self.terminal_error.is_some() {
+            return String::new();
+        }
         extract_final_answer(&self.assistant_text)
     }
 
     pub fn first_error(&self) -> Option<&str> {
-        self.errors.first().map(String::as_str)
+        self.terminal_error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .or_else(|| self.errors.last().map(String::as_str))
     }
 
     pub fn has_error(&self) -> bool {
@@ -155,6 +260,11 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedOutput {
                 }
             }
             "assistant" => {
+                if obj.get("error").is_some_and(meaningful_error_value)
+                    || obj.get("is_error") == Some(&Value::Bool(true))
+                {
+                    continue;
+                }
                 if let Some(message) = obj.get("message") {
                     if let Some(usage) = find_usage(message, 5) {
                         // Per-message usage is only a fallback; a final result
@@ -192,11 +302,21 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedOutput {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or_else(|| subtype.contains("error"));
-                if is_error {
-                    let message = error_message_from_value(event, 6)
-                        .or_else(|| non_empty_string(subtype))
-                        .unwrap_or_else(|| "agent reported an error".to_string());
-                    push_error(&mut out.errors, message);
+                if is_error
+                    || numeric_field(obj, &["api_error_status"])
+                        .is_some_and(|s| (400..600).contains(&s))
+                {
+                    let failure = TerminalError::extract(
+                        event,
+                        if subtype.starts_with("error") {
+                            subtype
+                        } else {
+                            "agent reported an error"
+                        },
+                    );
+                    push_error(&mut out.errors, &failure.message);
+                    out.terminal_error = Some(failure);
+                    result_text = None;
                 } else if let Some(result) = get_str(obj, "result") {
                     result_text = non_empty_string(result);
                 }
@@ -274,7 +394,7 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedOutput {
 
                 if item_type == "error" {
                     if let Some(message) = error_message_from_map(item, 5) {
-                        push_error(&mut out.errors, message);
+                        push_error(&mut out.warnings, message);
                     }
                 }
             }
@@ -286,11 +406,9 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedOutput {
             }
             "turn.failed" => {
                 out.has_terminal_event = true;
-                if let Some(message) = error_message_from_value(event, 6) {
-                    push_error(&mut out.errors, message);
-                } else {
-                    push_error(&mut out.errors, "codex turn failed");
-                }
+                let failure = TerminalError::extract(event, "codex turn failed");
+                push_error(&mut out.errors, &failure.message);
+                out.terminal_error = Some(failure);
             }
             "error" => {
                 // Codex can emit transient reconnect notices as type=error;

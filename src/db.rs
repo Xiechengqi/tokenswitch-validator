@@ -9,13 +9,14 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_environment_admin_email.sql"),
     include_str!("../migrations/0003_machines_cell_controls.sql"),
     include_str!("../migrations/0004_freehand_agent.sql"),
     include_str!("../migrations/0005_provider_display_names.sql"),
     include_str!("../migrations/0006_share_cards.sql"),
+    include_str!("../migrations/0007_zen_cli.sql"),
 ];
 
 impl Db {
@@ -53,9 +54,12 @@ impl Db {
         for (i, sql) in MIGRATIONS.iter().enumerate() {
             let target = (i + 1) as i64;
             if version < target {
-                conn.execute_batch(sql)
+                // Apply multi-statement upgrades and their version atomically.
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(sql)
                     .with_context(|| format!("migration {}", target))?;
-                conn.pragma_update(None, "user_version", target)?;
+                tx.pragma_update(None, "user_version", target)?;
+                tx.commit()?;
             }
         }
         Ok(())
@@ -92,7 +96,7 @@ mod tests {
         let db = Db::open_memory().unwrap();
         db.with(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(v, 6);
+            assert_eq!(v, 7);
             c.query_row("SELECT COUNT(*) FROM environments", [], |r| {
                 r.get::<_, i64>(0)
             })?;
@@ -116,7 +120,7 @@ mod tests {
         let db2 = Db::open_memory().unwrap();
         db2.with(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            assert_eq!(v, 6);
+            assert_eq!(v, 7);
             Ok(())
         })
         .unwrap();
@@ -150,7 +154,7 @@ mod tests {
             assert_eq!(row.1, "generic_json");
             assert_eq!(row.2, 0);
             let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            assert_eq!(version, 6);
+            assert_eq!(version, 7);
             Ok(())
         })
         .unwrap();

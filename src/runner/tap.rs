@@ -134,12 +134,14 @@ impl Tap {
 
     /// Drop one registration after its scenario finishes.
     pub async fn unregister(&self, token: &str) {
-        self.state.lock().await.targets.remove(token);
+        let mut registry = self.state.lock().await;
+        registry.targets.remove(token);
+        registry.seq.remove(token);
     }
 
     /// Drop every registration (attempt over).
     pub async fn clear(&self) {
-        self.state.lock().await.targets.clear();
+        *self.state.lock().await = Registry::default();
     }
 }
 
@@ -152,11 +154,14 @@ struct TapState {
 async fn forward(
     State(state): State<TapState>,
     Path((token, rest)): Path<(String, String)>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     method: Method,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    match forward_inner(state, token, rest, method, headers, body).await {
+    // Codex selects the native manifest with client_version. Keep the
+    // original query on the outbound request, never in persisted paths.
+    match forward_inner(state, token, rest, query, method, headers, body).await {
         Ok(resp) => resp,
         Err(error) => Response::builder()
             .status(502)
@@ -169,15 +174,22 @@ async fn forward_inner(
     state: TapState,
     token: String,
     rest: String,
+    query: Option<String>,
     method: Method,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response> {
-    let target = {
-        let registry = state.registry.lock().await;
-        registry.targets.get(&token).cloned()
-    }
-    .context("unknown tap token")?;
+    let (target, seq) = {
+        let mut registry = state.registry.lock().await;
+        let target = registry
+            .targets
+            .get(&token)
+            .cloned()
+            .context("unknown tap token")?;
+        let seq = registry.seq.entry(token).or_default();
+        *seq += 1;
+        (target, *seq)
+    };
 
     // WebSocket upgrades get a 501 so agents fall back to HTTP (§6.12).
     if headers
@@ -194,13 +206,15 @@ async fn forward_inner(
         .context("read request body")?;
     let req_bytes = body_bytes.len() as i64;
 
-    let url = format!("{}/{}", normalize_base(&target.base_url), rest);
+    let mut url = reqwest::Url::parse(&format!("{}/{}", normalize_base(&target.base_url), rest))?;
+    url.set_query(query.as_deref());
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
     let mut req = client.request(
         reqwest::Method::from_bytes(method.as_str().as_bytes())?,
-        &url,
+        url,
     );
     for (name, value) in headers.iter() {
         if !hop_by_hop(name.as_str()) {
@@ -219,6 +233,9 @@ async fn forward_inner(
     let request_id = resp_headers
         .get("x-tokenswitch-request-id")
         .and_then(|v| v.to_str().ok())
+        .filter(|id| {
+            id.len() <= 128 && crate::runner::redact::redact_text(id, &target.secrets) == *id
+        })
         .unwrap_or("")
         .to_string();
     let error_code_header = resp_headers
@@ -263,13 +280,6 @@ async fn forward_inner(
     }
 
     let path = format!("/{rest}");
-    let seq = {
-        let mut registry = state.registry.lock().await;
-        let key = format!("{}:{}:{}", target.scenario_result_id, target.turn, token);
-        let seq = registry.seq.entry(key).or_insert(0);
-        *seq += 1;
-        *seq
-    };
 
     let db = state.db.clone();
     let (sid, turn) = (target.scenario_result_id, target.turn);
@@ -353,7 +363,11 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_forward_and_record() {
         // Fake upstream: returns an SSE stream with a chat-style [DONE].
-        async fn sse_handler() -> Response {
+        async fn sse_handler(axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
+            assert_eq!(
+                query.as_deref(),
+                Some("client_version=0.169.0&expectedShareId=test")
+            );
             Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -401,7 +415,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let resp = client
-            .post(format!("http://127.0.0.1:{}/{token}/v1/chat/completions", tap.port()))
+            .post(format!("http://127.0.0.1:{}/{token}/v1/chat/completions?client_version=0.169.0&expectedShareId=test", tap.port()))
             .header("authorization", "Bearer ccsk_test")
             .json(&serde_json::json!({"model": "m", "stream": true}))
             .send()
@@ -435,6 +449,9 @@ mod tests {
         assert_eq!(stream_done, 1);
         assert_eq!(req_id, "req-test-1");
         assert!(sse.contains("data") || sse.contains("{"));
+        tap.unregister(&token).await;
+        let state = tap.state.lock().await;
+        assert!(state.targets.is_empty() && state.seq.is_empty());
     }
 
 }

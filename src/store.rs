@@ -1050,13 +1050,44 @@ fn cell_result_from_row(row: &Row<'_>) -> rusqlite::Result<CellResult> {
 /// environment. The grouping keys and `MAX(id)` match `idx_cell_latest`, whose
 /// columns are `(environment_id, agent_id, provider_id, id DESC)`.
 pub fn latest_cell_results(conn: &Connection, env_id: i64) -> Result<Vec<CellResult>> {
+    latest_cell_results_in_mode(conn, env_id, "default")
+}
+
+pub fn cell_result_in_mode(
+    conn: &Connection,
+    env: i64,
+    agent: i64,
+    provider: i64,
+    mode: &str,
+    run: Option<i64>,
+) -> Result<Option<CellResult>> {
+    let sql = format!(
+        "SELECT {CELL_COLUMNS} FROM cell_results
+         WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3
+           AND cli_mode=?4 AND (?5 IS NULL OR run_id=?5)
+         ORDER BY id DESC LIMIT 1"
+    );
+    Ok(conn
+        .query_row(
+            &sql,
+            params![env, agent, provider, mode, run],
+            cell_result_from_row,
+        )
+        .optional()?)
+}
+
+fn latest_cell_results_in_mode(
+    conn: &Connection,
+    env_id: i64,
+    mode: &str,
+) -> Result<Vec<CellResult>> {
     let sql = format!(
         "SELECT {cols}
            FROM cell_results AS c
            JOIN (
              SELECT agent_id, provider_id, MAX(id) AS latest_id
              FROM cell_results
-             WHERE environment_id = ?1
+             WHERE environment_id = ?1 AND cli_mode = ?2
              GROUP BY agent_id, provider_id
            ) AS latest
              ON latest.latest_id = c.id
@@ -1068,7 +1099,7 @@ pub fn latest_cell_results(conn: &Connection, env_id: i64) -> Result<Vec<CellRes
             .join(", ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([env_id], cell_result_from_row)?;
+    let rows = stmt.query_map(params![env_id, mode], cell_result_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

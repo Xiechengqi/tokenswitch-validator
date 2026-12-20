@@ -232,7 +232,7 @@ const PUBLIC_CELL_SOURCE_COLUMNS: &str = "id, run_id, environment_id, agent_id, 
 
 fn list_cell_results_for_environment(conn: &Connection, env_id: i64) -> Result<Vec<CellResult>> {
     let sql = format!(
-        "SELECT {} FROM cell_results WHERE environment_id = ?1 ORDER BY id",
+        "SELECT {} FROM cell_results WHERE environment_id = ?1 AND cli_mode='default' ORDER BY id",
         PUBLIC_CELL_SOURCE_COLUMNS
     );
     let mut statement = conn.prepare(&sql)?;
@@ -289,7 +289,7 @@ fn list_scenario_results_for_environment(
                 sr.attempts, sr.created_at
            FROM scenario_results AS sr
            JOIN cell_results AS c ON c.id = sr.cell_result_id
-          WHERE c.environment_id = ?1
+          WHERE c.environment_id = ?1 AND c.cli_mode = 'default'
           ORDER BY sr.id",
     )?;
     let rows = statement.query_map([env_id], |row| {
@@ -326,6 +326,33 @@ mod tests {
     use super::*;
     use crate::matrix::MatrixCellStatus;
     use crate::models::{CellStatus, Protocol};
+
+    #[test]
+    fn recommended_results_are_excluded_from_both_public_readers() {
+        crate::db::Db::open_memory()
+            .unwrap()
+            .with(|conn| {
+                conn.execute_batch(
+                    "
+                INSERT INTO environments(slug,name,created_at,updated_at) VALUES('e','e',0,0);
+                INSERT INTO agents(key,name,client_family,protocol,binary_path,args_template,output_format,created_at,updated_at)
+                  VALUES ('a','a','codex','responses','/x','','codex_jsonl',0,0);
+                INSERT INTO providers(key,name,created_at,updated_at) VALUES('p','p',0,0);
+                INSERT INTO runs(environment_id,scope,scenarios,trigger,status,created_at) VALUES(1,'','','manual','done',0);
+                INSERT INTO cell_results(run_id,environment_id,agent_id,provider_id,status,created_at,cli_mode)
+                   VALUES(1,1,1,1,'fail',0,'default'), (1,1,1,1,'pass',1,'recommended');
+                INSERT INTO scenario_results(cell_result_id,scenario,status,created_at)
+                   VALUES(1,'basic','fail',0),(2,'basic','pass',1);",
+                )?;
+                let cells = list_cell_results_for_environment(conn, 1)?;
+                let steps = list_scenario_results_for_environment(conn, 1)?;
+                assert_eq!((cells.len(), steps.len()), (1, 1));
+                assert_eq!(cells[0].status, CellStatus::Fail);
+                assert_eq!(steps[0].status, StepStatus::Fail);
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn active_and_cancelled_cells_are_not_reported_as_conclusions() {

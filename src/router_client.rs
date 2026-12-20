@@ -388,6 +388,8 @@ pub struct ShareUpstreamModel {
 #[serde(rename_all = "camelCase")]
 pub struct ShareCapability {
     #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
     pub app: String,
     #[serde(default)]
     pub provider_name: Option<String>,

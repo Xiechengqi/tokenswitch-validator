@@ -7,3 +7,4 @@ pub mod ssh;
 pub mod tap;
 pub mod template;
 pub mod version;
+pub(crate) mod zen;

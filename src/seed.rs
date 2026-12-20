@@ -206,6 +206,25 @@ const FREEHAND_CONTINUE: &str = r#"--provider openai-responses
 -p {{prompt}}
 "#;
 
+/// Recognize the complete stored preset including resume. An edited template
+/// must never be overwritten or executed as a reviewed CLI configuration.
+pub(crate) fn zen_preset_app(agent: &crate::models::Agent) -> Option<&'static str> {
+    let preset = agent_presets().into_iter().find(|p| {
+        Some(p.key) == agent.preset_key.as_deref()
+            && p.protocol == agent.protocol
+            && p.output_format == agent.output_format
+            && p.args_template == agent.args_template
+            && p.continue_template == agent.continue_template
+            && p.env_template == agent.env_template
+            && p.files_template == agent.files_template
+    })?;
+    match preset.key {
+        "codex" => Some("codex"),
+        "claude-code" => Some("claude"),
+        _ => None,
+    }
+}
+
 fn agent_presets() -> Vec<AgentPreset> {
     vec![
         AgentPreset {

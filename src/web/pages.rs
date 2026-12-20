@@ -667,6 +667,11 @@ pub(crate) async fn matrix(
 #[derive(Template)]
 #[template(path = "web/cell_drawer.html")]
 struct CellDrawer {
+    zen_cli: bool,
+    recommended: bool,
+    mode_link: String,
+    mode_status: String,
+    version: i64,
     env_slug: String,
     agent_key: String,
     provider_key: String,
@@ -680,6 +685,8 @@ struct CellDrawer {
     provider_text: String,
     model_text: String,
     reconcile_text: String,
+    review_link: String,
+    review_text: String,
     scenarios: Vec<DrawerScenario>,
     history: Vec<&'static str>,
 }
@@ -692,8 +699,95 @@ struct DrawerScenario {
     detail_text: String,
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct ConnectionQuery {
+    #[serde(default)]
+    recommended: bool,
+    #[serde(default)]
+    review: bool,
+    run: Option<i64>,
+}
+
+struct DrawerEvidence {
+    detail: String,
+    terminal: Option<crate::runner::parse::TerminalError>,
+    confirmed: Option<u16>,
+}
+
+fn drawer_diagnostics(
+    row: &rusqlite::Row<'_>,
+    version: i64,
+    protocol: &str,
+    review: Option<&mut crate::reconcile::ReconcileJob>,
+) -> rusqlite::Result<DrawerEvidence> {
+    let mut detail = row.get::<_, String>("detail")?;
+    let status = row.get::<_, Option<u16>>("router_http_status")?;
+    let terminal = if version == 1 || status.is_some() {
+        let format = match protocol {
+            "responses" => "codex_jsonl",
+            "messages" => "claude_stream_json",
+            _ => "",
+        };
+        let excerpt = row.get::<_, String>("stdout_excerpt")?;
+        let terminal = crate::runner::parse::parse_output(format, &excerpt).terminal_error;
+        if let (Some(job), Some(id)) = (
+            review,
+            terminal.as_ref().and_then(|e| e.request_id.as_ref()),
+        ) {
+            if let Some(end) = row.get::<_, Option<i64>>("scenario_end")? {
+                job.add_anchor(id.clone(), (row.get("created_at")?, end));
+            }
+        }
+        terminal
+    } else {
+        None
+    };
+    if version >= 2 {
+        let warnings = row.get::<_, i64>("warning_count")?;
+        let metadata = row.get::<_, i64>("metadata_warning_count")?;
+        let attempts = row.get::<_, i64>("attempts")?;
+        let processes = row.get::<_, i64>("process_count")?;
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&format!("尝试 {attempts} 次，启动 {processes} 个进程"));
+        if warnings > 0 {
+            detail.push_str(&format!("，{warnings} 条 CLI 预警"));
+        }
+        if metadata > 0 {
+            detail.push_str(&format!("（模型元数据回退 {metadata} 次）"));
+        }
+    }
+    Ok(DrawerEvidence {
+        detail,
+        terminal,
+        confirmed: status,
+    })
+}
+
+async fn review_router_logs(
+    job: &crate::reconcile::ReconcileJob,
+    base_host: &str,
+) -> anyhow::Result<(crate::reconcile::ReconcileVerdict, Vec<(String, u16)>)> {
+    let router = reqwest::Url::parse(&job.router_url)?;
+    anyhow::ensure!(
+        router.scheme() == "https"
+            && router
+                .domain()
+                .is_some_and(|domain| base_host.ends_with(&format!(".{domain}"))),
+        "historical Share host does not match the current Router"
+    );
+    let client = crate::reconcile::log_client()?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::reconcile::review_logs(&client, job),
+    )
+    .await?
+}
+
 pub(crate) async fn cell_drawer(
     State(state): State<WebState>,
+    Query(query): Query<ConnectionQuery>,
     Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
 ) -> Result<Response, WebError> {
     struct Data {
@@ -702,9 +796,19 @@ pub(crate) async fn cell_drawer(
         env: Environment,
         target: Option<Target>,
         latest: Option<CellResult>,
-        scenarios: Vec<(String, String, String, Option<i64>, String)>, // scenario, status, reason, duration_ms, detail
+        version: i64,
+        other_status: String,
+        review_job: Option<crate::reconcile::ReconcileJob>,
+        scenarios: Vec<(String, String, String, Option<i64>, DrawerEvidence)>,
         history: Vec<CellStatus>,
     }
+    let mode = if query.recommended {
+        "recommended"
+    } else {
+        "default"
+    };
+    let recommended = query.recommended;
+    let review = query.review && query.run.is_some() && !recommended;
     let env_slug_outer = env_slug.clone();
     let agent_key_outer = agent_key.clone();
     let provider_key_outer = provider_key.clone();
@@ -724,24 +828,32 @@ pub(crate) async fn cell_drawer(
                 .find(|p| p.key == provider_key)
                 .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
             let target = store::get_target_by_pair(conn, provider.id, env.id)?;
-            let latest = store::latest_cell_results(conn, env.id)?
-                .into_iter()
-                .find(|c| c.agent_id == agent.id && c.provider_id == provider.id);
-
+            let latest = store::cell_result_in_mode(conn, env.id, agent.id, provider.id, mode, query.run)?;
+            let other_status = if provider.provider_type == "opencode_zen" {
+                let other = if recommended { "default" } else { "recommended" };
+                store::cell_result_in_mode(conn, env.id, agent.id, provider.id, other, None)?
+                    .map(|r| format!("#{} · {}", r.run_id, r.status.label()))
+                    .unwrap_or_else(|| "未运行".into())
+            } else {
+                String::new()
+            };
+            let mut version = 0;
             let mut scenarios = Vec::new();
+            let mut review_job = None;
             if let Some(cell) = &latest {
+                version = conn.query_row("SELECT judgement_version FROM cell_results WHERE id=?1", [cell.id], |r| r.get(0))?;
+                if review && version == 1 && provider.provider_type == "opencode_zen"
+                    && matches!(agent.router_agent_key.as_str(), "codex" | "claude-code") {
+                    review_job = crate::reconcile::historical_job(conn, cell.id)?;
+                }
                 let mut stmt = conn.prepare(
-                    "SELECT scenario, status, reason_code, duration_ms, detail \
+                    "SELECT scenario, status, reason_code, duration_ms, detail, stdout_excerpt,
+                            created_at, COALESCE(finished_at, created_at + duration_ms) AS scenario_end,
+                            attempts, process_count, warning_count, router_http_status, metadata_warning_count
                      FROM scenario_results WHERE cell_result_id = ?1 ORDER BY id",
                 )?;
                 let rows = stmt.query_map([cell.id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, drawer_diagnostics(row, version, &cell.protocol, review_job.as_mut())?))
                 })?;
                 for row in rows {
                     scenarios.push(row?);
@@ -750,12 +862,10 @@ pub(crate) async fn cell_drawer(
 
             let mut stmt = conn.prepare(
                 "SELECT status FROM cell_results \
-                 WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3 \
+                 WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3 AND cli_mode=?4 \
                  ORDER BY id DESC LIMIT 20",
             )?;
-            let rows = stmt.query_map(rusqlite::params![env.id, agent.id, provider.id], |row| {
-                row.get::<_, String>(0)
-            })?;
+            let rows = stmt.query_map(rusqlite::params![env.id, agent.id, provider.id, mode], |row| row.get::<_, String>(0))?;
             let mut history = Vec::new();
             for row in rows {
                 history.push(CellStatus::parse(&row?));
@@ -767,6 +877,9 @@ pub(crate) async fn cell_drawer(
                 env,
                 target,
                 latest,
+                version,
+                other_status,
+                review_job,
                 scenarios,
                 history,
             })
@@ -783,18 +896,49 @@ pub(crate) async fn cell_drawer(
         CellVisual::Status(status) => (status_class(status).to_string(), status.label().to_string()),
     };
 
+    let mut review_text = String::new();
+    let mut confirmations = Vec::new();
+    if review && data.version == 1 {
+        review_text = "未能核对当前 Router 日志，保留原始判定。".to_string();
+        if let (Some(job), Some(cell)) = (&data.review_job, &data.latest) {
+            if let Ok((verdict, confirmed)) = review_router_logs(job, &cell.base_host).await {
+                review_text = match verdict {
+                    crate::reconcile::ReconcileVerdict::Matched { request_count } => {
+                        format!("只读复核匹配 {request_count} 次生成请求，含失败请求。")
+                    }
+                    _ => "Router 日志缺失、冲突或不完整，无法确认请求次数。".into(),
+                };
+                confirmations = confirmed;
+            }
+        }
+    }
     let scenarios = data
         .scenarios
-        .iter()
-        .map(|(scenario, status, reason, duration_ms, detail)| {
-            let status = StepStatus::parse(status);
-            let scenario_label = Scenario::parse(scenario)
+        .into_iter()
+        .map(|(scenario, status, reason, duration_ms, evidence)| {
+            let status = StepStatus::parse(&status);
+            let scenario_label = Scenario::parse(&scenario)
                 .map(|s| s.label())
                 .unwrap_or(scenario.as_str());
+            let mut detail = evidence.detail;
+            if let Some(error) = evidence.terminal {
+                let confirmed = evidence.confirmed.or_else(|| {
+                    let id = error.request_id.as_ref()?;
+                    confirmations
+                        .iter()
+                        .find(|(key, _)| key == id)
+                        .map(|(_, status)| *status)
+                });
+                let preview = crate::runner::orchestrator::preview_failure(error, confirmed);
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str(&format!("只读复核 v2 · {preview}"));
+            }
             let detail_text = if reason.is_empty() {
-                detail.clone()
+                detail
             } else if detail.is_empty() {
-                reason.clone()
+                reason
             } else {
                 format!("{} · {}", reason, detail)
             };
@@ -808,7 +952,7 @@ pub(crate) async fn cell_drawer(
                     StepStatus::Cancelled => "⊘",
                 },
                 label: format!("{} {}", scenario_label, status.label()),
-                duration_text: duration_text(*duration_ms),
+                duration_text: duration_text(duration_ms),
                 detail_text,
             }
         })
@@ -840,19 +984,52 @@ pub(crate) async fn cell_drawer(
     let provider_text = format!("{} · {}", data.provider.name, data.provider.provider_type);
 
     let model_text = data
-        .target
+        .latest
         .as_ref()
-        .map(|t| t.model_for(data.agent.protocol).to_string())
+        .map(|cell| cell.model.clone())
+        .or_else(|| {
+            data.target
+                .as_ref()
+                .map(|t| t.model_for(data.agent.protocol).to_string())
+        })
         .unwrap_or_default();
 
     let reconcile_text = data
         .latest
         .as_ref()
         .and_then(|c| c.reconcile_status)
-        .map(|r| r.label().to_string())
+        .map(|r| {
+            let detail = data
+                .latest
+                .as_ref()
+                .map(|c| c.reconcile_detail.as_str())
+                .unwrap_or_default();
+            if detail.is_empty() {
+                r.label().to_owned()
+            } else {
+                format!("{} · {detail}", r.label())
+            }
+        })
         .unwrap_or_default();
 
     let tpl = CellDrawer {
+        review_text,
+        review_link: data.latest.as_ref()
+            .filter(|c| data.version == 1 && !c.share_id.is_empty() && c.finished_at.is_some())
+            .map(|c| format!("/admin/cells/{env_slug_outer}/{agent_key_outer}/{provider_key_outer}?run={}&review=true", c.run_id))
+            .unwrap_or_default(),
+        zen_cli: data.provider.provider_type == "opencode_zen"
+            && matches!(
+                data.agent.router_agent_key.as_str(),
+                "codex" | "claude-code"
+            ),
+        recommended,
+        mode_status: data.other_status,
+        mode_link: format!(
+            "/admin/cells/{env_slug_outer}/{agent_key_outer}/{provider_key_outer}?recommended={}",
+            !recommended
+        ),
+        version: data.version,
         env_slug: env_slug_outer,
         agent_key: agent_key_outer,
         provider_key: provider_key_outer,
@@ -1129,6 +1306,7 @@ struct RunDetailPage {
 }
 
 struct RunCellRow {
+    drawer_url: String,
     agent_name: String,
     provider_name: String,
     status_class: &'static str,
@@ -1146,7 +1324,7 @@ pub(crate) async fn run_detail(
     struct Data {
         run: crate::models::Run,
         env_name: String,
-        cells: Vec<(CellResult, String, String)>,
+        cells: Vec<(CellResult, String, String, String)>,
         tz: i64,
     }
     let data = state
@@ -1187,8 +1365,9 @@ pub(crate) async fn run_detail(
             };
             let mut stmt = conn.prepare(
                 "SELECT c.id, c.status, c.summary, c.agent_version, c.reconcile_status,
-                        c.duration_ms, a.name, p.name
+                        c.duration_ms, a.name, p.name, e.slug, a.key, p.key, c.cli_mode
                  FROM cell_results c
+                 JOIN environments e ON e.id = c.environment_id
                  JOIN agents a ON a.id = c.agent_id
                  JOIN providers p ON p.id = c.provider_id
                  WHERE c.run_id = ?1
@@ -1204,11 +1383,20 @@ pub(crate) async fn run_detail(
                     row.get::<_, Option<i64>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    format!(
+                        "/admin/cells/{}/{}/{}?run={}&recommended={}",
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        run.id,
+                        row.get::<_, String>(11)? == "recommended"
+                    ),
                 ))
             })?;
             let mut cells = Vec::new();
             for row in rows {
-                let (cell_id, status, summary, version, reconcile, duration, an, pn) = row?;
+                let (cell_id, status, summary, version, reconcile, duration, an, pn, drawer_url) =
+                    row?;
                 cells.push((
                     CellResult {
                         id: cell_id,
@@ -1236,6 +1424,7 @@ pub(crate) async fn run_detail(
                     },
                     an,
                     pn,
+                    drawer_url,
                 ));
             }
             let tz = store::load_settings(conn)?.display_utc_offset_minutes;
@@ -1260,7 +1449,8 @@ pub(crate) async fn run_detail(
     let cells = data
         .cells
         .into_iter()
-        .map(|(cell, agent_name, provider_name)| RunCellRow {
+        .map(|(cell, agent_name, provider_name, drawer_url)| RunCellRow {
+            drawer_url,
             agent_name,
             provider_name,
             status_class: status_class(cell.status),
@@ -1419,6 +1609,7 @@ pub(crate) async fn matrix_auto_toggle(
 /// POST trigger: enqueue a full three-scenario run for one cell (M2 wiring).
 pub(crate) async fn cell_run(
     State(state): State<WebState>,
+    Query(query): Query<ConnectionQuery>,
     Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
 ) -> Result<Response, WebError> {
     let ids = state
@@ -1434,14 +1625,28 @@ pub(crate) async fn cell_run(
                 .into_iter()
                 .find(|p| p.key == provider_key)
                 .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
+            if query.recommended {
+                anyhow::ensure!(
+                    provider.provider_type == "opencode_zen"
+                        && matches!(agent.router_agent_key.as_str(), "claude-code" | "codex"),
+                    "此组合没有推荐连接"
+                );
+            }
             Ok((env.id, agent.id, provider.id))
         })
         .await
         .map_err(|e| WebError::not_found(e.to_string()))?;
+    let mut job = crate::runner::orchestrator::CellRunRequest::new(
+        ids.0,
+        ids.1,
+        ids.2,
+        crate::models::Scenario::ALL.to_vec(),
+    );
+    job.recommended = query.recommended;
     state
         .app
         .orchestrator
-        .enqueue(ids.0, ids.1, ids.2, crate::models::Scenario::ALL.to_vec())
+        .enqueue_job(job)
         .map_err(|e| WebError::internal(anyhow::anyhow!(e)))?;
     let mut response = (
         axum::http::StatusCode::OK,
@@ -1449,8 +1654,9 @@ pub(crate) async fn cell_run(
         "已加入队列",
     )
         .into_response();
-    response
-        .headers_mut()
-        .insert("HX-Trigger", axum::http::HeaderValue::from_static("matrix-refresh"));
+    response.headers_mut().insert(
+        "HX-Trigger",
+        axum::http::HeaderValue::from_static("matrix-refresh"),
+    );
     Ok(response)
 }

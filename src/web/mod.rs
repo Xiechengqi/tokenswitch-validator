@@ -676,6 +676,73 @@ mod tests {
     /// binding → dashboard, then spot-check every other page renders. There
     /// is no forced password change: the operator chose the password.
     #[tokio::test]
+    async fn zen_drawer_exposes_separate_results_and_only_previews_history() {
+        let h = harness();
+        h.state
+            .db
+            .with(|conn| {
+                conn.execute_batch(
+                    "
+                INSERT INTO providers(key,name,provider_type,created_at,updated_at) VALUES('test-zen','Zen','opencode_zen',0,0);
+                INSERT INTO runs(id,environment_id,scope,scenarios,trigger,status,created_at) VALUES
+                    (40,1,'','basic','manual','done',0),(42,1,'','basic','manual','done',1);
+                INSERT INTO cell_results(id,run_id,environment_id,agent_id,provider_id,status,created_at,protocol,model,cli_mode,judgement_version)
+                SELECT r.id,r.id,1,a.id,p.id,'error',0,'responses','test-model',
+                    CASE WHEN r.id=40 THEN 'default' ELSE 'recommended' END,CASE WHEN r.id=40 THEN 1 ELSE 2 END
+                FROM agents a, providers p, runs r WHERE a.key='codex' AND p.key='test-zen' AND r.id IN(40,42);",
+                )?;
+                conn.execute("UPDATE cell_results SET share_id='s',started_at=1,finished_at=6000 WHERE id=40", [])?;
+                conn.execute(
+                    "INSERT INTO scenario_results(cell_result_id,scenario,status,reason_code,stdout_excerpt,created_at)
+                    VALUES(40,'basic','error','agent_error',?1,0)",
+                    [r#"{"type":"turn.failed","error":{"message":"hosted web_search","status":400}}"#],
+                )?;
+                conn.execute(
+                    "INSERT INTO scenario_results(cell_result_id,scenario,status,reason_code,warning_count,metadata_warning_count,process_count,created_at)
+                    VALUES(42,'basic','pass','ok',1,1,1,1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let path = "/admin/cells/test/codex/test-zen";
+        let detail = body_string(get(&h.router, "/admin/runs/40", None).await).await;
+        assert!(detail.contains("run=40") && detail.contains("recommended=false"));
+        let older = body_string(get(&h.router, &format!("{path}?run=40"), None).await).await;
+        assert!(
+            older.contains("只读复核 v2")
+                && older.contains("http_400")
+                && older.contains("agent_error")
+                && older.contains("review=true")
+                && older.contains("test-model")
+        );
+        let offline =
+            body_string(get(&h.router, &format!("{path}?run=40&review=true"), None).await).await;
+        assert!(offline.contains("未能核对当前 Router 日志") && offline.contains("agent_error"));
+        let latest =
+            body_string(get(&h.router, &format!("{path}?recommended=true"), None).await).await;
+        assert!(
+            latest.contains("模型元数据回退 1 次")
+                && latest.contains("运行推荐连接")
+                && !latest.contains("http_400")
+        );
+        h.state
+            .db
+            .with(|conn| {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT reason_code FROM scenario_results WHERE cell_result_id=40",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )?,
+                    "agent_error"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn auth_mode_flow_and_page_smoke() {
         let h = authed_harness();
 

@@ -257,6 +257,7 @@ pub enum Turn2Disposition {
     NotRequested,
     /// A prompt was supplied but the continue template is effectively empty.
     SkippedNoContinueTemplate,
+    SkippedFirstTurnFailed,
     /// Cancellation was already requested before turn two could start.
     CancelledBeforeStart,
     /// Turn two was started and its outcome is present.
@@ -456,6 +457,13 @@ impl Executor {
                 .unwrap_or(false);
             if turn1.cancelled || cancellation_already_requested {
                 turn2_disposition = Turn2Disposition::CancelledBeforeStart;
+            } else if turn1.spawn_error.is_some()
+                || turn1.timed_out
+                || turn1.signal.is_some()
+                || turn1.parsed.terminal_error.is_some()
+                || (turn1.exit_code != Some(0) && turn1.parsed.final_answer().is_empty())
+            {
+                turn2_disposition = Turn2Disposition::SkippedFirstTurnFailed;
             } else {
                 let mut second_context = base_context;
                 apply_sandbox_to_context(&mut second_context, &sandbox);

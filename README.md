@@ -14,7 +14,7 @@ Provider × Agent client compatibility validator for TokenSwitch.
 4. 全量 HTTP 交换落库（SSE 事件计数、终止事件、request-id、错误摘录），可与 Router 请求日志对账
 5. 结果汇入矩阵，公开发布为 JSON API 和可嵌入 README 的 SVG 徽章
 
-它能抓到的事实举例（本仓库开发过程中真实抓到的）：zen 拒绝 claude-code 的 thinking 控制参数、codex 默认开启的 hosted web_search 被上游 400、opencode 某个版本与 zen 的流格式不兼容、pi 的 apiKey 字段需要 `$` 前缀才做环境变量插值。
+例如 OpenCode Zen 使用固定 Chat 模型时，旧版 Client 会在本地拒绝 Claude Code 的自适应思考和 Codex 的默认缓存搜索。Codex 的模型元数据回退预警有时出现在真正的终态错误之前。判定时优先检查 CLI 终态。
 
 ## 快速开始
 
@@ -105,7 +105,18 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 | `tool` | 需要读文件的问题 | 回答包含预埋的秘密字符串（证明真的调用了工具） |
 | `multi_turn` | 两轮上下文 | 第二轮记得第一轮的数字 |
 
-判定结论三态：**pass**（实测通过）、**fail**（跑通了但行为不对）、**error**（无法判定：CLI 崩溃、协议被拒、超时等）。fail 和 error 都是真实信息——矩阵存在的意义就是区分这三种。
+判定结果分为通过、失败和无法判定。已确认的 HTTP 400 记作 `fail/http_400`。认证、额度、限流、超时和上游不可用分别给出原因。单独的元数据预警或恢复后的重连不影响正确回答。续聊首轮确定失败时跳过第二轮。
+
+### OpenCode Zen 的两种连接方式
+
+1. 先更新 Client 和 Router，再启动新版 Validator。启动前备份数据库。迁移 0007 保留已有判定和自定义模板。重新同步测试环境的 Share，获取每个 App 的远端绑定。
+2. 在管理矩阵打开 OpenCode Zen 的 Codex 或 Claude Code 格子。默认执行原始配置，继续使用数据库中的模板。切到「推荐连接」后单独运行三个场景。两组分别显示最近结果和历史，调度及公开 JSON、SVG 只用原始配置。
+3. 推荐连接只识别未修改的内置模板。它从已导入的 HTTPS Share 查询带 `expectedShareId`、`expectedProviderId` 的当前目录，核对工具、推理档位、模型与目录时间。绑定变化、目录过期、缺少模型或模板被修改时显示预检原因，不改写模板或用户的全局配置。
+4. Codex 使用该 Share 的原生模型清单，预检时带检测到的 `client_version`，在隔离配置中设置顶层 `web_search = "disabled"`。Claude Code 使用目录档位，输出上限最多 32,000，在沙箱中关闭原生思考和延迟工具发现，保留本地 Read。首轮与续聊采用同一份配置。
+
+在「运行」中打开相应编号，点击 Agent 详情即可查看当次模型和判定。旧记录仅在已脱敏的输出摘录含有终态时显示 v2 复核。对已完成的 Zen 旧记录，可点击「只读复核 Router 日志」，用当前环境的读取权限重新核对请求数。只读复核不启动 CLI，不修改原判定和计数。只有同一请求 ID 确认的 HTTP 错误才会补充到终态诊断。
+
+尝试次数、进程数与 Router 日志条数分别计算。对账按场景时间、Share、App、操作、客户端及版本核对请求 ID，去重并排除健康检查。重叠运行缺少 ID 或日志不完整时保持未确认。匹配表示观测到相应请求，HTTP 400 也可匹配。若出现 `free_lane_gate`，应遵守上游免费模型使用条件和重试时间，暂停真实通道验收。诊断仅在管理端展示，请按部署环境限制管理端访问。
 
 ### 调度与执行控制
 

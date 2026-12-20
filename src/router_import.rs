@@ -27,6 +27,8 @@ pub struct SkippedShare {
 
 #[derive(Clone, Debug, Default)]
 pub struct CardPlan {
+    // Remote App binding, independent of the validator's integer provider ID.
+    pub zen_bindings: HashMap<(String, String), (String, String)>,
     /// One entry per (share, providerType) capability group. `environment_id`
     /// is still zero here; `apply_import` scopes the rows.
     pub cards: Vec<ShareCard>,
@@ -372,6 +374,25 @@ pub fn plan_cards(
                     Protocol::GenerateContent => card.model_generate_content = model.clone(),
                 }
             }
+            if card.provider_type == "opencode_zen" {
+                for app in ["claude", "codex"] {
+                    let mut matches = capabilities.iter().filter(|cap| cap.app == app);
+                    let Some(cap) = matches.next() else { continue };
+                    if matches.next().is_some() {
+                        continue;
+                    }
+                    if let Some(id) = cap
+                        .provider_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                    {
+                        plan.zen_bindings.insert(
+                            (card.share_id.clone(), app.to_owned()),
+                            (id.to_owned(), card.base_url.clone()),
+                        );
+                    }
+                }
+            }
             plan.cards.push(card);
         }
     }
@@ -500,6 +521,16 @@ pub fn apply_import(
         )?;
     }
 
+    // Replace as a set so a removed App cannot keep using an old binding.
+    let bindings = conn.unchecked_transaction()?;
+    bindings.execute(
+        "DELETE FROM zen_share_bindings WHERE environment_id=?1",
+        [env.id],
+    )?;
+    for ((share, app), (provider, base)) in &plan.zen_bindings {
+        bindings.execute("INSERT INTO zen_share_bindings(environment_id,share_id,app,provider_id,base_url) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![env.id, share, app, provider, base])?;
+    }
+    bindings.commit()?;
     let mut report = ImportReport {
         skipped: plan.skipped.clone(),
         warnings: plan.warnings.clone(),
@@ -850,6 +881,7 @@ mod tests {
             apps: vec![app.into()],
             is_online: true,
             app_capabilities: vec![ShareCapability {
+                provider_id: None,
                 app: app.into(),
                 provider_name: Some("Provider".into()),
                 provider_type: Some(provider_type.into()),
@@ -874,6 +906,7 @@ mod tests {
 
     fn capability(app: &str, provider_type: &str, slot: &str) -> ShareCapability {
         ShareCapability {
+            provider_id: None,
             app: app.into(),
             provider_name: Some(format!("{provider_type} provider")),
             provider_type: Some(provider_type.into()),
@@ -889,6 +922,7 @@ mod tests {
 
     fn passthrough_capability(app: &str, provider_type: &str) -> ShareCapability {
         ShareCapability {
+            provider_id: None,
             app: app.into(),
             provider_name: Some(format!("{provider_type} provider")),
             provider_type: Some(provider_type.into()),
@@ -1210,6 +1244,40 @@ mod tests {
             assert_eq!(cards[0].share_id, "share-a");
             assert_eq!(cards[0].model_responses, "alias-model");
             assert!(cards[0].present);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn zen_bindings_replace_per_app_without_guessing_remote_ids() {
+        let db = crate::db::Db::open_memory().unwrap();
+        let mut route = routing("s", "claude", "opencode_zen");
+        route.app_capabilities[0].provider_id = Some("remote-a".into());
+        let mut codex = capability("codex", "opencode_zen", "model");
+        codex.provider_id = Some("remote-b".into());
+        route.app_capabilities.push(codex);
+        route.apps.push("codex".into());
+        let plan = plan_cards(&[share("s", "claude", true)], &[route], 1);
+        assert_eq!(plan.zen_bindings.len(), 2);
+        db.with(|conn| {
+            let mut env = environment();
+            env.id = store::insert_environment(conn, &env, 1)?;
+            apply_import(conn, &env, &plan, "token", 2)?;
+            for (app, id) in [("claude", "remote-a"), ("codex", "remote-b")] {
+                let value: String = conn.query_row(
+                    "SELECT provider_id FROM zen_share_bindings WHERE app=?1",
+                    [app],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(value, id);
+            }
+            apply_import(conn, &env, &CardPlan::default(), "token", 3)?;
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM zen_share_bindings", [], |r| r
+                    .get::<_, u32>(0))?,
+                0
+            );
             Ok(())
         })
         .unwrap();
