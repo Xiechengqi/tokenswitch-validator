@@ -103,13 +103,18 @@ def check(db):
     with sync_playwright() as w:
         b=getattr(w,mode).launch(executable_path=os.getenv('BROWSER_BIN'))
         errors=[]
-        p=b.new_page(reduced_motion='reduce')
-        p.on('pageerror',lambda e:errors.append(str(e)))
-        p.set_default_timeout(5000)
+        def new_page(width):
+            page=b.new_page(reduced_motion="reduce", viewport={"width":width,"height":800},
+                            color_scheme="dark" if width in (320,768,1366) else "light")
+            page.on("pageerror",lambda e:errors.append(str(e)))
+            page.set_default_timeout(5000)
+            return page
+
         for width in [320,375,768,1024,1366,1440]:
-            p.set_viewport_size(dict(width=width,height=800))
-            p.emulate_media(color_scheme='dark' if width in (320,768,1366) else 'light')
             for path in ['matrix','providers','agents','runs','settings','environments/1','../']:
+                # Offline emulation affects the whole context, including WebKit's
+                # network process. Never reuse that context for later navigation.
+                p=new_page(width)
                 r=p.goto(base+'/admin/'+path)
                 assert r.status==200,(path,r.status)
                 ow=p.evaluate("document.documentElement.scrollWidth")
@@ -138,11 +143,14 @@ def check(db):
                     p.locator("#live-status").filter(has_text="更新于").wait_for()
                     p.keyboard.press('Escape')
                     assert p.evaluate("document.activeElement.classList.contains('cell-btn')")
+                p.close()
         mobile=b.new_page(viewport={"width":375,"height":800},has_touch=True)
         mobile.goto(base+"/admin/matrix")
         mobile.locator(".cell-btn").first.tap()
         mobile.locator("#drawer.open [data-drawer-close]").tap()
         mobile.locator("#drawer.open").wait_for(state="hidden")
+        mobile.close()
+        p=new_page(1440)
         p.goto(base+"/admin/matrix")
         p.evaluate("document.documentElement.style.zoom='2'")
         assert p.evaluate("document.documentElement.scrollWidth<=innerWidth")

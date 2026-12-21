@@ -1072,7 +1072,7 @@ pub(crate) async fn cell_drawer(
                     "{} {}（sha256 {}…）",
                     data.agent.name,
                     cell.agent_version,
-                    &cell.binary_sha256.chars().take(4).collect::<String>()
+                    cell.binary_sha256.chars().take(4).collect::<String>()
                 );
             }
         } else if !data.agent.last_version.is_empty() {

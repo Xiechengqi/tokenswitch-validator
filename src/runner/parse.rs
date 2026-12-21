@@ -1279,10 +1279,7 @@ fn generic_event_is_terminal(obj: &Map<String, Value>, kind: &str) -> bool {
         }
         _ => {}
     }
-    if kind.is_empty() && (obj.contains_key("stopReason") || obj.contains_key("stop_reason")) {
-        return true;
-    }
-    false
+    kind.is_empty() && (obj.contains_key("stopReason") || obj.contains_key("stop_reason"))
 }
 
 fn extract_generic_event_text(
@@ -1503,10 +1500,8 @@ fn collect_text_payload_value(value: &Value, out: &mut Vec<String>, depth: usize
                 collect_text_payload_value(item, out, depth + 1);
             }
         }
-        Value::Object(obj) => {
-            if !object_is_user_system_or_tool(obj) {
-                collect_text_payload(obj, out, depth + 1);
-            }
+        Value::Object(obj) if !object_is_user_system_or_tool(obj) => {
+            collect_text_payload(obj, out, depth + 1);
         }
         _ => {}
     }
