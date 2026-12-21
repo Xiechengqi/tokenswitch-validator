@@ -57,8 +57,10 @@ pub struct ImportReport {
     pub providers_created: usize,
     pub providers_reused: usize,
     pub targets_refreshed: usize,
-    pub cards_ghosted: usize,
     pub cards_retired: usize,
+    pub targets_auto_switched: usize,
+    pub targets_cleared: usize,
+    pub providers_retired: usize,
     pub cards: Vec<AppliedCard>,
     pub skipped: Vec<SkippedShare>,
     pub warnings: Vec<String>,
@@ -255,13 +257,35 @@ pub fn plan_cards(
                             probed.or_else(|| passthrough_default_model(app).map(str::to_string));
                         if let Some(model) = &fallback {
                             plan.warnings.push(format!(
-                                "share {} 的 {app} 能力模型策略为 passthrough（无模型映射），按{source} {model} 导入；选择后可在目标编辑中调整",
+                                "share {} 的 {app} 能力模型策略为 passthrough（无模型映射），按{source} {model} 导入；如需其他模型请在 Router 侧调整该 Share 的配置",
                                 route_share.share_id
                             ));
                         }
                         fallback
                     }
                     (None, false) => None,
+                };
+                let model = if let Some(filter) = capability
+                    .model_policy
+                    .as_ref()
+                    .and_then(|p| p.request_filter.as_ref())
+                {
+                    let accepted = model.filter(|id| filter.allows(id));
+                    if accepted.is_none() {
+                        plan.warnings.push(format!(
+                            "Share {} 的 {app} 候选模型受请求策略限制，已按允许范围筛选",
+                            route_share.share_id
+                        ));
+                    }
+                    accepted.or_else(|| {
+                        filter
+                            .models
+                            .iter()
+                            .find(|id| !id.trim().is_empty() && filter.allows(id))
+                            .cloned()
+                    })
+                } else {
+                    model
                 };
                 if let Some(model) = model {
                     saw_model = true;
@@ -472,7 +496,7 @@ fn choose_model(models: &[ShareUpstreamModel]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn expired(expires_at: &str, now_ms: i64) -> bool {
+pub(crate) fn expired(expires_at: &str, now_ms: i64) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires_at.trim())
         .map(|at| at.timestamp_millis() <= now_ms)
         .unwrap_or(false)
@@ -493,6 +517,9 @@ pub fn apply_import(
     api_token: &str,
     now: i64,
 ) -> Result<ImportReport> {
+    let transaction = conn.unchecked_transaction()?;
+    let conn = &*transaction;
+
     // The Router user API token doubles as the inference key and read token.
     // Only write when it actually rotated: a noop environment update still
     // bumps the embed revision, and syncs must stay quiet when nothing moved.
@@ -522,7 +549,14 @@ pub fn apply_import(
     }
 
     // Replace as a set so a removed App cannot keep using an old binding.
-    let bindings = conn.unchecked_transaction()?;
+    let previous=conn.prepare("SELECT share_id,app,provider_id,base_url FROM zen_share_bindings WHERE environment_id=?1")?
+    .query_map([env.id],|r|Ok(((r.get::<_,String>(0)?,r.get::<_,String>(1)?),(r.get::<_,String>(2)?,r.get::<_,String>(3)?))))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
+    for key in previous.keys().chain(plan.zen_bindings.keys()) {
+        if previous.get(key) != plan.zen_bindings.get(key) {
+            conn.execute("UPDATE targets SET execution_revision=lower(hex(randomblob(16))) WHERE environment_id=?1 AND share_id=?2",rusqlite::params![env.id,key.0])?;
+        }
+    }
+    let bindings = conn;
     bindings.execute(
         "DELETE FROM zen_share_bindings WHERE environment_id=?1",
         [env.id],
@@ -530,7 +564,7 @@ pub fn apply_import(
     for ((share, app), (provider, base)) in &plan.zen_bindings {
         bindings.execute("INSERT INTO zen_share_bindings(environment_id,share_id,app,provider_id,base_url) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![env.id, share, app, provider, base])?;
     }
-    bindings.commit()?;
+
     let mut report = ImportReport {
         skipped: plan.skipped.clone(),
         warnings: plan.warnings.clone(),
@@ -617,9 +651,35 @@ pub fn apply_import(
         }
         seen.insert((card.share_id.clone(), card.provider_type.clone()));
     }
-    let (ghosted, retired) = store::retire_absent_share_cards(conn, env.id, &seen)?;
-    report.cards_ghosted = ghosted;
-    report.cards_retired = retired;
+    let retired = store::retire_absent_share_cards(conn, env.id, &seen)?;
+    report.cards_retired = retired.len();
+    if !retired.is_empty() {
+        let vanished: HashSet<(String, String)> = retired.into_iter().collect();
+        let targets_now = store::list_targets_for_environment(conn, env.id)?;
+        for target in &targets_now {
+            if target.share_id.trim().is_empty() {
+                continue;
+            }
+            let Some(provider) = providers.iter().find(|p| p.id == target.provider_id) else {
+                continue;
+            };
+            let key = (target.share_id.clone(), provider.provider_type.clone());
+            let key_lower = (
+                target.share_id.clone(),
+                provider.provider_type.to_lowercase(),
+            );
+            if !vanished.contains(&key) && !vanished.contains(&key_lower) {
+                continue;
+            }
+            store::delete_target(conn, target.id)?;
+            report.targets_cleared += 1;
+            report.warnings.push(format!(
+                "Share {} 已撤回或不可用，{} 的测试目标已留空，请重新选择",
+                target.share_id, provider.name
+            ));
+        }
+    }
+    // Keep the provider row and its audit history even when no card survives.
 
     // Refresh targets that already follow an imported share. Api keys, custom
     // intervals and operator notes survive; only the Router-owned projection
@@ -663,7 +723,16 @@ pub fn apply_import(
                 card.share_id
             );
         }
-        store::update_target(conn, &updated, KeyUpdate::Keep, now)?;
+        store::update_target(
+            conn,
+            &updated,
+            if target.base_url == updated.base_url {
+                KeyUpdate::Keep
+            } else {
+                KeyUpdate::Clear
+            },
+            now,
+        )?;
         report.targets_refreshed += 1;
     }
 
@@ -697,12 +766,13 @@ pub fn apply_import(
         });
     }
 
+    transaction.commit()?;
     Ok(report)
 }
 
 /// Select a share card as the test target of its provider in this
 /// environment. Creates or reuses the provider row, then upserts the target.
-/// Operator tuning (custom api key, min interval) survives a re-select; the
+/// Operator interval tuning survives a re-select; the
 /// share projection itself always comes from the card. Returns
 /// `(provider, target_id, created_target)`.
 pub fn select_share_card(
@@ -758,6 +828,11 @@ pub fn select_share_card(
     );
     match existing {
         Some(mut target) => {
+            let key = if target.share_id == card.share_id && target.base_url == card.base_url {
+                KeyUpdate::Keep
+            } else {
+                KeyUpdate::Clear
+            };
             target.base_url = card.base_url.clone();
             target.share_id = card.share_id.clone();
             target.protocols = card.protocols.clone();
@@ -765,10 +840,10 @@ pub fn select_share_card(
             target.model_responses = card.model_responses.clone();
             target.model_chat = card.model_chat.clone();
             target.model_generate_content = card.model_generate_content.clone();
-            if !target.notes.contains(AUTO_IMPORT_MARKER) {
+            if target.notes.is_empty() || target.notes.contains(AUTO_IMPORT_MARKER) {
                 target.notes = notes;
             }
-            store::update_target(conn, &target, KeyUpdate::Keep, now)?;
+            store::update_target(conn, &target, key, now)?;
             Ok((provider, target.id, false))
         }
         None => {
@@ -929,6 +1004,7 @@ mod tests {
             models: Vec::new(),
             model_policy: Some(crate::router_client::ShareModelPolicyView {
                 mode: "passthrough".into(),
+                request_filter: None,
             }),
             model_health_status: None,
             live_model_health_status: None,
@@ -1284,6 +1360,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_sync_rolls_back_every_projection() {
+        crate::db::Db::open_memory().unwrap().with(|c|{
+            let mut env=environment();
+            env.id=store::insert_environment(c,&env,1)?;
+            apply_import(c,&env,&plan_with(vec![card("codex_oauth","original")]),"first",2)?;
+            c.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON share_cards BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+            assert!(apply_import(c,&env,&plan_with(vec![card("new_type","new")]),"second",3).is_err());
+            assert_eq!(store::list_providers(c)?.len(),1);
+            assert_eq!(store::get_environment(c,env.id)?.unwrap().default_api_key,"first");
+            assert_eq!(store::list_share_cards(c)?[0].share_id,"original");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
     fn select_card_writes_target_and_preserves_operator_tuning() {
         let db = crate::db::Db::open_memory().unwrap();
         db.with(|conn| {
@@ -1317,7 +1408,10 @@ mod tests {
             let target = store::get_target(conn, target_id)?.unwrap();
             assert_eq!(target.share_id, "share-b");
             assert_eq!(target.min_interval_secs, 42);
-            assert_eq!(target.api_key, "custom-key");
+            assert!(
+                target.api_key.is_empty(),
+                "a credential must not follow a different Share"
+            );
             Ok(())
         })
         .unwrap();
@@ -1392,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_cards_retire_or_ghost_depending_on_target_reference() {
+    fn vanished_shares_are_deleted_and_target_cleared_without_survivor() {
         let db = crate::db::Db::open_memory().unwrap();
         db.with(|conn| {
             let mut env = environment();
@@ -1410,28 +1504,63 @@ mod tests {
                 3,
             )?;
 
-            // Both shares vanish from the Router: the selected one becomes a
-            // ghost so the operator sees why the column fails; the other is
-            // cleaned up.
+            // Both shares vanish: every card is deleted outright — no ghost
+            // state — and the target, with no surviving share to adopt, is
+            // cleared so the provider falls back to unconfigured.
             let report = apply_import(conn, &env, &plan_with(vec![]), "token", 4)?;
-            assert_eq!(report.cards_ghosted, 1);
-            assert_eq!(report.cards_retired, 1);
+            assert_eq!(report.cards_retired, 2);
+            assert_eq!(report.targets_cleared, 1);
+            assert_eq!(report.targets_auto_switched, 0);
+            assert!(
+                report.warnings.iter().any(|w| w.contains("已留空")),
+                "clear warning mentions the empty outcome"
+            );
             let remaining = store::list_share_cards_for_environment(conn, env_id)?;
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].share_id, "share-a");
-            assert!(!remaining[0].present, "ghost card");
+            assert_eq!(remaining.len(), 0, "no cards survive, ghosts included");
+            assert_eq!(report.providers_retired, 0);
+            assert!(store::list_providers(conn)?
+                .iter()
+                .any(|p| p.provider_type == "codex_oauth"));
+            Ok(())
+        })
+        .unwrap();
+    }
 
-            // And when it reappears, the same row turns present again.
-            apply_import(
+    #[test]
+    fn vanished_selected_share_requires_explicit_reselection() {
+        let db = crate::db::Db::open_memory().unwrap();
+        db.with(|conn| {
+            let mut env = environment();
+            let env_id = store::insert_environment(conn, &env, 1)?;
+            env.id = env_id;
+            let plan = plan_with(vec![
+                card("codex_oauth", "share-a"),
+                card("codex_oauth", "share-b"),
+            ]);
+            apply_import(conn, &env, &plan, "token", 2)?;
+            let cards = store::list_share_cards_for_environment(conn, env_id)?;
+            let provider = store::list_providers(conn)?
+                .into_iter()
+                .find(|p| p.provider_type == "codex_oauth")
+                .unwrap();
+            select_share_card(
+                conn,
+                cards.iter().find(|c| c.share_id == "share-a").unwrap(),
+                3,
+            )?;
+
+            // share-a vanishes while share-b survives: the survivor requires explicit selection.
+            let report = apply_import(
                 conn,
                 &env,
-                &plan_with(vec![card("codex_oauth", "share-a")]),
+                &plan_with(vec![card("codex_oauth", "share-b")]),
                 "token",
-                5,
+                4,
             )?;
-            let remaining = store::list_share_cards_for_environment(conn, env_id)?;
-            assert_eq!(remaining.len(), 1);
-            assert!(remaining[0].present);
+            assert_eq!(report.cards_retired, 1);
+            assert_eq!(report.targets_auto_switched, 0);
+            assert_eq!(report.targets_cleared, 1);
+            assert!(store::get_target_by_pair(conn, provider.id, env_id)?.is_none());
             Ok(())
         })
         .unwrap();

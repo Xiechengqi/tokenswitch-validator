@@ -3,100 +3,56 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">兼容矩阵</h1>
-  <span class="page-sub">Matrix · 行是 Agent，列是供应商</span>
+  <span class="page-sub">Share 直连 · 原始配置</span>
 </div>
 
-{% if env_options.is_empty() %}
+{% if live.env_options.is_empty() %}
 <div class="empty mt18">
-  还没有环境，矩阵无从谈起
+  还没有连接 Router
   <span class="empty-hint">先<a href="/admin/environments/new">添加 Router</a>，再在<a href="/admin/providers">供应商与目标</a>里确认接入点。</span>
 </div>
 {% else %}
 <div id="matrix-live">
-<div class="toolbar">
-  <div class="tabs" role="group" aria-label="环境切换">
-    {% for env in env_options %}
-    <a class="tab{% if env.current %} active{% endif %}" href="/admin/matrix?env={{ env.slug }}&filter={{ filter }}">{{ env.name }}</a>
-    {% endfor %}
-  </div>
-  <div class="spacer"></div>
-  <div class="tabs" role="group" aria-label="筛选">
-    <a class="tab{% if filter == "all" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=all">全部 <span class="count">{{ count_all }}</span></a>
-    <a class="tab{% if filter == "problem" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=problem">有问题 <span class="count">{{ count_problem }}</span></a>
-    <a class="tab{% if filter == "notrun" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=notrun">未运行 <span class="count">{{ count_notrun }}</span></a>
-    <a class="tab{% if filter == "stale" %} active{% endif %}" href="/admin/matrix?env={{ env_slug }}&filter=stale">已过期 <span class="count">{{ count_stale }}</span></a>
-  </div>
+{% include "web/matrix_head.html" %}
+<details class="schedule-panel"><summary>调度设置</summary>
+<div class="card mt10">
+  <form method="post" action="/admin/matrix/auto-config" class="auto-cfg">
+    <p class="small muted">仅供应商原生组合参与自动调度。暂停调度不影响目录同步。预算按 CLI 调用计，多轮预留两次，包含手工任务和重试。定时时区为验证服务本地时间。</p>
+    <label class="cfg-item cfg-check" title="每天按执行机本地时间跑一轮全部原生格">
+      <input type="checkbox" name="schedule_enabled"{% if schedule_enabled %} checked{% endif %}> 定时运行
+    </label>
+    <label class="cfg-item" title="执行机本地时间，daily@HH:MM">
+      <input type="time" class="input input-xs" name="schedule_time" value="{{ schedule_time }}">
+    </label>
+    <label class="cfg-item cfg-check" title="定时自动获取资源：扫描执行机器发现新/下架 CLI、同步 Router Share 卡片。独立于自动调度，默认开启">
+      <input type="checkbox" name="resource_sync_enabled"{% if resource_sync_enabled %} checked{% endif %}> 自动获取资源
+    </label>
+    <label class="cfg-item" title="每隔 N 分钟刷新一轮：重探测 CLI 版本、扫描机器、同步 Share 卡片">
+      间隔
+      <input type="number" required class="input input-xs num" name="version_check_mins" value="{{ version_check_mins }}" min="5" max="1440"> 分钟
+    </label>
+    <label class="cfg-item cfg-check" title="检测到 CLI 版本变化后自动复测该 Agent 的格子">
+      <input type="checkbox" name="auto_on_version"{% if auto_on_version %} checked{% endif %}> 版本变化复测
+    </label>
+    <label class="cfg-item">上游暂不可用时重试
+      <input type="number" required class="input input-xs num" name="retry_on_error" value="{{ retry_on_error }}" min="0" max="5"> 次
+    </label>
+    <label class="cfg-item">重试间隔
+      <input type="number" required class="input input-xs num" name="retry_backoff_secs" value="{{ retry_backoff_secs }}" min="10" max="86400"> 秒
+    </label>
+    <label class="cfg-item">每日调用预算
+      <input type="number" required class="input input-xs num" name="daily_budget" value="{{ daily_budget }}" min="1" max="100000">
+    </label>
+    <label class="cfg-item" title="结果超过 N 天标记「过期」并被自动调度复验。CLI 版本或二进制变化也会标记过期。设为较大值可放宽时间标准。">过期标准
+      <input type="number" required class="input input-xs num" name="stale_after_days" value="{{ stale_after_days }}" min="1" max="365"> 天
+    </label>
+    <button type="submit" class="btn btn-sm">保存</button>
+  </form>
 </div>
 
-<div class="card mt10 matrix-control">
-  <div>
-    <strong>自动调度{% if automation_enabled %}已启用{% else %}已停用{% endif %}</strong>
-    <div class="small muted">默认严格手工。即使打开全局开关，也只有单独启用「自动」的格子会被调度；手工启动永远可用。</div>
-  </div>
-  <button type="button" class="btn btn-sm" hx-post="/admin/matrix/auto" hx-swap="none">{% if automation_enabled %}停用自动调度{% else %}启用自动调度{% endif %}</button>
-</div>
-
-<div class="card matrix-scroll" style="padding:6px 0;">
-  <table class="matrix">
-    <thead>
-      <tr>
-        <th scope="col" class="corner"><span class="small muted">Agent ＼ 供应商</span></th>
-        {% for col in cols %}
-        <th scope="col">
-          <div class="col-head-name">{{ col.name }}</div>
-          <div class="col-head-type">{{ col.provider_type }}</div>
-          {% if !col.target_ok %}
-          <div class="col-head-meta"><a href="/admin/providers?provider={{ col.key }}">未配置目标 →</a></div>
-          {% else %}
-          <div class="col-head-meta">{{ col.protocols_text }}</div>
-          {% endif %}
-        </th>
-        {% endfor %}
-      </tr>
-    </thead>
-    <tbody>
-      {% for row in rows %}
-      <tr>
-        <th scope="row">
-          <div>{{ row.name }}</div>
-          <div class="row-head-meta">{{ row.protocol_short }}{% if !row.version.is_empty() %} · {{ row.version }}{% endif %}</div>
-        </th>
-        {% for cell in row.cells %}
-        <td>
-          <div class="cell-wrap">
-            <button type="button"
-                    class="cell-btn{% if cell.dim %} cell-dim{% endif %}"
-                    hx-get="{{ cell.drawer_url }}"
-                    hx-target="#drawer"
-                    hx-swap="innerHTML"
-                    aria-label="{{ cell.aria }}">
-              <span class="cell-state {{ cell.text_class }}">
-                <span aria-hidden="true">{{ cell.icon }}</span> {{ cell.state_label }}
-                {% if cell.stale %}<span class="stale-mark">过期</span>{% endif %}
-                {% if cell.regressed %}<span class="regress-mark">回归</span>{% endif %}
-              </span>
-              <span class="cell-meta">
-                {% for dot in cell.dots %}<span class="dot {{ dot.class }}" aria-hidden="true"></span>{% endfor %}
-                {% if !cell.rel_time.is_empty() %}<span>{{ cell.rel_time }}</span>{% endif %}
-              </span>
-            </button>
-            <div class="cell-actions" aria-label="格子控制">
-              {% if cell.active %}
-              <button type="button" class="cell-action cell-stop" hx-post="{{ cell.stop_url }}" hx-swap="none">停止</button>
-              {% else if cell.can_run %}
-              <button type="button" class="cell-action cell-start" hx-post="{{ cell.run_url }}" hx-swap="none">启动</button>
-              {% endif %}
-              <button type="button" class="cell-action{% if cell.auto_enabled %} cell-auto-on{% endif %}" hx-post="{{ cell.auto_url }}" hx-swap="none" title="是否允许自动调度这个格子">{% if cell.auto_enabled %}自动开{% else %}自动关{% endif %}</button>
-            </div>
-          </div>
-        </td>
-        {% endfor %}
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-<p class="small faint mt10">三个小点依次是：基础对话、工具调用、多轮续聊。列头 M/R/C/G 分别是 Messages/Responses/Chat/Gemini；格内“无 Responses”等表示当前目标声明未开放该协议。点击格子查看具体原因；鼠标悬停格子可启动/停止，或单独开关自动调度。状态会通过 SSE 实时刷新。</p>
+</details>
+<div class="matrix-tools"><input class="input" type="search" placeholder="搜索 Agent 或供应商" aria-label="搜索 Agent 或供应商" id="matrix-search"><label><input type="checkbox" id="only-hits"> 只看命中</label><button class="btn btn-sm" id="matrix-view" type="button">切换布局</button><span id="live-status" role="status"></span></div>
+{% include "web/matrix_grid.html" %}
 </div>
 {% endif %}
 {% endblock %}

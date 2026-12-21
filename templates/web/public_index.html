@@ -6,160 +6,174 @@
 <title>TokenSwitch Validator · Public compatibility matrix</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <style>
+  /* Hallmark · component: bookmark tab-strip · genre: modern-minimal (apple) · theme: apple-neutral
+   * states: default · hover · focus-visible · active · selected
+   * contrast: pass */
   :root {
     color-scheme: light;
-    --bg: #FAFAFA;
-    --fg: #0F172A;
-    --muted: #F1F5F9;
-    --muted-fg: #64748B;
-    --border: #E2E8F0;
-    --input: #CBD5E1;
+    /* Apple palette: warm neutral grays, signature near-black, system blue */
+    --bg: #F5F5F7;
+    --fg: #1D1D1F;
+    --muted: #F5F5F7;
+    --muted-fg: #86868B;
+    --border: rgba(0, 0, 0, .08);
+    --input: #D2D2D7;
     --card: #FFFFFF;
-    --ring: #0052FF;
-    --accent: #0052FF;
-    --accent-2: #4D7CFF;
+    --ring: #0071E3;
+    --accent: #0071E3;
+    --code-bg: #F5F5F7;
+    --code-fg: #1D1D1F;
+    --tab-hover-bg: rgba(255, 255, 255, .55);
+    --sheet-shadow: 0 2px 8px rgba(0, 0, 0, .03), 0 12px 32px rgba(0, 0, 0, .06);
   }
   * { box-sizing: border-box; }
+  html, body { overflow-x: clip; }
   body {
     margin: 0;
-    background:
-      radial-gradient(circle at 88% 8%, rgba(0, 82, 255, .08), transparent 28rem),
-      radial-gradient(circle at 8% 78%, rgba(77, 124, 255, .07), transparent 24rem),
-      var(--bg);
+    min-height: 100dvh;
+    display: grid;
+    grid-template-rows: 1fr auto;
+    background: var(--bg);
     color: var(--fg);
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, ui-sans-serif, system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
-  main { width: min(1060px, calc(100% - 32px)); margin: 0 auto; padding: 56px 0 72px; }
-  .eyebrow {
-    display: inline-flex; align-items: center; gap: 8px;
-    border: 1px solid rgba(0, 82, 255, .22); border-radius: 999px;
-    padding: 4px 10px; color: var(--accent); background: rgba(0, 82, 255, .055);
-    font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    letter-spacing: .14em; text-transform: uppercase;
+  /* margin:auto in a grid container centers on both axes and degrades to
+     top-aligned scrolling when the card outgrows the viewport. */
+  main { margin: auto; width: fit-content; min-width: 60%; max-width: 80%; padding: 48px 0; }
+
+  /* ---- bookmark tabs: pure-CSS radio tabs (CSP forbids inline scripts).
+     Radios stay in normal flow at zero size so label clicks never scroll-jump. ---- */
+  .etab {
+    appearance: none; display: block;
+    width: 0; height: 0; margin: 0; padding: 0; border: 0; opacity: 0;
   }
-  .eyebrow::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
-  h1 { margin: 18px 0 12px; max-width: 780px; font-size: clamp(38px, 6vw, 64px); line-height: 1.04; letter-spacing: -.025em; font-weight: 750; }
-  .gradient { background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .lede { max-width: 720px; margin: 0; color: var(--muted-fg); font-size: 18px; }
-  .panel {
-    margin-top: 34px; padding: clamp(18px, 3vw, 28px);
-    background: rgba(255, 255, 255, .86); border: 1px solid var(--border);
-    border-radius: 22px; box-shadow: 0 18px 48px rgba(15, 23, 42, .08);
-    backdrop-filter: blur(12px);
+
+  .tabrow {
+    display: flex; gap: 2px; padding: 0 16px;
+    position: relative; z-index: 2; margin-bottom: -1px;
+    overflow-x: auto; scrollbar-width: none;
   }
-  .panel-header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
-  h2 { margin: 0; font-size: 20px; line-height: 1.25; letter-spacing: -.01em; }
-  .hint { margin: 4px 0 0; color: var(--muted-fg); font-size: 13px; }
-  .env { color: var(--muted-fg); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .matrix-frame {
-    overflow: auto; padding: 14px; border: 1px solid var(--border); border-radius: 16px;
-    background: linear-gradient(180deg, #fff, #F8FAFC);
+  .tabrow::-webkit-scrollbar { display: none; }
+  .tabrow label {
+    flex: none; position: relative;
+    padding: 9px 15px 10px;
+    border: 1px solid transparent; border-bottom: none;
+    border-radius: 12px 12px 0 0;
+    background: transparent; color: var(--muted-fg);
+    font-size: 13px; font-weight: 500; letter-spacing: -.01em;
+    cursor: pointer; user-select: none;
+    transition: color .18s ease, background-color .18s ease;
   }
-  .matrix-frame img, .matrix-frame iframe { display: block; max-width: none; border: 0; }
-  .empty {
-    padding: 30px; border: 1px dashed var(--input); border-radius: 14px;
-    color: var(--muted-fg); text-align: center; background: #fff;
+  .tabrow label:hover { color: var(--fg); background: var(--tab-hover-bg); }
+  .tabrow label:active { transform: translateY(1px); }
+  #et-preview:checked ~ .tabrow label[for="et-preview"],
+  #et-md:checked ~ .tabrow label[for="et-md"],
+  #et-img:checked ~ .tabrow label[for="et-img"],
+  #et-ifr:checked ~ .tabrow label[for="et-ifr"],
+  #et-json:checked ~ .tabrow label[for="et-json"],
+  #et-theme:checked ~ .tabrow label[for="et-theme"] {
+    background: var(--card); border-color: var(--border); color: var(--fg);
+    font-weight: 600;
+    box-shadow: inset 0 2px 0 var(--accent);
+    cursor: default;
   }
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 22px; }
-  .card { min-width: 0; padding: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 8px 24px rgba(15, 23, 42, .05); }
-  .card h3 { margin: 0 0 8px; font-size: 14px; }
-  .card p { margin: 0 0 12px; color: var(--muted-fg); font-size: 13px; }
+  #et-preview:focus-visible ~ .tabrow label[for="et-preview"],
+  #et-md:focus-visible ~ .tabrow label[for="et-md"],
+  #et-img:focus-visible ~ .tabrow label[for="et-img"],
+  #et-ifr:focus-visible ~ .tabrow label[for="et-ifr"],
+  #et-json:focus-visible ~ .tabrow label[for="et-json"],
+  #et-theme:focus-visible ~ .tabrow label[for="et-theme"] {
+    outline: 2px solid var(--ring); outline-offset: -2px;
+  }
+
+  /* ---- single-layer sheet: panes sit directly inside, no nested cards ---- */
+  .sheet {
+    position: relative; z-index: 1;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 20px; box-shadow: var(--sheet-shadow);
+    padding: clamp(18px, 3vw, 30px);
+  }
+  .pane { display: none; }
+  #et-preview:checked ~ .sheet .pane-preview,
+  #et-md:checked ~ .sheet .pane-md,
+  #et-img:checked ~ .sheet .pane-img,
+  #et-ifr:checked ~ .sheet .pane-ifr,
+  #et-json:checked ~ .sheet .pane-json,
+  #et-theme:checked ~ .sheet .pane-theme { display: block; }
+  .pane-preview table {width:100%;table-layout:fixed;overflow-wrap:anywhere;text-align:left;} details {margin-bottom:1rem;} summary {cursor:pointer;}
+  .pane-preview img { display: block; width: 100%; height: auto; border: 0; }
+
   pre {
-    margin: 0; padding: 13px 14px; overflow-x: auto;
-    border: 1px solid var(--border); border-radius: 12px; background: #F8FAFC;
-    color: #334155; font: 12px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    margin: 0; padding: 16px 18px; overflow-x: auto;
+    border: none; border-radius: 14px; background: var(--code-bg);
+    color: var(--code-fg); font: 12.5px/1.7 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
     white-space: pre-wrap; overflow-wrap: anywhere;
   }
-  .links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
-  a.button {
-    display: inline-flex; align-items: center; min-height: 36px; padding: 0 13px;
-    border: 1px solid var(--input); border-radius: 10px; background: var(--card);
-    color: var(--fg); box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
-    font-size: 13px; font-weight: 600; text-decoration: none;
+  .empty {
+    padding: 30px; border: 1px dashed var(--input); border-radius: 14px;
+    color: var(--muted-fg); text-align: center;
   }
-  a.button:hover { background: var(--muted); border-color: #94A3B8; }
-  a.button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
-  footer { margin-top: 28px; color: var(--muted-fg); font-size: 12px; }
+  footer {
+    padding: 16px 0 20px;
+    text-align: center;
+    font-size: 12px; color: var(--muted-fg);
+  }
+  footer a {
+    color: inherit; text-decoration: none;
+    border-radius: 4px;
+    transition: color .18s ease;
+  }
+  footer a:hover { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+  footer a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  footer .sep { margin: 0 10px; color: var(--input); user-select: none; }
   code.inline { padding: 1px 5px; border-radius: 6px; background: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  @media (max-width: 760px) {
-    main { padding-top: 36px; }
-    .grid { grid-template-columns: 1fr; }
-  }
 </style>
 </head>
 <body>
 <main>
-  <span class="eyebrow">Public status embed</span>
-  <h1>TokenSwitch compatibility <span class="gradient">matrix</span></h1>
-  <p class="lede">A live, read-only view of which Agent CLI and provider combinations currently pass the TokenSwitch validation scenarios. Embed it in documentation, dashboards, or a README.</p>
+  <section class="shell">
+    <input class="etab" type="radio" name="etab" id="et-preview" checked>
+    <input class="etab" type="radio" name="etab" id="et-md">
+    <input class="etab" type="radio" name="etab" id="et-img">
+    <input class="etab" type="radio" name="etab" id="et-ifr">
+    <input class="etab" type="radio" name="etab" id="et-json">
+    <input class="etab" type="radio" name="etab" id="et-theme">
+    <div class="tabrow" role="tablist" aria-label="Embed format">
+      <label for="et-preview" role="tab">Preview</label>
+      <label for="et-md" role="tab">Markdown</label>
+      <label for="et-img" role="tab">HTML image</label>
+      <label for="et-ifr" role="tab">HTML iframe</label>
+      <label for="et-json" role="tab">JSON API</label>
+      <label for="et-theme" role="tab">Theme-aware</label>
+    </div>
 
-  <section class="panel" aria-labelledby="preview-title">
-    <div class="panel-header">
-      <div>
-        <h2 id="preview-title">Live preview</h2>
-        <p class="hint">Environment <code class="inline">{{ env_slug }}</code> · updates when the public matrix revision changes</p>
+    {% if has_public_env %}<p>Share 直连 · 原始配置 · 仅显示当前配置最近一次已完成验证。<a href="/embed/matrix.md?env={{ env_slug }}">文字矩阵</a> · <a href="/embed/failures.md?env={{ env_slug }}">失败摘要</a> · <a href="{{ status_url }}">状态</a></p>{% endif %}
+    <div class="sheet">
+      <div class="pane pane-preview">
+        {% if has_public_env %}
+        <p>{{ coverage }}</p>
+        <details><summary>查看实测结果列表</summary><table><thead><tr><th>Agent</th><th>供应商</th><th>结论</th></tr></thead>
+        <tbody>{% for r in results %}<tr><td>{{ r.0 }}</td><td>{{ r.1 }}</td><td>{{ r.2 }}</td></tr>{% endfor %}</tbody></table></details>
+        <img src="{{ preview_light_src }}" alt="TokenSwitch compatibility matrix preview">
+        {% else %}
+        <div class="empty">
+          No public environment has been published yet. The examples below use the conventional <code class="inline">default</code> environment slug and will start working once that environment is made public.
+        </div>
+        {% endif %}
       </div>
-      <span class="env">{{ public_base_url }}</span>
-    </div>
-    {% if has_public_env %}
-    <div class="matrix-frame">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="{{ matrix_dark_src }}">
-        <img src="{{ matrix_light_src }}" alt="TokenSwitch compatibility matrix preview">
-      </picture>
-    </div>
-    {% else %}
-    <div class="empty">
-      No public environment has been published yet. The examples below use the conventional <code class="inline">default</code> environment slug and will start working once that environment is made public.
-    </div>
-    {% endif %}
-    <div class="links">
-      <a class="button" href="{{ matrix_src }}">Open SVG</a>
-      <a class="button" href="{{ json_url }}">Open JSON</a>
-      <a class="button" href="{{ status_url }}">Service status</a>
+      <div class="pane pane-md"><pre><code>{{ markdown_snippet }}</code></pre></div>
+      <div class="pane pane-img"><pre><code>{{ img_snippet }}</code></pre></div>
+      <div class="pane pane-ifr"><pre><code>{{ iframe_snippet }}</code></pre></div>
+      <div class="pane pane-json"><pre><code>{{ json_url }}</code></pre></div>
+      <div class="pane pane-theme"><pre><code>{{ theme_snippet }}</code></pre></div>
     </div>
   </section>
-
-  <section class="grid" aria-label="Embedding examples">
-    <article class="card">
-      <h3>Markdown / README</h3>
-      <p>Use an image link. It works on GitHub, documentation sites, and most Markdown renderers.</p>
-      <pre><code>{{ markdown_snippet }}</code></pre>
-    </article>
-    <article class="card">
-      <h3>HTML image</h3>
-      <p>Use this when a page should link back to the public validator landing page.</p>
-      <pre><code>{{ img_snippet }}</code></pre>
-    </article>
-    <article class="card">
-      <h3>HTML iframe</h3>
-      <p>Suitable for internal dashboards that keep the matrix visible inside a larger page.</p>
-      <pre><code>{{ iframe_snippet }}</code></pre>
-    </article>
-    <article class="card">
-      <h3>JSON API</h3>
-      <p>Render the same public data with your own component. The response is structurally limited to public matrix fields.</p>
-      <pre><code>{{ json_url }}</code></pre>
-    </article>
-  </section>
-
-  <section class="panel" aria-labelledby="theme-title">
-    <div class="panel-header">
-      <div>
-        <h2 id="theme-title">Theme-aware embedding</h2>
-        <p class="hint"><code class="inline">theme=auto</code> follows the viewer; fixed <code class="inline">light</code> and <code class="inline">dark</code> variants are also available.</p>
-      </div>
-    </div>
-    <pre><code>&lt;picture&gt;
-  &lt;source media="(prefers-color-scheme: dark)" srcset="{{ matrix_dark_src }}"&gt;
-  &lt;img src="{{ matrix_light_src }}" alt="TokenSwitch compatibility matrix"&gt;
-&lt;/picture&gt;</code></pre>
-  </section>
-
-  <footer>
-    Public endpoints expose only environment, Agent/provider identity, validation state, scenario reason codes, timestamps, freshness and regression markers. They do not expose target endpoints, credentials, commands, output excerpts or notes.
-  </footer>
 </main>
+<footer>
+  <a href="https://tokenswitch.org/" target="_blank" rel="noopener">TokenSwitch</a><span class="sep">&middot;</span><a href="https://x.com/tokenswitch" target="_blank" rel="noopener" aria-label="TokenSwitch on X">X</a><span class="sep">&middot;</span><a href="/llms.txt">llms.txt</a>
+</footer>
 </body>
 </html>

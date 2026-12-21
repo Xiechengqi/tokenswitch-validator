@@ -11,6 +11,33 @@ use crate::models::{
 };
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+// Individual store operations can join a larger atomic import. The outer
+// transaction owns rollback when an inner operation propagates an error.
+struct WriteScope<'a>(&'a Connection, Option<rusqlite::Transaction<'a>>);
+impl<'a> WriteScope<'a> {
+    fn begin(c: &'a Connection) -> rusqlite::Result<Self> {
+        Ok(Self(
+            c,
+            if c.is_autocommit() {
+                Some(c.unchecked_transaction()?)
+            } else {
+                None
+            },
+        ))
+    }
+    fn commit(self) -> rusqlite::Result<()> {
+        if let Some(tx) = self.1 {
+            tx.commit()?;
+        }
+        Ok(())
+    }
+}
+impl std::ops::Deref for WriteScope<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0
+    }
+}
 
 /// Environment slugs are URL identifiers: `^[a-z0-9-]{1,32}$`.
 pub fn valid_slug(slug: &str) -> bool {
@@ -76,7 +103,7 @@ fn environment_from_row(row: &Row<'_>) -> rusqlite::Result<Environment> {
 /// write path keeps the bump atomic with the insert.
 pub fn insert_environment(conn: &Connection, env: &Environment, now: i64) -> Result<i64> {
     ensure!(valid_slug(&env.slug), "invalid environment slug");
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     tx.execute(
         "INSERT INTO environments (
            slug, name, router_url, admin_email, default_base_url, default_api_key, read_token,
@@ -116,7 +143,7 @@ pub fn update_environment(
     now: i64,
 ) -> Result<bool> {
     ensure!(valid_slug(&env.slug), "invalid environment slug");
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let current = tx
         .query_row(
             "SELECT default_api_key, read_token FROM environments WHERE id = ?1",
@@ -166,7 +193,7 @@ pub fn update_environment(
 /// useful per-environment revision left to bump; the transaction still keeps
 /// the delete and its cascades atomic.
 pub fn delete_environment(conn: &Connection, id: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let rows = tx.execute("DELETE FROM environments WHERE id = ?1", [id])?;
     tx.commit()?;
     Ok(rows > 0)
@@ -242,7 +269,7 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
 }
 
 pub fn insert_agent(conn: &Connection, agent: &Agent, now: i64) -> Result<i64> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     tx.execute(
         "INSERT INTO agents (
            key, name, client_family, router_agent_key, protocol, preset_key, binary_path,
@@ -283,7 +310,7 @@ pub fn insert_agent(conn: &Connection, agent: &Agent, now: i64) -> Result<i64> {
 }
 
 pub fn update_agent(conn: &Connection, agent: &Agent, now: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let rows = tx.execute(
         "UPDATE agents SET
            key = ?2, name = ?3, client_family = ?4, router_agent_key = ?5,
@@ -330,7 +357,7 @@ pub fn update_agent(conn: &Connection, agent: &Agent, now: i64) -> Result<bool> 
 }
 
 pub fn delete_agent(conn: &Connection, id: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let rows = tx.execute("DELETE FROM agents WHERE id = ?1", [id])?;
     if rows > 0 {
         bump_all_revisions(&tx)?;
@@ -338,7 +365,6 @@ pub fn delete_agent(conn: &Connection, id: i64) -> Result<bool> {
     tx.commit()?;
     Ok(rows > 0)
 }
-
 
 // ---------------------------------------------------------------------------
 // Machines and per-agent assignment (M2)
@@ -358,13 +384,17 @@ fn machine_from_row(row: &Row<'_>) -> rusqlite::Result<Machine> {
     })
 }
 
-pub fn upsert_machine(conn: &Connection, ip: &str, now: i64) -> Result<i64> {
+pub fn upsert_machine(conn: &Connection, ip: &str, ssh_port: i64, now: i64) -> Result<i64> {
     let ip = ip.trim();
     ensure!(!ip.is_empty(), "machine ip must not be empty");
+    ensure!(
+        (1..=65535).contains(&ssh_port),
+        "machine ssh port must be within 1-65535"
+    );
     conn.execute(
-        "INSERT INTO machines (ip, created_at, updated_at) VALUES (?1, ?2, ?2)
-         ON CONFLICT(ip) DO UPDATE SET updated_at = excluded.updated_at",
-        params![ip, now],
+        "INSERT INTO machines (ip, ssh_port, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(ip) DO UPDATE SET ssh_port = excluded.ssh_port, updated_at = excluded.updated_at",
+        params![ip, ssh_port, now],
     )?;
     Ok(conn.query_row("SELECT id FROM machines WHERE ip = ?1", [ip], |r| r.get(0))?)
 }
@@ -396,7 +426,7 @@ pub fn list_machines(conn: &Connection) -> Result<Vec<Machine>> {
 }
 
 pub fn delete_machine(conn: &Connection, id: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     // Without its machine a remote path must never silently become a local
     // path on the validator host. Disable affected rows before cascading the
     // assignment rows away.
@@ -413,7 +443,12 @@ pub fn delete_machine(conn: &Connection, id: i64) -> Result<bool> {
     Ok(rows > 0)
 }
 
-pub fn assign_agent_machine(conn: &Connection, agent_id: i64, machine_id: i64, now: i64) -> Result<()> {
+pub fn assign_agent_machine(
+    conn: &Connection,
+    agent_id: i64,
+    machine_id: i64,
+    now: i64,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO agent_machines (agent_id, machine_id, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(agent_id) DO UPDATE SET machine_id = excluded.machine_id, updated_at = excluded.updated_at",
@@ -431,7 +466,9 @@ pub fn machine_for_agent(conn: &Connection, agent_id: i64) -> Result<Option<Mach
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(conn.query_row(&sql, [agent_id], machine_from_row).optional()?)
+    Ok(conn
+        .query_row(&sql, [agent_id], machine_from_row)
+        .optional()?)
 }
 
 pub fn agent_machine_pairs(conn: &Connection) -> Result<Vec<(i64, i64)>> {
@@ -462,28 +499,24 @@ pub fn set_cell_auto_enabled(
     Ok(())
 }
 
-pub fn cell_auto_enabled(
+/// Every explicit per-cell automation state of one environment, keyed by
+/// `(agent_id, provider_id)`. Cells without a row are absent here; their
+/// effective state is the native-pair default, which only the caller can
+/// compute because it needs the agent/provider rows.
+pub fn cell_auto_states(
     conn: &Connection,
     environment_id: i64,
-    agent_id: i64,
-    provider_id: i64,
-) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT auto_enabled FROM cell_controls WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3",
-            params![environment_id, agent_id, provider_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?
-        .unwrap_or(false))
-}
-
-pub fn cell_auto_map(conn: &Connection, environment_id: i64) -> Result<std::collections::HashSet<(i64, i64)>> {
+) -> Result<std::collections::HashMap<(i64, i64), bool>> {
     let mut stmt = conn.prepare(
-        "SELECT agent_id, provider_id FROM cell_controls WHERE environment_id = ?1 AND auto_enabled != 0",
+        "SELECT agent_id, provider_id, auto_enabled FROM cell_controls WHERE environment_id = ?1",
     )?;
-    let rows = stmt.query_map([environment_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
+    let rows = stmt.query_map([environment_id], |row| {
+        Ok((
+            (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?)
 }
 
 pub fn get_agent(conn: &Connection, id: i64) -> Result<Option<Agent>> {
@@ -521,7 +554,7 @@ fn provider_from_row(row: &Row<'_>) -> rusqlite::Result<Provider> {
 }
 
 pub fn insert_provider(conn: &Connection, provider: &Provider, now: i64) -> Result<i64> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     tx.execute(
         "INSERT INTO providers (
            key, name, name_en, provider_type, family_id, icon, enabled, public,
@@ -548,7 +581,7 @@ pub fn insert_provider(conn: &Connection, provider: &Provider, now: i64) -> Resu
 }
 
 pub fn update_provider(conn: &Connection, provider: &Provider, now: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let rows = tx.execute(
         "UPDATE providers SET
            key = ?2, name = ?3, name_en = ?4, provider_type = ?5, family_id = ?6,
@@ -579,7 +612,7 @@ pub fn update_provider(conn: &Connection, provider: &Provider, now: i64) -> Resu
 }
 
 pub fn delete_provider(conn: &Connection, id: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let rows = tx.execute("DELETE FROM providers WHERE id = ?1", [id])?;
     if rows > 0 {
         bump_all_revisions(&tx)?;
@@ -631,7 +664,7 @@ fn target_from_row(row: &Row<'_>) -> rusqlite::Result<Target> {
 
 pub fn insert_target(conn: &Connection, target: &Target, now: i64) -> Result<i64> {
     let protocols = target.protocols_csv();
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     tx.execute(
         "INSERT INTO targets (
            provider_id, environment_id, base_url, api_key, share_id, protocols,
@@ -672,7 +705,7 @@ pub fn update_target(
     now: i64,
 ) -> Result<bool> {
     let protocols = target.protocols_csv();
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let current = tx
         .query_row(
             "SELECT environment_id, api_key FROM targets WHERE id = ?1",
@@ -722,7 +755,7 @@ pub fn update_target(
 }
 
 pub fn delete_target(conn: &Connection, id: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = WriteScope::begin(conn)?;
     let environment_id = tx
         .query_row(
             "SELECT environment_id FROM targets WHERE id = ?1",
@@ -933,19 +966,17 @@ pub fn upsert_share_card(conn: &Connection, card: &ShareCard, now: i64) -> Resul
 }
 
 /// After a sync, rows of this environment whose (share_id, provider_type) is
-/// not in `seen` are stale. Stale rows still referenced by a target in this
-/// environment become ghosts (`present = 0`); unreferenced ones are deleted.
-/// Returns (ghosted, deleted).
+/// not in `seen` are stale and deleted outright — a Share that disappeared
+/// upstream must not linger as a ghost. Legacy ghost rows (`present = 0`)
+/// are cleaned up here as well. Returns the deleted rows so the caller can
+/// re-home targets that referenced them.
 pub fn retire_absent_share_cards(
     conn: &Connection,
     environment_id: i64,
     seen: &std::collections::HashSet<(String, String)>,
-) -> Result<(usize, usize)> {
-    let mut ghosted = 0usize;
-    let mut deleted = 0usize;
-    let mut stmt = conn.prepare(
-        "SELECT id, share_id, provider_type FROM share_cards WHERE environment_id = ?1 AND present = 1",
-    )?;
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT id, share_id, provider_type FROM share_cards WHERE environment_id = ?1")?;
     let rows = stmt
         .query_map([environment_id], |row| {
             Ok((
@@ -955,29 +986,22 @@ pub fn retire_absent_share_cards(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleted = Vec::new();
     for (id, share_id, provider_type) in rows {
         if seen.contains(&(share_id.clone(), provider_type.clone())) {
             continue;
         }
-        let referenced: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM targets t JOIN providers p ON p.id = t.provider_id
-             WHERE t.environment_id = ?1 AND t.share_id = ?2 AND lower(p.provider_type) = lower(?3)",
-            params![environment_id, share_id, provider_type],
-            |row| row.get(0),
-        )?;
-        if referenced > 0 {
-            conn.execute("UPDATE share_cards SET present = 0 WHERE id = ?1", [id])?;
-            ghosted += 1;
-        } else {
-            conn.execute("DELETE FROM share_cards WHERE id = ?1", [id])?;
-            deleted += 1;
-        }
+        conn.execute("DELETE FROM share_cards WHERE id = ?1", [id])?;
+        deleted.push((share_id, provider_type));
     }
-    Ok((ghosted, deleted))
+    Ok(deleted)
 }
 
 pub fn get_share_card(conn: &Connection, id: i64) -> Result<Option<ShareCard>> {
-    let sql = format!("SELECT {} FROM share_cards WHERE id = ?1", SHARE_CARD_COLUMNS);
+    let sql = format!(
+        "SELECT {} FROM share_cards WHERE id = ?1",
+        SHARE_CARD_COLUMNS
+    );
     Ok(conn.query_row(&sql, [id], share_card_from_row).optional()?)
 }
 
@@ -1004,7 +1028,7 @@ pub fn list_share_cards_for_environment(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-const CELL_COLUMNS: &str ="id, run_id, environment_id, agent_id, provider_id, status, summary, \
+const CELL_COLUMNS: &str = "id, run_id, environment_id, agent_id, provider_id, status, summary, \
      agent_version, binary_sha256, protocol, model, base_host, share_id, router_version, \
      reconcile_status, reconcile_detail, input_tokens, output_tokens, started_at, finished_at, \
      duration_ms, created_at";
@@ -1049,6 +1073,16 @@ fn cell_result_from_row(row: &Row<'_>) -> rusqlite::Result<CellResult> {
 /// Return the newest result for every `(agent_id, provider_id)` cell in one
 /// environment. The grouping keys and `MAX(id)` match `idx_cell_latest`, whose
 /// columns are `(environment_id, agent_id, provider_id, id DESC)`.
+pub fn execution_context(conn: &Connection, env: i64, agent: i64, provider: i64) -> Result<String> {
+    Ok(conn.query_row("SELECT context FROM execution_contexts WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3",params![env,agent,provider],|row|row.get(0)).optional()?.unwrap_or_default())
+}
+
+pub fn conclusions(conn: &Connection, env: i64) -> Result<Vec<CellResult>> {
+    let mut stmt=conn.prepare(&format!("SELECT {CELL_COLUMNS} FROM recent_conclusions WHERE environment_id=?1 AND cli_mode='default' ORDER BY id DESC"))?;
+    let rows = stmt.query_map([env], cell_result_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn latest_cell_results(conn: &Connection, env_id: i64) -> Result<Vec<CellResult>> {
     latest_cell_results_in_mode(conn, env_id, "default")
 }
@@ -1064,7 +1098,7 @@ pub fn cell_result_in_mode(
     let sql = format!(
         "SELECT {CELL_COLUMNS} FROM cell_results
          WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3
-           AND cli_mode=?4 AND (?5 IS NULL OR run_id=?5)
+           AND cli_mode=?4 AND (run_id=?5 OR (?5 IS NULL AND status NOT IN ('running','queued','cancelled') AND id IN (SELECT id FROM current_results WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3)))
          ORDER BY id DESC LIMIT 1"
     );
     Ok(conn
@@ -1083,14 +1117,12 @@ fn latest_cell_results_in_mode(
 ) -> Result<Vec<CellResult>> {
     let sql = format!(
         "SELECT {cols}
-           FROM cell_results AS c
-           JOIN (
-             SELECT agent_id, provider_id, MAX(id) AS latest_id
-             FROM cell_results
-             WHERE environment_id = ?1 AND cli_mode = ?2
-             GROUP BY agent_id, provider_id
-           ) AS latest
-             ON latest.latest_id = c.id
+           FROM execution_contexts x CROSS JOIN cell_results c
+           WHERE x.environment_id=?1 AND c.id=(
+               SELECT r.id FROM cell_results r WHERE r.environment_id=x.environment_id
+               AND r.agent_id=x.agent_id AND r.provider_id=x.provider_id
+               AND r.cli_mode=?2 AND r.execution_context=x.context AND r.status!='cancelled'
+               ORDER BY r.id DESC LIMIT 1)
           ORDER BY c.agent_id, c.provider_id",
         cols = CELL_COLUMNS
             .split(", ")
@@ -1233,6 +1265,11 @@ pub fn load_settings(conn: &Connection) -> Result<Settings> {
             defaults.public_rate_limit_per_min,
         ),
         schedule: settings_string(&values, "schedule", &defaults.schedule),
+        resource_sync_enabled: settings_bool(
+            &values,
+            "resource_sync_enabled",
+            defaults.resource_sync_enabled,
+        ),
         auto_run_on_version_change: settings_bool(
             &values,
             "auto_run_on_version_change",
@@ -1554,6 +1591,7 @@ mod tests {
             let agent2 = insert_agent(conn, &agent("a2"), 1)?;
             let provider1 = insert_provider(conn, &provider("p1"), 1)?;
             let provider2 = insert_provider(conn, &provider("p2"), 1)?;
+            for pid in [provider1,provider2]{ insert_target(conn,&target(pid,env_id),1)?; }
             conn.execute(
                 "INSERT INTO runs (id, environment_id, scope, scenarios, trigger, status, created_at)
                  VALUES (1, ?1, 'all', 'basic', 'manual', 'done', 1)",
@@ -1589,6 +1627,11 @@ mod tests {
             assert_eq!(a1p1.id, 2);
             assert_eq!(a1p1.status, CellStatus::Pass);
             assert_eq!(a1p1.reconcile_status, Some(ReconcileStatus::Matched));
+            assert_eq!(conclusions(conn,env_id)?.len(),4);
+            conn.execute("UPDATE targets SET share_id='replacement' WHERE provider_id=?1",[provider1])?;
+            assert_eq!(conclusions(conn,env_id)?.len(),1);
+            assert!(cell_result_in_mode(conn,env_id,agent1,provider1,"default",None)?.is_none());
+            assert!(cell_result_in_mode(conn,env_id,agent1,provider1,"default",Some(1))?.is_some());
             assert!(latest
                 .iter()
                 .any(|c| c.agent_id == agent1 && c.provider_id == provider2 && c.id == 3));

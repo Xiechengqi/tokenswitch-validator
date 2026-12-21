@@ -2,12 +2,13 @@
   <div class="drawer-title">{{ title }}</div>
   <button type="button" class="icon-btn" data-drawer-close aria-label="关闭 / Close">✕</button>
 </div>
-{% if zen_cli %}
+{% if historical %}<p class="small muted mb14">历史记录 · 只读</p>{% else if zen_cli %}
 <div class="flex flex-wrap mb14">
   <span class="badge st-muted">{% if recommended %}推荐连接{% else %}原始配置{% endif %}</span>
   <button type="button" class="btn" hx-get="{{ mode_link }}" hx-target="#drawer">{% if recommended %}查看原始配置{% else %}查看推荐连接{% endif %} · {{ mode_status }}</button>
 </div>
-<p class="small muted mb14">两组结果独立保存。公开矩阵使用原始配置。推荐连接按当前 Share 目录生成，仅在测试沙箱生效。</p>
+<p class="small muted mb14">OpenCode 要求在其客户端内使用免费聊天模型。收到 free_lane_gate 后请停止测试，等待结束也不保证放行。</p>
+<p class="small muted mb14">两组结果独立保存。公开矩阵使用原始配置。推荐连接按当前 Share 目录生成。两种模式都只在测试沙箱内关闭内置 Codex 模板的流重试。</p>
 {% endif %}
 <div class="flex flex-wrap mb14" style="gap:6px;">
   <span class="badge {{ state_class }}">{{ state_label }}</span>
@@ -21,7 +22,9 @@
 
 <dl class="kv mb14">
   {% if version > 0 %}<dt>判定版本</dt><dd>v{{ version }}</dd>{% endif %}
+  <dt>执行机器</dt><dd>{{ host }}</dd>
   <dt>Agent</dt><dd>{{ agent_text }}</dd>
+  <dt>实测入口</dt><dd>Share 直连 · {{ share_id }}</dd>
   <dt>供应商</dt><dd>{{ provider_text }}</dd>
   {% if !model_text.is_empty() %}<dt>模型</dt><dd class="mono small">{{ model_text }}</dd>{% endif %}
   {% if !reconcile_text.is_empty() %}<dt>{% if version == 1 %}原始对账{% else %}对账{% endif %}</dt><dd>{{ reconcile_text }}</dd>{% endif %}
@@ -53,14 +56,19 @@
 {% if history.is_empty() %}
 <p class="small faint">没有更早的记录。最近 20 次的状态会显示在这里。</p>
 {% else %}
-<div class="flex" aria-label="最近结果历史">
-  {% for h in history %}<span class="hist-dot {{ h }}" title=""></span>{% endfor %}
+<div class="history-links" aria-label="最近结果历史">
+  {% for h in history %}<a href="/admin/runs/{{ h.0 }}">#{{ h.0 }} · {{ h.1 }} UTC</a>{% endfor %}
 </div>
 {% endif %}
 
+{% if !historical %}
 <div class="form-actions mt18">
-  <button type="button" class="btn"
-          hx-post="/admin/cells/{{ env_slug }}/{{ agent_key }}/{{ provider_key }}/run?recommended={{ recommended }}"
-          hx-swap="none">{% if recommended %}运行推荐连接{% else %}重新运行{% endif %}</button>
-  <span class="small faint">复制诊断信息和回执导出在后续里程碑接入。</span>
+{% if active %}
+<button type="button" class="btn btn-danger" hx-post="/admin/cells/{{ env_slug }}/{{ agent_key }}/{{ provider_key }}/stop" hx-swap="none">停止或取消排队</button>
+{% else if can_run %}
+<button type="button" class="btn" hx-post="/admin/cells/{{ env_slug }}/{{ agent_key }}/{{ provider_key }}/run?recommended={{ recommended }}&amp;context={{ context }}" hx-swap="none">{% if recommended %}运行推荐连接{% else if has_result %}重新运行{% else %}运行{% endif %}</button>
+{% else %}
+<a class="btn" href="/admin/providers">{{ blocked }}</a>
+{% endif %}
 </div>
+{% endif %}

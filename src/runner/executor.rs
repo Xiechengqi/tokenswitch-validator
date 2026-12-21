@@ -41,11 +41,9 @@ use crate::models::{Machine, OutputFormat, Scenario};
 use crate::runner::parse::{parse_output, ParsedOutput, TokenUsage};
 use crate::runner::redact::{redact_text, safe_command_display};
 use crate::runner::ssh::{remote_exec_script, run_ssh_script, shell_quote, ssh_script_command};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use crate::runner::template::{
-    CommandTemplates, FileBase, RenderedCommand, TemplateContext,
-};
+use crate::runner::template::{CommandTemplates, FileBase, RenderedCommand, TemplateContext};
 use crate::util::head_tail_excerpt;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
 /// Maximum bytes retained in memory for one output stream.
 ///
@@ -161,6 +159,9 @@ pub struct RunOnceRequest {
 /// prompt, not the first-turn prompt.
 #[derive(Clone, Debug)]
 pub struct ScenarioRunRequest {
+    pub attempt_id: uuid::Uuid,
+    pub limited_until: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    pub tap_turn: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// Database run identifier used in the scenario sandbox path.
     pub run_id: i64,
     /// Scenario being executed. Its stable string is part of the sandbox path.
@@ -329,7 +330,6 @@ impl Executor {
         self.sandbox_paths_named(run_id, &turn.to_string())
     }
 
-
     /// Standalone turn paths for the backend that will execute the cell.
     pub fn turn_sandbox_paths_for(
         &self,
@@ -355,12 +355,14 @@ impl Executor {
         &self,
         run_id: i64,
         scenario: Scenario,
+        attempt_id: uuid::Uuid,
         machine: Option<&Machine>,
     ) -> SandboxPaths {
+        let name = format!("{}-{attempt_id}", scenario.as_str());
         if machine.is_some() {
-            self.remote_sandbox_paths_named(run_id, scenario.as_str())
+            self.remote_sandbox_paths_named(run_id, &name)
         } else {
-            self.scenario_sandbox_paths(run_id, scenario)
+            self.sandbox_paths_named(run_id, &name)
         }
     }
 
@@ -400,7 +402,8 @@ impl Executor {
     /// errors in the executor itself (sandbox or pipe I/O) are returned as
     /// `Err`.
     pub async fn run_once(&self, request: RunOnceRequest) -> Result<RunOutcome> {
-        let sandbox = self.turn_sandbox_paths_for(request.run_id, request.turn, request.machine.as_ref());
+        let sandbox =
+            self.turn_sandbox_paths_for(request.run_id, request.turn, request.machine.as_ref());
         self.execute_rendered(
             request.turn,
             &request.binary_path,
@@ -426,7 +429,12 @@ impl Executor {
     /// interpreted here.
     pub async fn run_scenario(&self, request: ScenarioRunRequest) -> Result<ScenarioRun> {
         let started = Instant::now();
-        let sandbox = self.scenario_sandbox_paths_for(request.run_id, request.scenario, request.machine.as_ref());
+        let sandbox = self.scenario_sandbox_paths_for(
+            request.run_id,
+            request.scenario,
+            request.attempt_id,
+            request.machine.as_ref(),
+        );
         let base_context = request.context.clone();
 
         let mut first_context = base_context.clone();
@@ -457,7 +465,11 @@ impl Executor {
                 .unwrap_or(false);
             if turn1.cancelled || cancellation_already_requested {
                 turn2_disposition = Turn2Disposition::CancelledBeforeStart;
-            } else if turn1.spawn_error.is_some()
+            } else if request
+                .limited_until
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+                || turn1.spawn_error.is_some()
                 || turn1.timed_out
                 || turn1.signal.is_some()
                 || turn1.parsed.terminal_error.is_some()
@@ -466,6 +478,9 @@ impl Executor {
                 turn2_disposition = Turn2Disposition::SkippedFirstTurnFailed;
             } else {
                 let mut second_context = base_context;
+                request
+                    .tap_turn
+                    .store(2, std::sync::atomic::Ordering::SeqCst);
                 apply_sandbox_to_context(&mut second_context, &sandbox);
                 second_context.prompt = prompt;
                 let second_rendered = request.templates.render(&second_context)?;
@@ -578,6 +593,7 @@ impl Executor {
 
         let started = Instant::now();
         let environment = child_environment(&sandbox, &rendered.env);
+        let pgid = sandbox.root.join(format!("turn-{turn}.pgid"));
         let mut remote_script = None;
         let mut command = if let Some(machine) = machine {
             let script = remote_exec_script(
@@ -586,6 +602,7 @@ impl Executor {
                 &environment,
                 &sandbox.work.to_string_lossy(),
                 timeout.as_secs(),
+                &pgid.to_string_lossy(),
             );
             remote_script = Some(script);
             ssh_script_command(machine)
@@ -650,7 +667,18 @@ impl Executor {
         let stdout_task = tokio::spawn(capture_stream(stdout_pipe));
         let stderr_task = tokio::spawn(capture_stream(stderr_pipe));
 
+        let mut termination_unknown = false;
         let finished = wait_for_child(&mut child, pid, timeout, cancel).await?;
+        if let Some(machine) = machine {
+            if finished.timed_out || finished.cancelled || finished.status.code() == Some(255) {
+                if let Err(error) =
+                    super::ssh::kill_remote_process_group(machine, &pgid.to_string_lossy()).await
+                {
+                    termination_unknown = true;
+                    tracing::warn!(%error,"remote termination unconfirmed");
+                }
+            }
+        }
         let duration_ms = elapsed_millis(started);
 
         // Reap helpers that inherited the process group (MCP servers, language
@@ -661,6 +689,10 @@ impl Executor {
         let stdout_capture = join_capture(stdout_task, "stdout").await?;
         let stderr_capture = join_capture(stderr_task, "stderr").await?;
 
+        anyhow::ensure!(
+            !termination_unknown,
+            "SSH 远端停止未确认，请在执行机复核进程后再运行"
+        );
         Ok(finished_outcome(
             turn,
             output_format,
@@ -813,9 +845,9 @@ async fn write_remote_rendered_files(
             FileBase::Workdir => &sandbox.work,
         };
         let target = base.join(&file.path);
-        let parent = target
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("remote sandbox file {} has no parent", target.display()))?;
+        let parent = target.parent().ok_or_else(|| {
+            anyhow::anyhow!("remote sandbox file {} has no parent", target.display())
+        })?;
         let encoded = B64.encode(file.content.as_bytes());
         let script = format!(
             "set -e\nmkdir -p {parent}\nprintf %s {encoded} | base64 -d > {target}\nchmod 600 {target}\n",
@@ -854,7 +886,10 @@ async fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn write_rendered_files(sandbox: &SandboxPaths, files: &[crate::runner::template::RenderedFile]) -> Result<()> {
+async fn write_rendered_files(
+    sandbox: &SandboxPaths,
+    files: &[crate::runner::template::RenderedFile],
+) -> Result<()> {
     for file in files {
         let base = match file.base {
             FileBase::Home => &sandbox.home,
@@ -1048,9 +1083,7 @@ async fn join_capture(
         }
         Err(_) => {
             task.abort();
-            bail!(
-                "timed out draining child {stream_name} after process-group cleanup"
-            )
+            bail!("timed out draining child {stream_name} after process-group cleanup")
         }
     }
 }
@@ -1115,7 +1148,7 @@ async fn wait_for_child(
     }
 }
 
-async fn cancellation_signalled(receiver: &mut CancellationReceiver) {
+pub(super) async fn cancellation_signalled(receiver: &mut CancellationReceiver) {
     if *receiver.borrow() {
         return;
     }
@@ -1132,7 +1165,10 @@ async fn cancellation_signalled(receiver: &mut CancellationReceiver) {
     }
 }
 
-async fn terminate_child_process_group(child: &mut Child, pid: u32) -> Result<std::process::ExitStatus> {
+async fn terminate_child_process_group(
+    child: &mut Child,
+    pid: u32,
+) -> Result<std::process::ExitStatus> {
     #[cfg(unix)]
     {
         let _ = signal_process_group(pid, libc::SIGTERM);
@@ -1200,8 +1236,8 @@ fn validate_artifact_key(key: &str) -> Result<()> {
         "artifact key must not be a dot directory"
     );
     ensure!(
-        key.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'_' | b'-')),
+        key.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
         "artifact key may only contain ASCII alphanumerics, `.`, `_` and `-`"
     );
     Ok(())
@@ -1439,8 +1475,12 @@ printf 'pwd='; pwd
 printf 'file='; cat ./validator-secret.txt
 "#;
         let mut command = rendered(&["-c", script]);
-        command.env.push(("CUSTOM_TEMPLATE".to_string(), "injected".to_string()));
-        command.env.push(("HOME".to_string(), "/must/not/win".to_string()));
+        command
+            .env
+            .push(("CUSTOM_TEMPLATE".to_string(), "injected".to_string()));
+        command
+            .env
+            .push(("HOME".to_string(), "/must/not/win".to_string()));
         command.files = vec![
             RenderedFile {
                 base: FileBase::Home,
@@ -1460,7 +1500,12 @@ printf 'file='; cat ./validator-secret.txt
             .unwrap();
         std::env::remove_var(host_key);
 
-        assert_eq!(outcome.exit_code, Some(0), "stderr: {}", outcome.stderr_text());
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "stderr: {}",
+            outcome.stderr_text()
+        );
         let stdout = outcome.stdout_text();
         assert!(stdout.contains(&format!("home={}\n", outcome.sandbox.home.display())));
         assert!(stdout.contains(&format!("tmp={}\n", outcome.sandbox.tmp.display())));
@@ -1517,7 +1562,10 @@ printf 'file='; cat ./validator-secret.txt
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(!process_exists(child_pid), "sleep child survived process-group kill");
+        assert!(
+            !process_exists(child_pid),
+            "sleep child survived process-group kill"
+        );
     }
 
     #[cfg(unix)]
@@ -1609,6 +1657,9 @@ printf 'file='; cat ./validator-secret.txt
             files: String::new(),
         };
         let request = ScenarioRunRequest {
+            attempt_id: uuid::Uuid::new_v4(),
+            limited_until: Default::default(),
+            tap_turn: std::sync::Arc::new(1.into()),
             run_id: 82,
             scenario: Scenario::MultiTurn,
             binary_path: PathBuf::from("/bin/sh"),
@@ -1685,7 +1736,9 @@ printf 'file='; cat ./validator-secret.txt
     #[test]
     fn session_reference_detection_covers_common_agent_shapes() {
         assert_eq!(
-            detect_session_ref("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}\n"),
+            detect_session_ref(
+                "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}\n"
+            ),
             Some("claude-session".to_string())
         );
         assert_eq!(

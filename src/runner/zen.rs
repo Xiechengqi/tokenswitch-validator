@@ -1,5 +1,5 @@
 //! Sandboxed recommended configuration for a single authorized Zen Share.
-//! The normal run keeps the exact stored template, including old presets.
+//! The orchestrator bounds retries for both modes of the built-in Codex preset.
 use super::template::CommandTemplates;
 use anyhow::{ensure, Context, Result};
 use reqwest::{Client, Url};
@@ -241,9 +241,7 @@ impl Profile {
                 &(top + "[model_providers.tokenswitch]"),
                 1,
             );
-            // Bound a diagnostic run to the first stream attempt. Codex
-            // otherwise waits out even an hour-long Zen Retry-After.
-            templates.files.push_str("requires_openai_auth = false\nsupports_websockets = false\nstream_max_retries = 0\nmodel_catalog_url = \"{{openai_base_url}}/models?");
+            templates.files.push_str("requires_openai_auth = false\nsupports_websockets = false\nmodel_catalog_url = \"{{openai_base_url}}/models?");
             templates.files.push_str(query);
             templates.files.push_str("\"\n");
         }
@@ -326,6 +324,8 @@ mod tests {
 
     #[test]
     fn both_turns_keep_sandbox_arguments_and_only_reviewed_templates_are_configured() {
+        use crate::runner::orchestrator::command_templates_from_agent;
+
         let agents = Db::open_memory()
             .unwrap()
             .with(|conn| {
@@ -340,12 +340,13 @@ mod tests {
             };
             count += 1;
             let s = scope(app);
-            let mut templates = CommandTemplates {
-                args: agent.args_template.clone(),
-                continue_args: agent.continue_template.clone(),
-                env: agent.env_template.clone(),
-                files: agent.files_template.clone(),
-            };
+            let mut templates = command_templates_from_agent(&agent, true);
+            let mut expected = command_templates_from_agent(&agent, false);
+            assert_eq!(expected.files, agent.files_template);
+            if app == "codex" {
+                expected.files.push_str("stream_max_retries = 0\n");
+            }
+            assert_eq!(templates, expected);
             let profile = s.profile(&directory()).unwrap();
             profile.apply(&mut templates, s.catalog().unwrap().query().unwrap());
             let cmd = templates
@@ -372,6 +373,7 @@ mod tests {
             }
             if app == "codex" {
                 let toml = &cmd.files[0].content;
+                assert_eq!(toml.matches("stream_max_retries").count(), 1);
                 assert!(
                     toml.find("stream_max_retries = 0").unwrap()
                         > toml.find("[model_providers.tokenswitch]").unwrap()
@@ -393,6 +395,10 @@ mod tests {
             }
             agent.continue_template.push_str("--edited");
             assert!(seed::zen_preset_app(&agent).is_none());
+            assert_eq!(
+                command_templates_from_agent(&agent, true),
+                command_templates_from_agent(&agent, false)
+            );
         }
         assert_eq!(count, 2);
     }

@@ -356,6 +356,50 @@ impl MatrixSnapshot {
     }
 }
 
+/// Strip the well-known provider-type suffixes, leaving the product stem used
+/// for native-agent matching: `claude_oauth` → `claude`, `opencode_zen` →
+/// `opencode`, `deepseek_account` → `deepseek`. Types without a known suffix
+/// are their own stem.
+pub fn product_stem(provider_type: &str) -> &str {
+    let trimmed = provider_type.trim();
+    for suffix in ["_oauth", "_zen", "_account"] {
+        if let Some(stem) = trimmed.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    trimmed
+}
+
+/// Whether `(agent, provider)` is a native pair: the agent's client family is
+/// the provider's own product CLI, derived purely from names
+/// (`claude_oauth` ↔ `claude-code`, `codex_oauth` ↔ `codex`,
+/// `codebuddy_oauth` ↔ `codebuddy`, `opencode_zen` ↔ `opencode`). The match is
+/// exact or hyphen-boundary prefixed, so `claude` matches `claude-code` but a
+/// hypothetical `open` stem never matches `opencode`. Provider types with no
+/// same-named CLI in the fleet (devin, workbuddy, deepseek today) simply have
+/// no native pair; adding such an agent later activates the pairing without a
+/// schema or code change.
+///
+/// Automatic scheduling is restricted to native pairs: continuous validation
+/// of "the provider works with its own CLI" is the compatibility contract the
+/// fleet exists to watch, while the full cross-product matrix would multiply
+/// cost for marginal signal. Manual cell starts are unaffected by this
+/// restriction.
+pub fn is_native_pair(agent: &Agent, provider: &Provider) -> bool {
+    let stem = product_stem(&provider.provider_type);
+    if stem.is_empty() {
+        return false;
+    }
+    let family = agent.client_family.trim();
+    if family.is_empty() {
+        return false;
+    }
+    family == stem
+        || family
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
 /// Decide the target/protocol availability of one already visible cell,
 /// implementing the target part of §3.2 in order: target presence, resolvable
 /// endpoint/key, then protocol/model support. The first §3.2 condition
@@ -461,7 +505,7 @@ pub fn has_regression(results: &[CellResult]) -> bool {
     regression_in_refs(&refs)
 }
 
-fn regression_in_refs(results: &[&CellResult]) -> bool {
+pub(crate) fn regression_in_refs(results: &[&CellResult]) -> bool {
     let mut conclusive: Vec<&CellResult> = results
         .iter()
         .copied()
@@ -473,7 +517,10 @@ fn regression_in_refs(results: &[&CellResult]) -> bool {
     conclusive.sort_by_key(|result| result.id);
     let previous = conclusive[conclusive.len() - 2];
     let latest = conclusive[conclusive.len() - 1];
-    conclusion_rank(latest.status).unwrap() < conclusion_rank(previous.status).unwrap()
+    previous.binary_sha256 == latest.binary_sha256
+        && previous.agent_version == latest.agent_version
+        && previous.model == latest.model
+        && conclusion_rank(latest.status).unwrap() < conclusion_rank(previous.status).unwrap()
 }
 
 /// Test time used for freshness and public display.
@@ -491,6 +538,65 @@ pub fn result_tested_at(result: &CellResult) -> i64 {
 /// live attempt. Finished inconclusive/cancelled rows can be stale: unlike
 /// regression, freshness describes how current the displayed evidence is, not
 /// whether it was a compatibility conclusion.
+/// Why a displayed result is stale. Each variant carries the compared values
+/// so the UI can explain the reason without recomputing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleReason {
+    /// Evidence age exceeded the configured `stale_after_days` limit.
+    Age { tested_at: i64, limit_days: i64 },
+    /// The CLI version moved since the evidence was gathered.
+    AgentVersion { tested: String, current: String },
+    /// The Router version moved since the evidence was gathered.
+    RouterVersion { tested: String, current: String },
+}
+
+/// All reasons the displayed result is stale, in check order. An empty vec
+/// means fresh. Active queued/running rows have no reasons while they are
+/// still the live attempt.
+pub fn staleness_reasons(
+    result: &CellResult,
+    agent: &Agent,
+    settings: &Settings,
+    current_router_version: &str,
+    now_millis: i64,
+) -> Vec<StaleReason> {
+    if result.status.is_active() {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+
+    if settings.stale_after_days > 0 {
+        let limit = settings.stale_after_days.saturating_mul(MILLIS_PER_DAY);
+        let age = now_millis.saturating_sub(result_tested_at(result));
+        if age > limit {
+            reasons.push(StaleReason::Age {
+                tested_at: result_tested_at(result),
+                limit_days: settings.stale_after_days,
+            });
+        }
+    }
+
+    if result.agent_version != agent.last_version
+        || (!agent.last_binary_sha256.is_empty()
+            && result.binary_sha256 != agent.last_binary_sha256)
+    {
+        reasons.push(StaleReason::AgentVersion {
+            tested: result.agent_version.clone(),
+            current: agent.last_version.clone(),
+        });
+    }
+
+    let current_router_version = current_router_version.trim();
+    if !current_router_version.is_empty() && result.router_version != current_router_version {
+        reasons.push(StaleReason::RouterVersion {
+            tested: result.router_version.clone(),
+            current: current_router_version.to_string(),
+        });
+    }
+
+    reasons
+}
+
 pub fn is_stale_result(
     result: &CellResult,
     agent: &Agent,
@@ -498,24 +604,7 @@ pub fn is_stale_result(
     current_router_version: &str,
     now_millis: i64,
 ) -> bool {
-    if result.status.is_active() {
-        return false;
-    }
-
-    if settings.stale_after_days > 0 {
-        let limit = settings.stale_after_days.saturating_mul(MILLIS_PER_DAY);
-        let age = now_millis.saturating_sub(result_tested_at(result));
-        if age > limit {
-            return true;
-        }
-    }
-
-    if result.agent_version != agent.last_version {
-        return true;
-    }
-
-    let current_router_version = current_router_version.trim();
-    !current_router_version.is_empty() && result.router_version != current_router_version
+    !staleness_reasons(result, agent, settings, current_router_version, now_millis).is_empty()
 }
 
 /// Aggregate scenario outcomes using §3.3. Skipped scenarios do not
@@ -1215,6 +1304,77 @@ mod tests {
             duration_ms: Some(1000),
             created_at: finished_at - 1000,
         }
+    }
+
+    // ---------- native-pair derivation ----------
+
+    fn native_case(family: &str, provider_type: &str) -> bool {
+        let mut a = agent(1);
+        a.client_family = family.to_string();
+        let mut p = provider(1);
+        p.provider_type = provider_type.to_string();
+        is_native_pair(&a, &p)
+    }
+
+    #[test]
+    fn product_stem_strips_known_suffixes() {
+        assert_eq!(product_stem("claude_oauth"), "claude");
+        assert_eq!(product_stem("codex_oauth"), "codex");
+        assert_eq!(product_stem("opencode_zen"), "opencode");
+        assert_eq!(product_stem("deepseek_account"), "deepseek");
+        assert_eq!(product_stem("custom"), "custom");
+    }
+
+    #[test]
+    fn native_pairs_are_the_providers_own_product_cli() {
+        // The pairings the fleet is built around.
+        assert!(native_case("claude-code", "claude_oauth"));
+        assert!(native_case("codex", "codex_oauth"));
+        assert!(native_case("codebuddy", "codebuddy_oauth"));
+        assert!(native_case("opencode", "opencode_zen"));
+    }
+
+    #[test]
+    fn cross_product_pairs_are_not_native() {
+        assert!(!native_case("codex", "claude_oauth"));
+        assert!(!native_case("claude-code", "codex_oauth"));
+        assert!(!native_case("grok", "codebuddy_oauth"));
+        assert!(!native_case("opencode", "codex_oauth"));
+    }
+
+    #[test]
+    fn provider_types_without_a_cli_in_the_fleet_have_no_native_pair() {
+        // devin / workbuddy / deepseek have no same-named agent today.
+        for family in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "pi",
+            "codebuddy",
+            "grok",
+            "freehand",
+        ] {
+            assert!(!native_case(family, "devin_oauth"));
+            assert!(!native_case(family, "workbuddy_oauth"));
+            assert!(!native_case(family, "deepseek_account"));
+        }
+        // Once such a CLI joins the fleet the pairing activates by name.
+        assert!(native_case("workbuddy", "workbuddy_oauth"));
+        assert!(native_case("devin", "devin_oauth"));
+    }
+
+    #[test]
+    fn native_matching_respects_the_hyphen_boundary() {
+        // `claude` matches `claude-code` because the suffix starts at a hyphen…
+        assert!(native_case("claude-code", "claude_oauth"));
+        assert!(native_case("claude", "claude_oauth"));
+        // …but a hypothetical `open` stem must never swallow `opencode`.
+        assert!(!native_case("opencode", "open_oauth"));
+        // `code` is a prefix of `codebuddy` without a boundary: not native.
+        assert!(!native_case("codebuddy", "code_oauth"));
+        // Empty inputs never pair.
+        assert!(!native_case("", "claude_oauth"));
+        assert!(!native_case("claude-code", ""));
     }
 
     fn scenario_result(

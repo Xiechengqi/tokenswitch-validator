@@ -5,6 +5,7 @@ use askama::Template;
 use axum::{
     extract::{Path, Query, State},
     response::{IntoResponse, Redirect, Response},
+    Form,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -14,8 +15,8 @@ use super::{
     step_status_class, ClientIp, FlashQuery, WebError, WebState, ASSET_VERSION,
 };
 use crate::models::{
-    Agent, CellResult, CellStatus, Environment, Protocol, Provider, RunStatus, Scenario, StepStatus,
-    Target, Trigger,
+    Agent, CellResult, CellStatus, Environment, Protocol, Provider, RunStatus, Scenario,
+    StepStatus, Target, Trigger,
 };
 use crate::store;
 use crate::util;
@@ -24,161 +25,10 @@ use crate::util;
 // Dashboard
 // ---------------------------------------------------------------------------
 
-#[derive(Template)]
-#[template(path = "web/dashboard.html")]
-struct DashboardPage {
-    nav: &'static str,
-    asset_version: &'static str,
-    toast: String,
-    uptime_text: String,
-    paused: bool,
-    active_runs: i64,
-    enabled_agents: i64,
-    total_agents: i64,
-    enabled_providers: i64,
-    total_providers: i64,
-    target_count: i64,
-    last_run_text: String,
-    envs: Vec<EnvCard>,
-}
-
-struct EnvCard {
-    id: i64,
-    slug: String,
-    name: String,
-    public: bool,
-    allow_inference: bool,
-    revision: i64,
-    router_host: String,
-    pass_count: i64,
-    partial_count: i64,
-    fail_count: i64,
-    error_count: i64,
-}
-
-pub(crate) async fn dashboard(
-    State(state): State<WebState>,
-    Query(flash): Query<FlashQuery>,
-) -> Result<Response, WebError> {
-    struct Snapshot {
-        envs: Vec<(Environment, i64, i64, i64, i64)>,
-        total_agents: i64,
-        enabled_agents: i64,
-        total_providers: i64,
-        enabled_providers: i64,
-        target_count: i64,
-        paused: bool,
-    }
-    let snap = state
-        .app
-        .db(|conn| {
-            let envs = store::list_environments(conn)?;
-            let mut env_rows = Vec::new();
-            for env in envs {
-                let (mut pass, mut partial, mut fail, mut error) = (0i64, 0i64, 0i64, 0i64);
-                for cell in store::latest_cell_results(conn, env.id)? {
-                    match cell.status {
-                        CellStatus::Pass => pass += 1,
-                        CellStatus::Partial => partial += 1,
-                        CellStatus::Fail => fail += 1,
-                        CellStatus::Error => error += 1,
-                        _ => {}
-                    }
-                }
-                env_rows.push((env, pass, partial, fail, error));
-            }
-            let agents = store::list_agents(conn)?;
-            let providers = store::list_providers(conn)?;
-            let settings = store::load_settings(conn)?;
-            Ok(Snapshot {
-                envs: env_rows,
-                total_agents: agents.len() as i64,
-                enabled_agents: agents.iter().filter(|a| a.enabled).count() as i64,
-                total_providers: providers.len() as i64,
-                enabled_providers: providers.iter().filter(|p| p.enabled).count() as i64,
-                target_count: store::list_targets(conn)?.len() as i64,
-                paused: settings.paused,
-            })
-        })
-        .await?;
-
-    let now = util::now_millis();
-    let active_runs = *state.app.active_runs.read().await;
-    let last_run = *state.app.last_run_finished_at.read().await;
-    let last_run_text = match last_run {
-        Some(ts) => rel_time(ts, now),
-        None => "—".to_string(),
-    };
-    let uptime_text = uptime_text(now - state.app.started_at);
-
-    let envs = snap
-        .envs
-        .into_iter()
-        .map(|(env, pass_count, partial_count, fail_count, error_count)| EnvCard {
-            id: env.id,
-            slug: env.slug.clone(),
-            name: env.name.clone(),
-            public: env.public,
-            allow_inference: env.allow_inference,
-            revision: env.revision,
-            router_host: host_of(&env.router_url),
-            pass_count,
-            partial_count,
-            fail_count,
-            error_count,
-        })
-        .collect();
-
-    let page = DashboardPage {
-        nav: "dashboard",
-        asset_version: ASSET_VERSION,
-        toast: flash.toast("已保存"),
-        uptime_text,
-        paused: snap.paused,
-        active_runs,
-        enabled_agents: snap.enabled_agents,
-        total_agents: snap.total_agents,
-        enabled_providers: snap.enabled_providers,
-        total_providers: snap.total_providers,
-        target_count: snap.target_count,
-        last_run_text,
-        envs,
-    };
-    Ok(render(&page)?.into_response())
-}
-
-/// "3 小时 12 分钟" style uptime text.
-fn uptime_text(ms: i64) -> String {
-    if ms < 60_000 {
-        return "不到 1 分钟".to_string();
-    }
-    let mins = ms / 60_000;
-    if mins < 60 {
-        return format!("{} 分钟", mins);
-    }
-    let hours = mins / 60;
-    if hours < 48 {
-        return format!("{} 小时 {} 分钟", hours, mins % 60);
-    }
-    format!("{} 天", hours / 24)
-}
-
-/// Host portion of a URL for display, never falling back to the raw value's
-/// credentials or path.
-fn host_of(url: &str) -> String {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let after_scheme = trimmed.split("://").nth(1).unwrap_or(trimmed);
-    after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .to_string()
+/// `/admin` lands on the matrix: the dashboard page was removed and the
+/// matrix is the operational home of the validator.
+pub(crate) async fn admin_index() -> Response {
+    Redirect::to("/admin/matrix").into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +41,22 @@ struct MatrixPage {
     nav: &'static str,
     asset_version: &'static str,
     toast: String,
+    live: MatrixLive,
+    resource_sync_enabled: bool,
+    schedule_enabled: bool,
+    schedule_time: String,
+    version_check_mins: i64,
+    auto_on_version: bool,
+    retry_on_error: i64,
+    retry_backoff_secs: i64,
+    daily_budget: i64,
+    stale_after_days: i64,
+}
+
+/// The regions of the matrix page that live refresh replaces: the toolbar
+/// (filter counts), the automation switch and the grid itself. The scheduler
+/// form deliberately lives outside so refreshes never clobber edits.
+struct MatrixLive {
     env_slug: String,
     env_options: Vec<EnvOption>,
     filter: String,
@@ -199,8 +65,31 @@ struct MatrixPage {
     count_notrun: i64,
     count_stale: i64,
     automation_enabled: bool,
+    /// Non-empty while the runner has paused automatic scheduling (disk
+    /// guard, budget…); rendered as a warning banner.
+    pause_reason: String,
     cols: Vec<MatrixCol>,
     rows: Vec<MatrixRow>,
+}
+
+/// Fragment answer for live refresh requests (`X-TSV-Live: 1`): only the
+/// live regions, without the layout shell or the scheduler form.
+#[derive(Template)]
+#[template(
+    source = "{% include \"web/matrix_head.html\" %}{% include \"web/matrix_grid.html\" %}",
+    ext = "html"
+)]
+struct MatrixFragment {
+    live: MatrixLive,
+}
+
+/// Split the stored `schedule` spec into the checkbox + time-input pair the
+/// form edits. Anything that is not `daily@HH:MM` reads as disabled.
+fn schedule_form_parts(spec: &str) -> (bool, String) {
+    match spec.strip_prefix("daily@") {
+        Some(time) if time.len() == 5 => (true, time.to_string()),
+        _ => (false, "03:00".to_string()),
+    }
 }
 
 struct EnvOption {
@@ -218,6 +107,7 @@ struct MatrixCol {
 }
 
 struct MatrixRow {
+    machine: String,
     name: String,
     protocol_short: &'static str,
     version: String,
@@ -231,13 +121,21 @@ struct MatrixCell {
     icon: &'static str,
     state_label: String,
     stale: bool,
+    /// Newline-separated explanation of every staleness reason, rendered in
+    /// the hover popup of the 过期 mark. Empty when fresh.
+    stale_tip: String,
     regressed: bool,
     dots: Vec<ScenarioDot>,
     rel_time: String,
     aria: String,
     active: bool,
     can_run: bool,
+    /// Whether this cell is the provider's own product CLI pairing. Only
+    /// native cells participate in automatic scheduling at all.
+    native: bool,
     auto_enabled: bool,
+    /// "Agent × Provider", used for contextual control labels.
+    cell_name: String,
     run_url: String,
     stop_url: String,
     auto_url: String,
@@ -256,6 +154,8 @@ pub(crate) struct MatrixQuery {
 
 /// Everything the matrix grid needs, gathered inside one db snapshot.
 struct MatrixData {
+    contexts: std::collections::HashMap<(i64, i64), String>,
+    machines: std::collections::HashMap<i64, String>,
     env: Environment,
     envs: Vec<Environment>,
     agents: Vec<Agent>,
@@ -264,12 +164,40 @@ struct MatrixData {
     cells: Vec<CellResult>,
     /// scenario status per (cell_result_id, scenario index)
     dots: std::collections::HashMap<i64, [Option<StepStatus>; 3]>,
+    settings: crate::models::Settings,
     stale_after_days: i64,
     automation_enabled: bool,
-    auto_cells: std::collections::HashSet<(i64, i64)>,
+    /// Explicit per-cell automation overrides keyed by `(agent_id,
+    /// provider_id)`; cells without a row follow the native-pair default.
+    auto_states: std::collections::HashMap<(i64, i64), bool>,
+    /// Scheduler knobs rendered editable in the automation card.
+    sched_resource_sync_enabled: bool,
+    sched_schedule: String,
+    sched_version_check_mins: i64,
+    sched_auto_on_version: bool,
+    sched_retry_on_error: i64,
+    sched_retry_backoff_secs: i64,
+    sched_daily_budget: i64,
+    pause_reason: String,
 }
 
-fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result<Option<MatrixData>> {
+fn run_context(context: &str, agent: &Agent, recommended: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let binding = serde_json::to_vec(&(
+        context,
+        agent.id,
+        &agent.last_version,
+        &agent.last_binary_sha256,
+        recommended,
+    ))
+    .expect("serializable run context");
+    format!("{:x}", Sha256::digest(binding))
+}
+
+fn load_matrix_data(
+    conn: &Connection,
+    env_slug: Option<&str>,
+) -> anyhow::Result<Option<MatrixData>> {
     let envs = store::list_environments(conn)?;
     if envs.is_empty() {
         return Ok(None);
@@ -282,10 +210,11 @@ fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result
         _ => envs[0].clone(),
     };
     let settings = store::load_settings(conn)?;
-    let cells = store::latest_cell_results(conn, env.id)?;
+    let cells = store::conclusions(conn, env.id)?;
 
     // Scenario dots for every visible cell in one query.
-    let mut dots: std::collections::HashMap<i64, [Option<StepStatus>; 3]> = std::collections::HashMap::new();
+    let mut dots: std::collections::HashMap<i64, [Option<StepStatus>; 3]> =
+        std::collections::HashMap::new();
     if !cells.is_empty() {
         let ids: Vec<String> = cells.iter().map(|c| c.id.to_string()).collect();
         let sql = format!(
@@ -313,29 +242,48 @@ fn load_matrix_data(conn: &Connection, env_slug: Option<&str>) -> anyhow::Result
                     Scenario::Tool => 1,
                     Scenario::MultiTurn => 2,
                 };
-                dots.entry(cell_id).or_insert([None, None, None])[idx] = Some(StepStatus::parse(&status));
+                dots.entry(cell_id).or_insert([None, None, None])[idx] =
+                    Some(StepStatus::parse(&status));
             }
         }
     }
 
     let env_id = env.id;
+    let machines = conn
+        .prepare("SELECT agent_id,m.ip FROM agent_machines a JOIN machines m ON m.id=a.machine_id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let contexts = conn
+        .prepare(
+            "SELECT agent_id,provider_id,context FROM execution_contexts WHERE environment_id=?1",
+        )?
+        .query_map([env_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Some(MatrixData {
+        contexts,
+        machines,
         targets: store::list_targets_for_environment(conn, env.id)?,
-        agents: store::list_agents(conn)?
-            .into_iter()
-            .filter(|a| a.enabled)
-            .collect(),
-        providers: store::list_providers(conn)?
-            .into_iter()
-            .filter(|p| p.enabled)
-            .collect(),
+        agents: store::list_agents(conn)?,
+        providers: store::list_providers(conn)?,
         cells,
         env,
         envs,
         dots,
         automation_enabled: !settings.paused,
-        auto_cells: store::cell_auto_map(conn, env_id)?,
+        auto_states: store::cell_auto_states(conn, env_id)?,
         stale_after_days: settings.stale_after_days,
+        sched_resource_sync_enabled: settings.resource_sync_enabled,
+        sched_schedule: settings.schedule.clone(),
+        sched_version_check_mins: settings.version_check_interval_mins,
+        sched_auto_on_version: settings.auto_run_on_version_change,
+        sched_retry_on_error: settings.retry_on_error,
+        sched_retry_backoff_secs: settings.retry_backoff_secs,
+        sched_daily_budget: settings.daily_invocation_budget,
+        pause_reason: store::get_setting(conn, "scheduler_pause_reason")?
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        settings,
     }))
 }
 
@@ -356,14 +304,10 @@ fn cell_visual(
     env: &Environment,
     latest: Option<&CellResult>,
 ) -> CellVisual {
-    let Some(target) = target else {
-        return CellVisual::Unconfigured;
-    };
-    if target.effective_base_url(env).is_empty() || target.effective_api_key(env).is_empty() {
-        return CellVisual::Unconfigured;
-    }
-    if !target.serves(agent.protocol) || target.model_for(agent.protocol).trim().is_empty() {
-        return CellVisual::NotApplicable;
+    match crate::matrix::cell_availability(env, agent, target) {
+        crate::matrix::CellAvailability::NotConfigured => return CellVisual::Unconfigured,
+        crate::matrix::CellAvailability::NotApplicable => return CellVisual::NotApplicable,
+        _ => {}
     }
     match latest {
         None => CellVisual::NotRun,
@@ -410,34 +354,62 @@ fn not_applicable_detail(agent: &Agent, target: &Target) -> String {
 pub(crate) async fn matrix(
     State(state): State<WebState>,
     Query(query): Query<MatrixQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, WebError> {
+    let fragment = headers.get("x-tsv-live").is_some();
     let slug = query.env.clone();
     let data = state
         .app
         .db(move |conn| load_matrix_data(conn, slug.as_deref()))
         .await?;
-    let Some(data) = data else {
+    let Some(mut data) = data else {
         // No environments at all: render the empty-state page.
         let page = MatrixPage {
             nav: "matrix",
             asset_version: ASSET_VERSION,
-            toast: if query.saved.is_some() { "已保存".to_string() } else { String::new() },
-            env_slug: String::new(),
-            env_options: vec![],
-            filter: "all".to_string(),
-            count_all: 0,
-            count_problem: 0,
-            count_notrun: 0,
-            count_stale: 0,
-            automation_enabled: false,
-            cols: vec![],
-            rows: vec![],
+            toast: if query.saved.is_some() {
+                "已保存".to_string()
+            } else {
+                String::new()
+            },
+            live: MatrixLive {
+                env_slug: String::new(),
+                env_options: vec![],
+                filter: "all".to_string(),
+                count_all: 0,
+                count_problem: 0,
+                count_notrun: 0,
+                count_stale: 0,
+                automation_enabled: false,
+                pause_reason: String::new(),
+                cols: vec![],
+                rows: vec![],
+            },
+            resource_sync_enabled: true,
+            schedule_enabled: false,
+            schedule_time: "03:00".to_string(),
+            version_check_mins: 60,
+            auto_on_version: false,
+            retry_on_error: 1,
+            retry_backoff_secs: 30,
+            daily_budget: 400,
+            stale_after_days: 60,
         };
         return Ok(render(&page)?.into_response());
     };
 
     let now = util::now_millis();
-    let stale_after_ms = data.stale_after_days.max(1) * 86_400_000;
+    // Keep stop controls reachable after an operator disables a row or column.
+    let active = |a: i64, p: i64| {
+        state
+            .app
+            .orchestrator
+            .cell_is_active_or_queued(data.env.id, a, p)
+    };
+    data.agents
+        .retain(|a| a.enabled || data.providers.iter().any(|p| active(a.id, p.id)));
+    data.providers
+        .retain(|p| p.enabled || data.agents.iter().any(|a| active(a.id, p.id)));
     let filter = query.filter.clone().unwrap_or_else(|| "all".to_string());
 
     let cols: Vec<MatrixCol> = data
@@ -447,7 +419,8 @@ pub(crate) async fn matrix(
             let target = data.targets.iter().find(|t| t.provider_id == p.id);
             let target_ok = target
                 .map(|t| {
-                    !t.effective_base_url(&data.env).is_empty() && !t.effective_api_key(&data.env).is_empty()
+                    !t.effective_base_url(&data.env).is_empty()
+                        && !t.effective_api_key(&data.env).is_empty()
                 })
                 .unwrap_or(false);
             let protocols_text = target
@@ -474,27 +447,59 @@ pub(crate) async fn matrix(
     let mut count_notrun = 0i64;
     let mut count_stale = 0i64;
 
+    let mut histories = std::collections::HashMap::<_, Vec<_>>::new();
+    for c in &data.cells {
+        histories
+            .entry((c.agent_id, c.provider_id))
+            .or_default()
+            .push(c);
+    }
     let mut rows = Vec::new();
     for agent in &data.agents {
         let mut cells = Vec::new();
         for provider in &data.providers {
             let target = data.targets.iter().find(|t| t.provider_id == provider.id);
-            let latest = data
-                .cells
-                .iter()
-                .find(|c| c.agent_id == agent.id && c.provider_id == provider.id);
+            let history = histories
+                .get(&(agent.id, provider.id))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let latest = history.first().copied();
             let visual = cell_visual(agent, target, &data.env, latest);
 
-            let stale = match (visual, latest) {
+            let stale_reasons = match (visual, latest) {
                 (CellVisual::Status(_), Some(cell)) => {
-                    let time_stale = now - cell.created_at > stale_after_ms;
-                    let version_stale = !agent.last_version.is_empty()
-                        && !cell.agent_version.is_empty()
-                        && agent.last_version != cell.agent_version;
-                    time_stale || version_stale
+                    crate::matrix::staleness_reasons(cell, agent, &data.settings, "", now)
                 }
-                _ => false,
+                _ => Vec::new(),
             };
+            let stale = !stale_reasons.is_empty();
+            let stale_tip = stale_reasons
+                .iter()
+                .map(|reason| match reason {
+                    crate::matrix::StaleReason::Age { limit_days, .. } => {
+                        format!("超过 {limit_days} 天未复测")
+                    }
+                    crate::matrix::StaleReason::AgentVersion { tested, current } => format!(
+                        "CLI 版本已变化：{} → {}",
+                        if tested.is_empty() { "未知" } else { tested },
+                        if current.is_empty() {
+                            "未知"
+                        } else {
+                            current
+                        }
+                    ),
+                    crate::matrix::StaleReason::RouterVersion { tested, current } => format!(
+                        "Router 版本已变化：{} → {}",
+                        if tested.is_empty() { "未知" } else { tested },
+                        if current.is_empty() {
+                            "未知"
+                        } else {
+                            current
+                        }
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
 
             count_all += 1;
             let problem = matches!(
@@ -513,7 +518,16 @@ pub(crate) async fn matrix(
                 count_stale += 1;
             }
 
+            let regressed = matches!(visual, CellVisual::Status(_))
+                && crate::matrix::regression_in_refs(history);
             let dim = match filter.as_str() {
+                "missing" => visual != CellVisual::Unconfigured,
+                "regressed" => !regressed,
+                "running" => !state.app.orchestrator.cell_is_active_or_queued(
+                    data.env.id,
+                    agent.id,
+                    provider.id,
+                ),
                 "problem" => !problem,
                 "notrun" => visual != CellVisual::NotRun,
                 "stale" => !stale,
@@ -522,11 +536,9 @@ pub(crate) async fn matrix(
 
             let (mut text_class, mut icon, mut state_label) = match visual {
                 CellVisual::Unconfigured => ("tx-muted", "—", "未配置".to_string()),
-                CellVisual::NotApplicable => (
-                    "tx-muted",
-                    "▨",
-                    format!("无 {}", agent.protocol.short()),
-                ),
+                CellVisual::NotApplicable => {
+                    ("tx-muted", "▨", format!("无 {}", agent.protocol.short()))
+                }
                 CellVisual::NotRun => ("tx-muted", "┆", "未运行".to_string()),
                 CellVisual::Status(status) => {
                     let class = match status {
@@ -541,9 +553,14 @@ pub(crate) async fn matrix(
                 }
             };
 
+            let latest = latest.filter(|_| matches!(visual, CellVisual::Status(_)));
             let dots = match latest {
                 Some(cell) => {
-                    let states = data.dots.get(&cell.id).copied().unwrap_or([None, None, None]);
+                    let states = data
+                        .dots
+                        .get(&cell.id)
+                        .copied()
+                        .unwrap_or([None, None, None]);
                     states
                         .iter()
                         .map(|s| ScenarioDot {
@@ -567,37 +584,23 @@ pub(crate) async fn matrix(
                 "/admin/cells/{}/{}/{}",
                 data.env.slug, agent.key, provider.key
             );
-            let aria = format!(
-                "{} × {}：{}{}",
-                agent.name,
-                provider.name,
-                state_label,
-                if rel.is_empty() {
-                    String::new()
-                } else {
-                    format!("，{}", rel)
-                }
-            );
+            let native = crate::matrix::is_native_pair(agent, provider);
 
             let base_url = format!(
                 "/admin/cells/{}/{}/{}",
                 data.env.slug, agent.key, provider.key
             );
-            let running = state.app.orchestrator.cell_is_running(
-                data.env.id,
-                agent.id,
-                provider.id,
-            );
-            let queued = state.app.orchestrator.cell_is_queued(
-                data.env.id,
-                agent.id,
-                provider.id,
-            );
-            let active = running
-                || queued
-                || latest
-                    .map(|cell| cell.status.is_active())
-                    .unwrap_or(false);
+            let running =
+                state
+                    .app
+                    .orchestrator
+                    .cell_is_running(data.env.id, agent.id, provider.id);
+            let queued = state
+                .app
+                .orchestrator
+                .cell_is_queued(data.env.id, agent.id, provider.id);
+            let active =
+                running || queued || latest.map(|cell| cell.status.is_active()).unwrap_or(false);
             if running || queued {
                 text_class = "tx-running";
                 icon = if running { "●" } else { "·" };
@@ -607,6 +610,29 @@ pub(crate) async fn matrix(
                     "排队中".to_string()
                 };
             }
+            let mut aria = format!("{} × {}：{}", agent.name, provider.name, state_label);
+            if !rel.is_empty() {
+                aria.push_str(&format!("，{rel}"));
+            }
+            if stale {
+                aria.push_str("，已过期");
+                if !stale_tip.is_empty() {
+                    aria.push_str(&format!("（{}）", stale_tip.replace('\n', "；")));
+                }
+            }
+            if !native {
+                aria.push_str("，非原生组合仅手工启动");
+            }
+            if let Some(outcomes) = latest.and_then(|result| data.dots.get(&result.id)) {
+                for (name, value) in ["基础对话", "工具调用", "多轮续聊"].iter().zip(outcomes)
+                {
+                    aria.push_str(&format!(
+                        "，{name}{}",
+                        value.map(|s| s.label()).unwrap_or("未运行")
+                    ));
+                }
+            }
+            let cell_name = format!("{} × {}", agent.name, provider.name);
             cells.push(MatrixCell {
                 drawer_url,
                 dim,
@@ -614,19 +640,37 @@ pub(crate) async fn matrix(
                 icon,
                 state_label,
                 stale,
-                regressed: false, // regression overlay lands with the run engine (M2)
+                stale_tip,
+                regressed,
                 dots,
                 rel_time: rel,
                 aria,
                 active,
-                can_run: matches!(visual, CellVisual::NotRun | CellVisual::Status(_)),
-                auto_enabled: data.auto_cells.contains(&(agent.id, provider.id)),
-                run_url: format!("{base_url}/run"),
+                can_run: agent.enabled
+                    && provider.enabled
+                    && data.env.allow_inference
+                    && matches!(visual, CellVisual::NotRun | CellVisual::Status(_)),
+                native,
+                auto_enabled: native
+                    && data.auto_states.get(&(agent.id, provider.id)) != Some(&false),
+                cell_name,
+                run_url: format!(
+                    "{base_url}/run?context={}",
+                    data.contexts
+                        .get(&(agent.id, provider.id))
+                        .map(|c| run_context(c, agent, false))
+                        .unwrap_or_default()
+                ),
                 stop_url: format!("{base_url}/stop"),
                 auto_url: format!("{base_url}/auto"),
             });
         }
         rows.push(MatrixRow {
+            machine: data
+                .machines
+                .get(&agent.id)
+                .cloned()
+                .unwrap_or_else(|| "本机".into()),
             name: agent.name.clone(),
             protocol_short: agent.protocol.short(),
             version: agent.last_version.clone(),
@@ -634,10 +678,7 @@ pub(crate) async fn matrix(
         });
     }
 
-    let page = MatrixPage {
-        nav: "matrix",
-        asset_version: ASSET_VERSION,
-        toast: if query.saved.is_some() { "已保存".to_string() } else { String::new() },
+    let live = MatrixLive {
         env_slug: data.env.slug.clone(),
         env_options: data
             .envs
@@ -654,8 +695,36 @@ pub(crate) async fn matrix(
         count_notrun,
         count_stale,
         automation_enabled: data.automation_enabled,
+        pause_reason: data.pause_reason.clone(),
         cols,
         rows,
+    };
+    if fragment {
+        let mut response = render(&MatrixFragment { live })?.into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return Ok(response);
+    }
+    let page = MatrixPage {
+        nav: "matrix",
+        asset_version: ASSET_VERSION,
+        toast: if query.saved.is_some() {
+            "已保存".to_string()
+        } else {
+            String::new()
+        },
+        live,
+        resource_sync_enabled: data.sched_resource_sync_enabled,
+        schedule_enabled: schedule_form_parts(&data.sched_schedule).0,
+        schedule_time: schedule_form_parts(&data.sched_schedule).1,
+        version_check_mins: data.sched_version_check_mins,
+        auto_on_version: data.sched_auto_on_version,
+        retry_on_error: data.sched_retry_on_error,
+        retry_backoff_secs: data.sched_retry_backoff_secs,
+        daily_budget: data.sched_daily_budget,
+        stale_after_days: data.stale_after_days,
     };
     Ok(render(&page)?.into_response())
 }
@@ -667,6 +736,14 @@ pub(crate) async fn matrix(
 #[derive(Template)]
 #[template(path = "web/cell_drawer.html")]
 struct CellDrawer {
+    historical: bool,
+    context: String,
+    host: String,
+    active: bool,
+    can_run: bool,
+    has_result: bool,
+    blocked: String,
+    share_id: String,
     zen_cli: bool,
     recommended: bool,
     mode_link: String,
@@ -688,7 +765,7 @@ struct CellDrawer {
     review_link: String,
     review_text: String,
     scenarios: Vec<DrawerScenario>,
-    history: Vec<&'static str>,
+    history: Vec<(i64, String)>,
 }
 
 struct DrawerScenario {
@@ -701,6 +778,7 @@ struct DrawerScenario {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct ConnectionQuery {
+    context: Option<String>,
     #[serde(default)]
     recommended: bool,
     #[serde(default)]
@@ -794,6 +872,8 @@ pub(crate) async fn cell_drawer(
     Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
 ) -> Result<Response, WebError> {
     struct Data {
+        context: String,
+        host: String,
         agent: Agent,
         provider: Provider,
         env: Environment,
@@ -803,7 +883,7 @@ pub(crate) async fn cell_drawer(
         other_status: String,
         review_job: Option<crate::reconcile::ReconcileJob>,
         scenarios: Vec<(String, String, String, Option<i64>, DrawerEvidence)>,
-        history: Vec<CellStatus>,
+        history: Vec<(i64, String)>,
     }
     let mode = if query.recommended {
         "recommended"
@@ -832,6 +912,11 @@ pub(crate) async fn cell_drawer(
                 .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
             let target = store::get_target_by_pair(conn, provider.id, env.id)?;
             let latest = store::cell_result_in_mode(conn, env.id, agent.id, provider.id, mode, query.run)?;
+            let host=if query.run.is_some(){
+                let cell=latest.as_ref().ok_or_else(||anyhow::anyhow!("历史记录不存在"))?;
+                conn.query_row("SELECT coalesce(nullif(tested_host,''),'未记录') FROM cell_results WHERE id=?1",[cell.id],|r|r.get(0))?
+            }else{store::machine_for_agent(conn,agent.id)?.map(|m|format!("{}@{}:{}",m.ssh_user,m.ip,m.ssh_port)).unwrap_or_else(||"本机".to_owned())};
+            let context=run_context(&store::execution_context(conn,env.id,agent.id,provider.id)?,&agent,recommended);
             let other_status = if provider.provider_type == "opencode_zen" {
                 let other = if recommended { "default" } else { "recommended" };
                 store::cell_result_in_mode(conn, env.id, agent.id, provider.id, other, None)?
@@ -864,17 +949,17 @@ pub(crate) async fn cell_drawer(
             }
 
             let mut stmt = conn.prepare(
-                "SELECT status FROM cell_results \
+                "SELECT run_id,status,created_at FROM cell_results \
                  WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3 AND cli_mode=?4 \
                  ORDER BY id DESC LIMIT 20",
             )?;
-            let rows = stmt.query_map(rusqlite::params![env.id, agent.id, provider.id, mode], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(rusqlite::params![env.id, agent.id, provider.id, mode], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)))?;
             let mut history = Vec::new();
             for row in rows {
-                history.push(CellStatus::parse(&row?));
+                let (id,status,at)=row?; history.push((id,format!("{} · {}",util::format_time(at,0),CellStatus::parse(&status).label())));
             }
 
-            Ok::<_, anyhow::Error>(Data {
+            Ok::<_, anyhow::Error>(Data {context,host,
                 agent,
                 provider,
                 env,
@@ -891,12 +976,24 @@ pub(crate) async fn cell_drawer(
         .map_err(|e| WebError::not_found(format!("格子不存在：{e}")))?;
 
     let now = util::now_millis();
-    let visual = cell_visual(&data.agent, data.target.as_ref(), &data.env, data.latest.as_ref());
+    let historical = query.run.is_some();
+    let visual = if historical {
+        CellVisual::Status(data.latest.as_ref().unwrap().status)
+    } else {
+        cell_visual(
+            &data.agent,
+            data.target.as_ref(),
+            &data.env,
+            data.latest.as_ref(),
+        )
+    };
     let (state_class, state_label) = match visual {
         CellVisual::Unconfigured => ("st-none".to_string(), "未配置".to_string()),
         CellVisual::NotApplicable => ("st-na".to_string(), "不适用".to_string()),
         CellVisual::NotRun => ("st-none".to_string(), "未运行".to_string()),
-        CellVisual::Status(status) => (status_class(status).to_string(), status.label().to_string()),
+        CellVisual::Status(status) => {
+            (status_class(status).to_string(), status.label().to_string())
+        }
     };
 
     let mut review_text = String::new();
@@ -966,27 +1063,26 @@ pub(crate) async fn cell_drawer(
         })
         .collect();
 
-    let history = data
-        .history
-        .iter()
-        .map(|s| match s {
-            CellStatus::Pass => "dot-pass",
-            CellStatus::Partial => "dot-partial",
-            CellStatus::Fail => "dot-fail",
-            _ => "dot-error",
-        })
-        .collect();
-
+    let history = data.history;
     let agent_text = {
         let mut text = data.agent.name.clone();
         if let Some(cell) = &data.latest {
             if !cell.agent_version.is_empty() {
-                text = format!("{} {}（sha256 {}…）", data.agent.name, cell.agent_version, &cell.binary_sha256.chars().take(4).collect::<String>());
+                text = format!(
+                    "{} {}（sha256 {}…）",
+                    data.agent.name,
+                    cell.agent_version,
+                    &cell.binary_sha256.chars().take(4).collect::<String>()
+                );
             }
         } else if !data.agent.last_version.is_empty() {
             text = format!("{} {}", data.agent.name, data.agent.last_version);
         }
-        format!("{} · {}", text, data.agent.protocol.short())
+        if historical {
+            format!("{} · {}", text, data.latest.as_ref().unwrap().protocol)
+        } else {
+            format!("{} · {}", text, data.agent.protocol.short())
+        }
     };
 
     let provider_text = format!("{} · {}", data.provider.name, data.provider.provider_type);
@@ -1020,7 +1116,14 @@ pub(crate) async fn cell_drawer(
         })
         .unwrap_or_default();
 
-    let tpl = CellDrawer {
+    let runnable = crate::matrix::cell_availability(&data.env, &data.agent, data.target.as_ref())
+        .is_runnable();
+    let tpl = CellDrawer {historical,context:data.context,host:data.host,
+        active:state.app.orchestrator.cell_is_active_or_queued(data.env.id,data.agent.id,data.provider.id),
+        can_run:data.env.allow_inference && runnable && data.agent.enabled && data.provider.enabled,
+        has_result:data.latest.is_some(),
+        blocked: if !data.env.allow_inference {"在 Router 设置中允许推理"}else if data.target.is_none(){"选择测试目标"}else{"检查目标协议、模型和启用状态"}.into(),
+        share_id:data.latest.as_ref().map(|c|c.share_id.clone()).or_else(||data.target.as_ref().map(|t|t.share_id.clone())).unwrap_or_default(),
         review_text,
         review_link: data.latest.as_ref()
             .filter(|c| data.version == 1 && !c.share_id.is_empty() && c.finished_at.is_some())
@@ -1083,6 +1186,10 @@ struct RunsPage {
     nav: &'static str,
     asset_version: &'static str,
     toast: String,
+    page: u32,
+    more: bool,
+    search: String,
+    encoded: String,
     runs: Vec<RunRow>,
     audit_entries: Vec<AuditRow>,
 }
@@ -1121,15 +1228,22 @@ struct RunRowRaw {
     error_count: i64,
 }
 
-fn load_runs(conn: &Connection, limit: i64) -> anyhow::Result<Vec<RunRowRaw>> {
+fn load_runs(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+    search: &str,
+) -> anyhow::Result<Vec<RunRowRaw>> {
     let mut stmt = conn.prepare(
         "SELECT r.id, r.environment_id, r.scope, r.scenarios, r.trigger, r.status, r.total,
                 r.completed, r.router_version, r.note, r.created_at, r.started_at, r.finished_at,
                 e.name
          FROM runs r JOIN environments e ON e.id = r.environment_id
-         ORDER BY r.id DESC LIMIT ?1",
+         WHERE ?3='' OR instr(lower(e.name||' '||r.scope||' '||r.trigger||' '||r.status||' '||datetime(r.created_at/1000,'unixepoch')),lower(?3))>0
+         OR EXISTS (SELECT 1 FROM cell_results c LEFT JOIN scenario_results s ON s.cell_result_id=c.id WHERE c.run_id=r.id AND instr(lower(c.status||' '||c.tested_agent_key||' '||c.tested_family||' '||c.share_id||' '||c.model||' '||c.reconcile_status||' '||coalesce(s.reason_code,'')),lower(?3))>0)
+         ORDER BY r.id DESC LIMIT ?1 OFFSET ?2",
     )?;
-    let rows = stmt.query_map([limit], |row| {
+    let rows = stmt.query_map(rusqlite::params![limit, offset, search], |row| {
         Ok((
             crate::models::Run {
                 id: row.get(0)?,
@@ -1200,11 +1314,17 @@ fn scenario_short_list(csv: &str) -> String {
         .join("+")
 }
 
-fn load_audit_entries(conn: &Connection, tz: i64, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+fn load_audit_entries(
+    conn: &Connection,
+    tz: i64,
+    limit: i64,
+    offset: i64,
+    search: &str,
+) -> anyhow::Result<Vec<AuditRow>> {
     let mut stmt = conn.prepare(
-        "SELECT at, actor_ip, action, detail FROM audit_log ORDER BY id DESC LIMIT ?1",
+        "SELECT at, actor_ip, action, detail FROM audit_log WHERE instr(lower(action||detail),lower(?3))>0 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
     )?;
-    let rows = stmt.query_map([limit], |row| {
+    let rows = stmt.query_map(rusqlite::params![limit, offset, search], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -1239,15 +1359,26 @@ pub(crate) async fn runs(
     State(state): State<WebState>,
     Query(flash): Query<FlashQuery>,
 ) -> Result<Response, WebError> {
-    let (rows, audit_entries, tz) = state
+    let page = flash.page.unwrap_or(1).clamp(1, 1000000);
+    let offset = i64::from(page - 1) * 50;
+    let search = flash.q.clone().unwrap_or_default();
+    let filter = search.clone();
+    let (mut rows, mut audit_entries, tz) = state
         .app
-        .db(|conn| {
+        .db(move |conn| {
             let tz = store::load_settings(conn)?.display_utc_offset_minutes;
-            Ok((load_runs(conn, 200)?, load_audit_entries(conn, tz, 200)?, tz))
+            Ok((
+                load_runs(conn, 51, offset, &filter)?,
+                load_audit_entries(conn, tz, 51, offset, &filter)?,
+                tz,
+            ))
         })
         .await?;
 
     let now = util::now_millis();
+    let more = rows.len() > 50 || audit_entries.len() > 50;
+    rows.truncate(50);
+    audit_entries.truncate(50);
     let runs = rows
         .into_iter()
         .map(|r| {
@@ -1279,6 +1410,10 @@ pub(crate) async fn runs(
         .collect();
 
     let page = RunsPage {
+        page,
+        more,
+        encoded: url::form_urlencoded::byte_serialize(search.as_bytes()).collect(),
+        search,
         nav: "runs",
         asset_version: ASSET_VERSION,
         toast: flash.toast("已保存"),
@@ -1373,7 +1508,8 @@ pub(crate) async fn run_detail(
             };
             let mut stmt = conn.prepare(
                 "SELECT c.id, c.status, c.summary, c.agent_version, c.reconcile_status,
-                        c.duration_ms, a.name, p.name, e.slug, a.key, p.key, c.cli_mode
+                        c.duration_ms, a.name, p.name, e.slug, a.key, p.key, c.cli_mode,
+                 CASE WHEN c.execution_context='' THEN '旧记录，配置未知' WHEN EXISTS(SELECT 1 FROM current_results x WHERE x.id=c.id) THEN '当前配置' ELSE '配置已变' END
                  FROM cell_results c
                  JOIN environments e ON e.id = c.environment_id
                  JOIN agents a ON a.id = c.agent_id
@@ -1390,7 +1526,7 @@ pub(crate) async fn run_detail(
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<i64>>(5)?,
                     row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
+                    format!("{} · {}",row.get::<_, String>(7)?,row.get::<_,String>(12)?),
                     format!(
                         "/admin/cells/{}/{}/{}?run={}&recommended={}",
                         row.get::<_, String>(8)?,
@@ -1494,7 +1630,6 @@ pub(crate) async fn run_detail(
     Ok(render(&page)?.into_response())
 }
 
-
 // ---------------------------------------------------------------------------
 // Audits
 // ---------------------------------------------------------------------------
@@ -1502,7 +1637,6 @@ pub(crate) async fn run_detail(
 pub(crate) async fn audits() -> Response {
     Redirect::to("/admin/runs#audit").into_response()
 }
-
 
 async fn resolve_cell_ids(
     state: &WebState,
@@ -1531,9 +1665,10 @@ async fn resolve_cell_ids(
 
 fn refresh_response(text: &'static str) -> Response {
     let mut response = (axum::http::StatusCode::OK, text).into_response();
-    response
-        .headers_mut()
-        .insert("HX-Trigger", axum::http::HeaderValue::from_static("matrix-refresh"));
+    response.headers_mut().insert(
+        "HX-Trigger",
+        axum::http::HeaderValue::from_static("matrix-refresh"),
+    );
     response
 }
 
@@ -1564,29 +1699,71 @@ pub(crate) async fn cell_stop(
 }
 
 /// Toggle whether this individual cell is enrolled in automatic scheduling.
+/// Only native pairs participate at all: they default to enrolled, so the
+/// toggle flips the effective state (explicit opt-out or re-enrollment).
+/// Non-native cells can never be auto-scheduled and are rejected here.
 pub(crate) async fn cell_auto_toggle(
     State(state): State<WebState>,
     ip: ClientIp,
     Path((env_slug, agent_key, provider_key)): Path<(String, String, String)>,
 ) -> Result<Response, WebError> {
-    let ids = resolve_cell_ids(&state, env_slug, agent_key, provider_key).await?;
-    let now = util::now_millis();
-    let enabled = state
+    let resolved = state
         .app
         .db(move |conn| {
-            let current = store::cell_auto_enabled(conn, ids.0, ids.1, ids.2)?;
-            store::set_cell_auto_enabled(conn, ids.0, ids.1, ids.2, !current, now)?;
-            Ok(!current)
+            let env = store::get_environment_by_slug(conn, &env_slug)?
+                .ok_or_else(|| anyhow::anyhow!("no such environment"))?;
+            let agent = store::list_agents(conn)?
+                .into_iter()
+                .find(|a| a.key == agent_key)
+                .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
+            let provider = store::list_providers(conn)?
+                .into_iter()
+                .find(|p| p.key == provider_key)
+                .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
+            let native = crate::matrix::is_native_pair(&agent, &provider);
+            let explicit = store::cell_auto_states(conn, env.id)?
+                .get(&(agent.id, provider.id))
+                .copied();
+            Ok((env.id, agent.id, provider.id, native, explicit))
+        })
+        .await
+        .map_err(|e: anyhow::Error| WebError::not_found(e.to_string()))?;
+    let (env_id, agent_id, provider_id, native, explicit) = resolved;
+    if !native {
+        return Ok((
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "自动调度仅覆盖供应商原生 CLI 格子；此组合只能手工启动",
+        )
+            .into_response());
+    }
+    let now = util::now_millis();
+    // The effective state defaults to enrolled for native pairs; the stored
+    // row is purely the override, so the toggle must invert the effective
+    // state, not the raw row.
+    let current = explicit.unwrap_or(true);
+    let enabled = !current;
+    state
+        .app
+        .db(move |conn| {
+            store::set_cell_auto_enabled(conn, env_id, agent_id, provider_id, enabled, now)?;
+            Ok(())
         })
         .await?;
     audit(
         &state,
         ip,
         "cell_auto_toggled",
-        &format!("cell {}:{}:{} auto={}", ids.0, ids.1, ids.2, enabled),
+        &format!(
+            "cell {}:{}:{} auto={}",
+            env_id, agent_id, provider_id, enabled
+        ),
     )
     .await;
-    Ok(refresh_response(if enabled { "自动已启用" } else { "自动已停用" }))
+    Ok(refresh_response(if enabled {
+        "自动已启用"
+    } else {
+        "自动已停用"
+    }))
 }
 
 /// Global automatic execution switch. Manual cell starts remain available in
@@ -1611,7 +1788,141 @@ pub(crate) async fn matrix_auto_toggle(
         &format!("automatic scheduling enabled={enabled}"),
     )
     .await;
-    Ok(refresh_response(if enabled { "自动调度已启用" } else { "自动调度已停用" }))
+    Ok(refresh_response(if enabled {
+        "自动调度已启用"
+    } else {
+        "自动调度已停用"
+    }))
+}
+
+/// Form of the automation card's scheduler knobs. Everything has a sane
+/// range-validated default; the schedule is a checkbox + time pair stored as
+/// the established `daily@HH:MM` / `off` spec.
+#[derive(Debug, Deserialize)]
+pub(crate) struct AutoConfigForm {
+    #[serde(default)]
+    resource_sync_enabled: String,
+    #[serde(default)]
+    schedule_enabled: String,
+    #[serde(default)]
+    schedule_time: String,
+    #[serde(default)]
+    version_check_mins: String,
+    #[serde(default)]
+    auto_on_version: String,
+    #[serde(default)]
+    retry_on_error: String,
+    #[serde(default)]
+    retry_backoff_secs: String,
+    #[serde(default)]
+    daily_budget: String,
+    #[serde(default)]
+    stale_after_days: String,
+}
+
+fn parse_bounded(raw: &str, lo: i64, hi: i64, fallback: i64) -> i64 {
+    raw.trim().parse::<i64>().unwrap_or(fallback).clamp(lo, hi)
+}
+
+pub(crate) async fn matrix_auto_config(
+    State(state): State<WebState>,
+    ip: ClientIp,
+    Form(form): Form<AutoConfigForm>,
+) -> Result<Response, WebError> {
+    for (field, raw, min, max) in [
+        ("资源同步间隔", &form.version_check_mins, 5, 1440),
+        ("重试次数", &form.retry_on_error, 0, 5),
+        ("重试间隔", &form.retry_backoff_secs, 10, 86400),
+        ("预算", &form.daily_budget, 1, 100000),
+        ("过期天数", &form.stale_after_days, 1, 365),
+    ] {
+        if !raw
+            .trim()
+            .parse::<i64>()
+            .is_ok_and(|n| (min..=max).contains(&n))
+        {
+            return Err(WebError::bad_request(format!(
+                "{field} 需要在 {min} 到 {max} 之间"
+            )));
+        }
+    }
+    let schedule = if !form.schedule_enabled.is_empty() {
+        let time = form.schedule_time.trim();
+        // Reject malformed clock faces rather than silently dropping the
+        // operator's intent; HH:MM with HH<24, MM<60.
+        let valid = time.is_ascii()
+            && time.len() == 5
+            && time.as_bytes()[2] == b':'
+            && time[..2].parse::<u32>().map(|h| h < 24).unwrap_or(false)
+            && time[3..].parse::<u32>().map(|m| m < 60).unwrap_or(false);
+        if valid {
+            format!("daily@{time}")
+        } else {
+            return Ok(refresh_response("时间格式无效，应为 HH:MM"));
+        }
+    } else {
+        "off".to_string()
+    };
+    let entries: Vec<(&str, String)> = vec![
+        (
+            "resource_sync_enabled",
+            if !form.resource_sync_enabled.is_empty() {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
+        ),
+        ("schedule", schedule.clone()),
+        (
+            "version_check_interval_mins",
+            parse_bounded(&form.version_check_mins, 5, 1440, 60).to_string(),
+        ),
+        (
+            "auto_run_on_version_change",
+            if !form.auto_on_version.is_empty() {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
+        ),
+        (
+            "retry_on_error",
+            parse_bounded(&form.retry_on_error, 0, 5, 1).to_string(),
+        ),
+        (
+            "retry_backoff_secs",
+            parse_bounded(&form.retry_backoff_secs, 10, 86400, 30).to_string(),
+        ),
+        (
+            "daily_invocation_budget",
+            parse_bounded(&form.daily_budget, 1, 100000, 400).to_string(),
+        ),
+        (
+            "stale_after_days",
+            parse_bounded(&form.stale_after_days, 1, 365, 60).to_string(),
+        ),
+    ];
+    state
+        .app
+        .db(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for (key, value) in &entries {
+                store::set_setting(&tx, key, value)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    audit(
+        &state,
+        ip,
+        "matrix_auto_configured",
+        &format!("scheduler config saved, schedule={schedule}"),
+    )
+    .await;
+    Ok(axum::response::Redirect::to("/admin/matrix?saved=1").into_response())
 }
 
 /// POST trigger: enqueue a full three-scenario run for one cell (M2 wiring).
@@ -1633,6 +1944,12 @@ pub(crate) async fn cell_run(
                 .into_iter()
                 .find(|p| p.key == provider_key)
                 .ok_or_else(|| anyhow::anyhow!("no such provider"))?;
+            let context = store::execution_context(conn, env.id, agent.id, provider.id)?;
+            let digest = run_context(&context, &agent, query.recommended);
+            if context.is_empty() || query.run.is_some() || query.context.as_ref() != Some(&digest)
+            {
+                anyhow::bail!("stale_context");
+            }
             if query.recommended {
                 anyhow::ensure!(
                     provider.provider_type == "opencode_zen"
@@ -1640,22 +1957,45 @@ pub(crate) async fn cell_run(
                     "此组合没有推荐连接"
                 );
             }
-            Ok((env.id, agent.id, provider.id))
+            let target = store::get_target_by_pair(conn, provider.id, env.id)?;
+            anyhow::ensure!(
+                env.allow_inference
+                    && agent.enabled
+                    && provider.enabled
+                    && crate::matrix::cell_availability(&env, &agent, target.as_ref())
+                        .is_runnable(),
+                "当前组合未允许推理、未配置或不支持此协议"
+            );
+            Ok((env.id, agent.id, provider.id, context))
         })
         .await
-        .map_err(|e| WebError::not_found(e.to_string()))?;
+        .map_err(|e| {
+            if e.to_string() == "stale_context" {
+                WebError::Conflict("执行配置已变化，请刷新后确认目标、机器和模型。".into())
+            } else {
+                WebError::not_found(e.to_string())
+            }
+        })?;
     let mut job = crate::runner::orchestrator::CellRunRequest::new(
         ids.0,
         ids.1,
         ids.2,
         crate::models::Scenario::ALL.to_vec(),
     );
+    if state
+        .app
+        .service_action
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(WebError::bad_request("维护中"));
+    }
+    job = job.with_context(ids.3);
     job.recommended = query.recommended;
     state
         .app
         .orchestrator
         .enqueue_job(job)
-        .map_err(|e| WebError::internal(anyhow::anyhow!(e)))?;
+        .map_err(|e| WebError::bad_request(e.to_string()))?;
     let mut response = (
         axum::http::StatusCode::OK,
         [("HX-Trigger", "run-queued")],

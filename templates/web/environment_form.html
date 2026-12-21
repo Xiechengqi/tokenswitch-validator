@@ -16,28 +16,6 @@
     <p class="small muted">正常使用只需要下面三项：Router 地址、管理员邮箱、管理员密码。密码只用于首次连接导入，不会保存；成功后会保存可旋转的 Router 同步会话，后续新增 Share 可免密码同步。</p>
   </div>
 
-  <details class="card fold">
-    <summary class="small muted">高级：环境标识与推理权限（可留空自动派生）</summary>
-    <div class="mt14">
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="name">名称<span class="en">Name</span></label>
-        <input class="input" id="name" name="name" value="{{ name }}" placeholder="留空按 Router 域名派生">
-      </div>
-      <div class="field">
-        <label class="field-label" for="slug">slug<span class="en">URL 标识</span></label>
-        <input class="input mono" id="slug" name="slug" value="{{ slug }}" pattern="[a-z0-9\-]{1,32}"{% if slug_locked %} disabled{% endif %}>
-        {% if slug_locked %}<div class="field-hint">🔒 已公开，slug 锁定——它已经出现在别人的嵌入地址里。</div>{% else %}<div class="field-hint">留空按 Router 域名派生；小写字母、数字、连字符，最长 32。</div>{% endif %}
-      </div>
-      <div class="field">
-        <label class="field-label" for="sort_order">排序<span class="en">Sort</span></label>
-        <input class="input" id="sort_order" name="sort_order" type="number" value="{{ sort_order }}">
-      </div>
-    </div>
-    <label class="check"><input type="checkbox" name="allow_inference" {% if allow_inference %}checked{% endif %}> 允许推理<span class="en" style="margin-left:4px;">生产环境关掉：只读版本和健康状态</span></label>
-    </div>
-  </details>
-
   <div class="card">
     <div class="section-label" style="margin-top:0;">Router 自动导入 <span class="count">Auto-discovery</span></div>
     <div class="field-row">
@@ -55,10 +33,14 @@
         <div class="field-hint">密码不保存。登录成功后取回长期用户 API Token，并保存可旋转的同步会话；后续点「免密码同步导入」即可发现新增 Share。</div>
       </div>
     </div>
-    <p class="small muted">点「保存并连接导入」后：注册本环境的 service 设备密钥，登录 Router，拉取 shares 与模型路由能力，并按 providerType 每类型导入一个 target。重复或手工冲突的 share 不会覆盖。</p>
+    <p class="small muted">点「保存并连接导入」后：注册本环境的 service 设备密钥，登录 Router，拉取 shares 与模型路由能力，按供应商生成卡片，需手动选择测试目标。已选 Share 不可用时会暂停，历史保留。</p>
 
+    <label class="check"><input type="checkbox" name="allow_inference"{% if allow_inference %} checked{% endif %}> 允许执行推理（会消耗额度）</label>
+    <label class="check"><input type="checkbox" name="public"{% if public %} checked{% endif %}> 发布兼容矩阵与公开报告</label>
     <details class="mt10">
       <summary class="small muted">高级：手工连接参数与已保存凭据</summary>
+      <label>公开标题<input class="input" name="public_title" value="{{ public_title }}"></label>
+      <label>英文标题<input class="input" name="public_title_en" value="{{ public_title_en }}"></label>
       <div class="field-row mt10">
         <div class="field">
           <label class="field-label" for="default_base_url">默认推理地址<span class="en">统一入口</span></label>
@@ -88,23 +70,6 @@
       </div>
     </details>
   </div>
-
-  <details class="card fold">
-    <summary class="small muted">高级：公开矩阵与标题（默认不公开）</summary>
-    <div class="mt14">
-    <label class="check mb14"><input type="checkbox" name="public" {% if public %}checked{% endif %}> 公开此环境<span class="en" style="margin-left:4px;">允许匿名查看矩阵和嵌入</span></label>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="public_title">公开标题（中文）<span class="en">Public title</span></label>
-        <input class="input" id="public_title" name="public_title" value="{{ public_title }}" placeholder="测试环境">
-      </div>
-      <div class="field">
-        <label class="field-label" for="public_title_en">公开标题（英文）<span class="en">Public title (en)</span></label>
-        <input class="input" id="public_title_en" name="public_title_en" value="{{ public_title_en }}" placeholder="Test">
-      </div>
-    </div>
-    </div>
-  </details>
 
   <div class="card">
     <div class="field">

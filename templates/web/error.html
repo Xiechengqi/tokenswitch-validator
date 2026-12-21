@@ -13,10 +13,10 @@
   <div class="auth-card">
     <div class="card">
       <h1 class="card-title">{{ status }} · {{ heading }}</h1>
-      <p class="small muted mt10">{{ message }}</p>
+      <p class="small muted mt10" data-error-message>{{ message }}</p>
       <div class="form-actions">
-        <a class="btn" href="/admin">回仪表盘</a>
-        <a class="btn btn-ghost" href="/login">登录页</a>
+        <a class="btn" href="/admin/matrix">回矩阵</a>
+        {% if crate::web::auth_enabled() %}<a class="btn btn-ghost" href="/login">登录页</a>{% endif %}
       </div>
     </div>
   </div>

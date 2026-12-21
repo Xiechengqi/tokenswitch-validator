@@ -150,6 +150,28 @@ jobs:
             **Branch**: `${{ github.ref_name }}`
             **Build time**: `${{ steps.metadata.outputs.build_time }}`
 
+            ### 安装 / Install
+
+            Linux AMD64:
+
+            ```sh
+            wget https://github.com/${{ github.repository }}/releases/download/latest/tokenswitch-validator-linux-amd64 -O /usr/local/bin/tokenswitch-validator && chmod +x /usr/local/bin/tokenswitch-validator
+            ```
+
+            Linux ARM64:
+
+            ```sh
+            wget https://github.com/${{ github.repository }}/releases/download/latest/tokenswitch-validator-linux-arm64 -O /usr/local/bin/tokenswitch-validator && chmod +x /usr/local/bin/tokenswitch-validator
+            ```
+
+            校验完整性（可选）/ Verify integrity (optional):
+
+            ```sh
+            cd /usr/local/bin && wget -q https://github.com/${{ github.repository }}/releases/download/latest/tokenswitch-validator-linux-amd64.sha256 && sha256sum -c tokenswitch-validator-linux-amd64.sha256 && rm tokenswitch-validator-linux-amd64.sha256
+            ```
+
+            自升级 / Self-upgrade: 面板「设置 → 版本」支持一键升级、重启与回滚，升级后无需重复执行以上命令。
+
             ### Downloads
 
             - Linux AMD64: `tokenswitch-validator-linux-amd64`

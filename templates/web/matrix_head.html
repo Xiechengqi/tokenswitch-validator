@@ -1,0 +1,28 @@
+<div id="matrix-head"><div class="toolbar">
+  {% if live.env_options.len() > 1 %}
+  <div class="tabs" role="group" aria-label="环境切换">
+    {% for env in live.env_options %}
+    <a class="tab{% if env.current %} active{% endif %}" href="/admin/matrix?env={{ env.slug }}&filter={{ live.filter }}">{{ env.name }}</a>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <div class="spacer"></div>
+  <div class="tabs" role="group" aria-label="筛选">
+    <a class="tab{% if live.filter == "all" %} active{% endif %}" href="/admin/matrix?env={{ live.env_slug }}&filter=all">全部 <span class="count">{{ live.count_all }}</span></a>
+    <a class="tab{% if live.filter == "problem" %} active{% endif %}" href="/admin/matrix?env={{ live.env_slug }}&filter=problem">有问题 <span class="count">{{ live.count_problem }}</span></a>
+    <a class="tab{% if live.filter == "notrun" %} active{% endif %}" href="/admin/matrix?env={{ live.env_slug }}&filter=notrun">未运行 <span class="count">{{ live.count_notrun }}</span></a>
+    <a class="tab{% if live.filter == "stale" %} active{% endif %}" href="/admin/matrix?env={{ live.env_slug }}&filter=stale">已过期 <span class="count">{{ live.count_stale }}</span></a>
+    <a class="tab{% if live.filter == "regressed" %} active{% endif %}" href="?env={{ live.env_slug }}&filter=regressed">回归</a>
+    <a class="tab{% if live.filter == "missing" %} active{% endif %}" href="?env={{ live.env_slug }}&filter=missing">缺配置</a>
+    <a class="tab{% if live.filter == "running" %} active{% endif %}" href="?env={{ live.env_slug }}&filter=running">执行中</a>
+  </div>
+</div>
+
+<div class="card mt10 matrix-control">
+  <div>
+    <strong>自动调度{% if live.automation_enabled %}已启用{% else %}已停用{% endif %}</strong>
+  </div>
+  <button type="button" class="btn btn-sm" hx-post="/admin/matrix/auto" hx-swap="none">{% if live.automation_enabled %}停用自动调度{% else %}启用自动调度{% endif %}</button>
+</div>
+
+{% if !live.pause_reason.is_empty() %}<p role="status" class="alert">{{ live.pause_reason }}</p>{% endif %}</div>

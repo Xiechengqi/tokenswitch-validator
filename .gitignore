@@ -5,3 +5,4 @@
 *.db-wal
 /.build-release
 /dist
+/PLAN.md

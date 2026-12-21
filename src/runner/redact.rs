@@ -26,7 +26,7 @@ pub fn redact_text<S: AsRef<str>>(text: &str, secrets: &[S]) -> String {
         .map(AsRef::as_ref)
         .filter(|secret| !secret.is_empty())
         .collect();
-    secret_values.sort_by(|a, b| b.len().cmp(&a.len()));
+    secret_values.sort_by_key(|b| std::cmp::Reverse(b.len()));
 
     for secret in secret_values {
         out = out.replace(secret, REDACTED);

@@ -134,6 +134,7 @@ jobs:
       - name: Write immutable release notes
         env:
           FULL_COMMIT: ${{ needs.resolve.outputs.commit }}
+          SHORT_COMMIT: ${{ needs.resolve.outputs.short_commit }}
           COMMIT_SUBJECT: ${{ steps.metadata.outputs.commit_subject }}
           BUILD_TIME: ${{ steps.metadata.outputs.build_time }}
           RUN_MARKER: tokenswitch-validator-release-run:${{ github.run_id }}:${{ github.run_attempt }}
@@ -146,6 +147,20 @@ jobs:
             printf '**Build time**: %s\n' "${BUILD_TIME}"
             echo
             echo 'This release is immutable.'
+            echo
+            echo '### 安装 / Install'
+            echo
+            echo 'Linux AMD64:'
+            echo
+            echo '```sh'
+            printf 'wget https://github.com/%s/releases/download/%s/tokenswitch-validator-linux-amd64 -O /usr/local/bin/tokenswitch-validator && chmod +x /usr/local/bin/tokenswitch-validator\n' "${GITHUB_REPOSITORY}" "${SHORT_COMMIT}"
+            echo '```'
+            echo
+            echo 'Linux ARM64:'
+            echo
+            echo '```sh'
+            printf 'wget https://github.com/%s/releases/download/%s/tokenswitch-validator-linux-arm64 -O /usr/local/bin/tokenswitch-validator && chmod +x /usr/local/bin/tokenswitch-validator\n' "${GITHUB_REPOSITORY}" "${SHORT_COMMIT}"
+            echo '```'
             echo
             echo '### Downloads'
             echo

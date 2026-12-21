@@ -20,8 +20,17 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
-        run: cargo test
+        run: cargo test --locked
       - name: release build
-        run: cargo build --release
+        run: cargo build --release --locked
+      - name: Install browser test dependencies
+        run: |
+          python3 -m pip install playwright==1.56.0
+          python3 -m playwright install --with-deps chromium webkit
+      - name: Verify startup, regression, rollback and browser flows
+        run: |
+          export TSV_OFFLINE=1
+          scripts/smoke/release-asset-startup.sh ./target/release/tokenswitch-validator amd64
+          bash scripts/smoke/preflight.sh ./target/release/tokenswitch-validator

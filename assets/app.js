@@ -42,10 +42,37 @@
   }
 
   /* ---- drawer ---- */
+  var drawerTrigger, drawerPath, drawerVersion = 0;
+  async function refreshDrawer() {
+    var drawer=document.querySelector("#drawer.open");
+    if (!drawer || !drawerPath || drawerPath.includes("review") || drawerPath.includes("run=")) return;
+    var version=++drawerVersion;
+    try {
+      var response=await fetch(drawerPath,{headers:{"HX-Request":"true"}});
+      if (response.redirected || !response.ok || response.headers.get("HX-Redirect")) return;
+      var doc=new DOMParser().parseFromString(await response.text(),"text/html");
+      if (version!==drawerVersion || !drawer.classList.contains("open") || !doc.querySelector(".drawer-head")) return;
+      var top=drawer.scrollTop;
+      var active=document.activeElement;
+      var post=active.getAttribute("hx-post");
+      var get=active.getAttribute("hx-get");
+      var focusInside=drawer.contains(active);
+      drawer.replaceChildren(...doc.body.childNodes);
+      if(window.htmx) window.htmx.process(drawer);
+      var close=drawer.querySelector("[data-drawer-close]");
+      close.addEventListener("click",closeDrawer);
+      if (focusInside) (Array.from(drawer.querySelectorAll("button")).find(function(b){
+        return (post && post===b.getAttribute("hx-post")) || (get && get===b.getAttribute("hx-get"));
+      }) || close).focus({preventScroll:true});
+      drawer.scrollTop=top;
+    } catch (_) { toast("详情刷新失败，请重新打开","error"); }
+  }
   function openDrawer() {
     var drawer = document.getElementById("drawer");
     var mask = document.getElementById("drawer-mask");
     if (!drawer || !mask) return;
+    drawer.inert = false;
+    document.querySelectorAll(".shell,.topbar").forEach(function(el){el.inert=true;});
     drawer.classList.add("open");
     mask.classList.add("open");
     var close = drawer.querySelector("[data-drawer-close]");
@@ -55,8 +82,166 @@
     var drawer = document.getElementById("drawer");
     var mask = document.getElementById("drawer-mask");
     if (!drawer || !mask) return;
+    if (!drawer.classList.contains("open")) return;
+    document.querySelectorAll(".shell,.topbar").forEach(function(el){el.inert=false;});
+    drawer.inert=true;
     drawer.classList.remove("open");
+    var trigger = drawerTrigger && drawerTrigger.isConnected ? drawerTrigger :
+      Array.from(document.querySelectorAll(".cell-btn")).find(function(el){return el.getAttribute("hx-get")===(drawerTrigger?.getAttribute("hx-get") || drawerPath);});
+    if (trigger) trigger.focus({preventScroll:true});
     mask.classList.remove("open");
+  }
+
+  /* ---- agent view / upgrade modals ---- */
+  function agentModal() {
+    return {
+      dlg: document.getElementById("agent-modal"),
+      title: document.getElementById("agent-modal-title"),
+      body: document.getElementById("agent-modal-body"),
+      output: document.getElementById("agent-modal-output"),
+      status: document.getElementById("agent-modal-status"),
+    };
+  }
+  function openAgentModal(parts) {
+    if (!parts.dlg) return;
+    if (typeof parts.dlg.showModal === "function") parts.dlg.showModal();
+    else parts.dlg.setAttribute("open", "open");
+  }
+  function wireAgentModals() {
+    var parts = agentModal();
+    if (!parts.dlg) return;
+    parts.dlg.querySelectorAll("[data-agent-modal-close]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (typeof parts.dlg.close === "function") parts.dlg.close();
+        else parts.dlg.removeAttribute("open");
+      });
+    });
+    document.addEventListener("click", function (ev) {
+      var t = ev.target;
+      if (!(t instanceof HTMLElement)) return;
+
+      var viewBtn = t.closest("[data-agent-view]");
+      if (viewBtn) {
+        var p = agentModal();
+        p.title.textContent = viewBtn.getAttribute("data-agent-name") + " · 只读配置";
+        p.body.innerHTML = "<p class=\"small muted\">加载中…</p>";
+        p.body.hidden = false;
+        p.output.hidden = true;
+        p.status.hidden = true;
+        openAgentModal(p);
+        fetch(viewBtn.getAttribute("data-agent-view"), { credentials: "same-origin" })
+          .then(function (r) { return r.text(); })
+          .then(function (html) { p.body.innerHTML = html; })
+          .catch(function () { p.body.innerHTML = "<p class=\"small muted\">加载失败</p>"; });
+        return;
+      }
+
+      var upBtn = t.closest("[data-agent-upgrade]");
+      if (upBtn && !upBtn.disabled) {
+        var p2 = agentModal();
+        var name = upBtn.getAttribute("data-agent-name");
+        p2.title.textContent = name + " · 升级";
+        p2.body.hidden = true;
+        p2.output.hidden = false;
+        p2.output.textContent = "";
+        p2.status.hidden = false;
+        p2.status.textContent = "正在启动升级…";
+        openAgentModal(p2);
+        fetch(upBtn.getAttribute("data-agent-upgrade"), { method: "POST", credentials: "same-origin" })
+          .then(function (r) {
+            if (!r.ok) return r.text().then(function (tx) { throw new Error(tx.slice(0, 300)); });
+            return r.json();
+          })
+          .then(function (data) {
+            var job = data.job;
+            var timer = window.setInterval(function () {
+              fetch("/admin/upgrade-jobs/" + encodeURIComponent(job), { credentials: "same-origin" })
+                .then(function (r) { return r.json(); })
+                .then(function (st) {
+                  if (typeof st.outputHtml === "string") {
+                    // Server-rendered ANSI: SGR highlight/color sequences arrive
+                    // as styled spans, html-escaped and safe for innerHTML.
+                    p2.output.innerHTML = st.outputHtml;
+                    p2.output.scrollTop = p2.output.scrollHeight;
+                  }
+                  if (st.done) {
+                    window.clearInterval(timer);
+                    var ok = st.exitCode === 0 && !st.error;
+                    p2.status.textContent = ok
+                      ? "升级完成（退出码 0）"
+                      : "升级失败：" + (st.error || ("退出码 " + st.exitCode));
+                    p2.status.className = ok ? "small mt6 aview-ok" : "small mt6 aview-fail";
+                  } else {
+                    p2.status.textContent = "升级执行中…（" + st.machine + "）";
+                  }
+                })
+                .catch(function () {});
+            }, 900);
+          })
+          .catch(function (err) {
+            p2.status.textContent = "无法启动升级：" + (err && err.message ? err.message : "请求失败");
+          });
+      }
+    });
+  }
+
+  /* ---- async Router re-sync: spinner on the button, toast on completion ---- */
+  /* ---- sidebar password modal: lazy fragment + JSON submit ---- */
+  function wirePasswordModal() {
+    var dlg = document.getElementById("password-modal");
+    if (!dlg) return;
+    var body = document.getElementById("password-modal-body");
+    function openDlg() {
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else dlg.setAttribute("open", "open");
+    }
+    function closeDlg() {
+      if (typeof dlg.close === "function") dlg.close();
+      else dlg.removeAttribute("open");
+    }
+    dlg.querySelectorAll("[data-password-modal-close]").forEach(function (btn) {
+      btn.addEventListener("click", closeDlg);
+    });
+    document.addEventListener("click", function (ev) {
+      var t = ev.target;
+      if (!(t instanceof HTMLElement)) return;
+      if (!t.closest("[data-password-modal-open]")) return;
+      body.innerHTML = '<p class="small muted">加载中…</p>';
+      openDlg();
+      fetch("/admin/password/modal", { credentials: "same-origin" })
+        .then(function (r) { return r.text(); })
+        .then(function (html) { body.innerHTML = html; })
+        .catch(function () { body.innerHTML = '<p class="small muted">加载失败</p>'; });
+    });
+    dlg.addEventListener("submit", function (ev) {
+      var form = ev.target;
+      if (!(form instanceof HTMLFormElement) || form.id !== "pw-modal-form") return;
+      ev.preventDefault();
+      var errBox = body.querySelector("#pw-modal-error");
+      var submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      fetch(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)), credentials: "same-origin" })
+        .then(function (r) { if(r.redirected){location.assign(r.url);throw Error();} return r.json(); })
+        .then(function (data) {
+          if (data && data.ok) {
+            closeDlg();
+            toast("密码已修改，其他会话已失效 / Password changed", "ok");
+            return;
+          }
+          if (submitBtn) submitBtn.disabled = false;
+          if (errBox) {
+            errBox.textContent = (data && data.error) || "修改失败，请重试";
+            errBox.hidden = false;
+          }
+        })
+        .catch(function () {
+          if (submitBtn) submitBtn.disabled = false;
+          if (errBox) {
+            errBox.textContent = "请求失败，请重试";
+            errBox.hidden = false;
+          }
+        });
+    });
   }
 
   /* ---- confirm dialog: forms carrying data-confirm are held until confirmed ---- */
@@ -119,40 +304,84 @@
 
   /* ---- live matrix: server-sent events trigger a partial HTML refresh ---- */
   var matrixRefreshInFlight = false;
-  function refreshMatrix(force) {
+  var refreshPending = false;
+  function filterMatrix() {
+    var input = document.getElementById("matrix-search");
+    if (!input) return;
+    var q = input.value.trim().toLowerCase();
+    var hits = document.getElementById("only-hits").checked;
+    var columns = Array.from(document.querySelectorAll(".matrix thead th"));
+    var visible = new Set();
+    document.querySelectorAll(".matrix tbody tr").forEach(function (row) {
+      var any = false;
+      Array.from(row.cells).slice(1).forEach(function (cell,i) {
+        var name = row.cells[0].textContent+" "+columns[i+1].textContent;
+        cell.hidden = !name.toLowerCase().includes(q) || (hits && !!cell.querySelector(".cell-dim"));
+        if (!cell.hidden) { any = true; visible.add(i+1); }
+      });
+      row.hidden = !any;
+    });
+    document.querySelectorAll(".list-view .matrix tbody tr").forEach(function(row){
+      row.querySelectorAll("td").forEach(function(td){td.classList.toggle("muted-hit",!!td.querySelector(".cell-dim"));});
+    });
+    document.getElementById("matrix-empty")?.remove();
+    if (!visible.size) {
+      var hint=document.createElement("p");
+      hint.id="matrix-empty";
+      hint.className="empty";
+      hint.textContent="暂无匹配。请清除筛选，或在 Agents 接入 CLI 并选择供应商目标。";
+      document.getElementById("matrix-grid").prepend(hint);
+    }
+    columns.forEach(function (col,i) { col.hidden = i > 0 && !visible.has(i); });
+  }
+  function refreshMatrix() {
     var root = document.getElementById("matrix-live");
-    if (!root || matrixRefreshInFlight || document.hidden) return;
-    if (!force && root.querySelector(".cell-wrap:hover")) return;
+    if (!root) return;
+    if (matrixRefreshInFlight || document.hidden) { refreshPending = true; return; }
+    refreshPending = false;
     matrixRefreshInFlight = true;
-    var scroller = root.querySelector(".matrix-scroll");
-    var left = scroller ? scroller.scrollLeft : 0;
-    var top = scroller ? scroller.scrollTop : 0;
-    fetch(window.location.pathname + window.location.search, {
-      credentials: "same-origin",
-      headers: { "X-TSV-Live": "1" }
-    }).then(function (response) {
-      if (!response.ok) throw new Error("matrix refresh failed");
+    var status = document.getElementById("live-status");
+    fetch(location.pathname + location.search, {headers: {"X-TSV-Live":"1"}})
+    .then(function (response) {
+      if (response.redirected) { location.assign(response.url); throw Error(); }
+      if (!response.ok) throw Error();
       return response.text();
     }).then(function (html) {
-      var doc = new DOMParser().parseFromString(html, "text/html");
-      var next = doc.getElementById("matrix-live");
-      if (!next) return;
-      root.innerHTML = next.innerHTML;
-      if (window.htmx) window.htmx.process(root);
-      scroller = root.querySelector(".matrix-scroll");
-      if (scroller) {
-        scroller.scrollLeft = left;
-        scroller.scrollTop = top;
-      }
-    }).catch(function () {
-      /* The next SSE event or reconnect will retry; live refresh must not spam. */
-    }).finally(function () {
+      var doc = new DOMParser().parseFromString(html,"text/html");
+      var scroller = root.querySelector(".matrix-scroll");
+      var focus = document.activeElement.closest(".cell-wrap");
+      var key = focus && focus.querySelector(".cell-btn").getAttribute("hx-get");
+      var next = doc.getElementById("matrix-grid");
+      if (!next || !doc.getElementById("matrix-head")) throw Error();
+      ["matrix-head","matrix-grid"].forEach(function (id) {
+        var region = document.getElementById(id);
+        region.replaceChildren(...doc.getElementById(id).childNodes);
+        if (window.htmx) window.htmx.process(region);
+      });
+      filterMatrix();
+      refreshDrawer();
+      var table = root.querySelector(".matrix-scroll");
+      table.scrollTo(scroller.scrollLeft,scroller.scrollTop);
+      if (key) root.querySelector('[hx-get="'+CSS.escape(key)+'"]')?.focus({preventScroll:true});
+      status.textContent = "更新于 "+new Date().toLocaleTimeString();
+    }).catch(function () { status.textContent = "刷新失败，等待重连"; })
+    .finally(function () {
       matrixRefreshInFlight = false;
+      if (refreshPending && !document.hidden) refreshMatrix();
     });
   }
 
   function wireMatrixLive() {
     if (!document.getElementById("matrix-live")) return;
+    var root=document.getElementById("matrix-live");
+    root.classList.toggle("list-view",matchMedia("(max-width: 640px)").matches);
+    document.getElementById("matrix-view").addEventListener("click",function(){
+      root.classList.toggle("list-view");
+    });
+    document.getElementById("matrix-search").addEventListener("input",filterMatrix);
+    document.getElementById("only-hits").addEventListener("change",filterMatrix);
+    document.addEventListener("visibilitychange",function(){ if (!document.hidden) refreshMatrix(); });
+    filterMatrix();
     var refreshSoon = function (force) {
       window.setTimeout(function () { refreshMatrix(force); }, 120);
     };
@@ -167,6 +396,8 @@
     }, 4000);
     if (window.EventSource) {
       var source = new EventSource("/admin/events");
+      source.onopen = refreshMatrix;
+      source.onerror = function(){ document.getElementById("live-status").textContent="连接中断，正在重连"; };
       source.onmessage = function (ev) {
         try {
           var payload = JSON.parse(ev.data || "{}");
@@ -180,9 +411,180 @@
     }
   }
 
+  /* ---- service version management: restart/upgrade/rollback with polling ----
+     Every one of these actions ends the process answering them, so the UI
+     flow is: fire the POST, then poll version-info until the uptime proof
+     shows a younger process, then reload. */
+  function wireServiceActions() {
+    var panel = document.getElementById("service-progress");
+    if (!panel) return;
+    var statusEl = document.getElementById("service-progress-status");
+    var logEl = document.getElementById("service-progress-log");
+
+    function setStatus(text, bad) {
+      statusEl.textContent = text;
+      statusEl.className = bad ? "small aview-fail" : "small muted";
+    }
+    function logLine(text) {
+      logEl.textContent += text + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function lockButtons() {
+      document.querySelectorAll("[data-service-action] button[type=submit]").forEach(function (b) {
+        b.disabled = true;
+      });
+    }
+
+    function baselineUptime() {
+      return fetch("/admin/service/version-info", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (info) { return typeof info.uptimeSecs === "number" ? info.uptimeSecs : null; })
+        .catch(function () { return null; });
+    }
+
+    /* uptime shrinks only across a process boundary: uptimeSecs < baseline
+       is airtight proof the answering process is younger than the click. */
+    function watchRestartAndReload(baseline) {
+      setStatus("服务重启中，等待恢复…");
+      logLine("等待服务重新上线…");
+      var attempts = 0;
+      var timer = window.setInterval(function () {
+        attempts += 1;
+        if (attempts > 90) {
+          window.clearInterval(timer);
+          setStatus("等待超时（3 分钟）。服务可能未能自动拉起，请检查服务器。", true);
+          return;
+        }
+        fetch("/admin/service/version-info", { credentials: "same-origin" })
+          .then(function (r) { return r.json(); })
+          .then(function (info) {
+            var up = info.uptimeSecs;
+            var restarted = baseline !== null ? up < baseline : up < 15;
+            if (restarted) {
+              window.clearInterval(timer);
+              setStatus("服务已恢复，正在刷新页面…");
+              window.setTimeout(function () { window.location.reload(); }, 700);
+            }
+          })
+          .catch(function () { /* mid-restart refusal: keep waiting */ });
+      }, 2000);
+    }
+
+    function pollUpgradeJob(job, baseline) {
+      var failures = 0;
+      var timer = window.setInterval(function () {
+        fetch("/admin/service/upgrade-jobs/" + encodeURIComponent(job), { credentials: "same-origin" })
+          .then(function (r) {
+            if (!r.ok) throw new Error("status " + r.status);
+            return r.json();
+          })
+          .then(function (st) {
+            failures = 0;
+            if (typeof st.log === "string") {
+              logEl.textContent = st.log;
+              logEl.scrollTop = logEl.scrollHeight;
+            }
+            if (st.done) {
+              window.clearInterval(timer);
+              if (st.error) {
+                setStatus("升级失败：" + st.error, true);
+              } else if (st.restarting) {
+                setStatus("安装完成，服务重启中…");
+                watchRestartAndReload(baseline);
+              }
+            } else {
+              var names = { downloading: "下载中", verifying: "校验中", installing: "安装中", starting: "启动中" };
+              setStatus("升级" + (names[st.phase] || "进行中") + "…");
+            }
+          })
+          .catch(function () {
+            failures += 1;
+            if (failures >= 3) {
+              window.clearInterval(timer);
+              logLine("连接中断——升级重启大概率已开始");
+              watchRestartAndReload(baseline);
+            }
+          });
+      }, 1000);
+    }
+
+    document.addEventListener("submit", function (ev) {
+      var form = ev.target;
+      if (!(form instanceof HTMLFormElement)) return;
+      var action = form.getAttribute("data-service-action");
+      if (!action) return;
+      if (form.getAttribute("data-confirm") && form.dataset.confirmed !== "1") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      panel.hidden = false;
+      logEl.textContent = "";
+      lockButtons();
+      setStatus("正在执行…");
+
+      baselineUptime().then(function (baseline) {
+        fetch(form.action, { method: "POST", credentials: "same-origin" })
+          .then(function (r) {
+            if (!r.ok) return r.text().then(function (tx) { throw new Error(tx.slice(0, 300) || ("HTTP " + r.status)); });
+            return r.json();
+          })
+          .then(function (data) {
+            if (action === "upgrade" && data.job) {
+              logLine("升级任务已启动");
+              pollUpgradeJob(data.job, baseline);
+            } else {
+              logLine((action === "rollback" ? "回滚" : "重启") + "已调度");
+              watchRestartAndReload(baseline);
+            }
+          })
+          .catch(function (err) {
+            // A connection reset here can also mean the restart fired before
+            // the response made it back — that is still success, so keep
+            // watching instead of failing noisily.
+            if (action !== "upgrade") {
+              watchRestartAndReload(baseline);
+              return;
+            }
+            setStatus("操作失败：" + (err && err.message ? err.message : "请求失败"), true);
+          });
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     wireNav();
+    document.querySelectorAll("[data-summary]").forEach(button=>button.onclick=async()=>{
+      try { await navigator.clipboard.writeText(button.dataset.summary); button.textContent="已复制摘要"; }
+      catch { button.textContent="复制失败，请检查剪贴板权限"; }
+    });
+    document.querySelectorAll("[data-diagnostic]").forEach(function(form){
+      form.addEventListener("submit",async function(ev){
+        ev.preventDefault();
+        if(form.dataset.busy || !ev.submitter)return;
+        if(ev.submitter.value==="live" && !confirm("将发起真实路由测试，可能调用主备多个 Share 并产生费用。按 Router 限额计，不计入 CLI 预算。继续？"))return;
+        var body=new URLSearchParams(new FormData(form));
+        body.set("action",ev.submitter.value);
+        var out=form.querySelector("output");
+        form.dataset.busy="1";out.textContent="正在核对…";
+        try{
+          var r=await fetch(form.action,{method:"POST",body:body});
+          if(r.redirected){location.assign(r.url);return;}
+          out.textContent=r.ok?await r.text():"验证未完成，请确认授权与推理设置";
+        }catch(e){out.textContent="连接中断，结果未知，请先查看审计记录";}
+        finally{delete form.dataset.busy;}
+      });
+    });
+    document.querySelectorAll(".agent-tables table").forEach(function(table){
+      var labels=Array.from(table.querySelectorAll("thead th"),function(n){return n.textContent;});
+      table.querySelectorAll("tbody tr").forEach(function(row){
+        Array.from(row.cells).forEach(function(cell,i){cell.dataset.label=labels[i]||"";});
+      });
+    });
     wireConfirm();
+    wireServiceActions();
+
+  wireAgentModals();
+  wirePasswordModal();
     wireMatrixLive();
 
     /* toggle switches submit their enclosing form immediately */
@@ -203,6 +605,13 @@
     if (mask) mask.addEventListener("click", closeDrawer);
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") closeDrawer();
+      var drawer=document.querySelector("#drawer.open");
+      if(drawer && ev.key==="Tab"){
+        var items=drawer.querySelectorAll("button:not([disabled]),a[href],input:not([disabled])");
+        var first=items[0], last=items[items.length-1];
+        if(ev.shiftKey && document.activeElement===first){ev.preventDefault();last.focus();}
+        else if(!ev.shiftKey && document.activeElement===last){ev.preventDefault();first.focus();}
+      }
     });
 
     /* server-rendered toast, emitted once at paint time */
@@ -213,6 +622,20 @@
   });
 
   /* htmx hooks: open the drawer when a fragment lands in it; rewire close buttons */
+  document.addEventListener("htmx:beforeRequest",function(ev){
+    var el=ev.detail.elt;
+    if (ev.detail.target.id==="drawer" && el.hasAttribute("hx-get")) {
+      if (!el.closest("#drawer")) drawerTrigger=el;
+      drawerVersion++;
+      drawerPath=el.getAttribute("hx-get");
+    }
+  });
+  document.addEventListener("htmx:afterRequest",function(ev){
+    if(ev.detail.successful && ev.detail.elt.closest("#drawer") && ev.detail.elt.hasAttribute("hx-post")){
+      closeDrawer();
+      toast(ev.detail.xhr.responseText || "已提交","ok");
+    }
+  });
   document.addEventListener("htmx:afterSwap", function (ev) {
     var t = ev.target;
     if (t && t.id === "drawer") {
@@ -222,7 +645,8 @@
       });
     }
   });
-  document.addEventListener("htmx:responseError", function () {
-    toast("请求失败，请重试 / Request failed", "error");
+  document.addEventListener("htmx:responseError", function (ev) {
+    var doc=new DOMParser().parseFromString(ev.detail.xhr.responseText,"text/html");
+    toast(doc.querySelector(".alert,[data-error-message]")?.textContent || "请求失败，请检查配置和预算", "error");
   });
 })();

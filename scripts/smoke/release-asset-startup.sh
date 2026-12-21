@@ -59,7 +59,7 @@ fi
 
 # 4. The admin panel must render in open mode (proves migrations, templates
 #    and the whole web stack ran end to end).
-curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/admin" | grep -q "<html" \
+curl -fsSL --max-time 2 "http://127.0.0.1:${PORT}/admin" | grep -q "<html" \
   || { echo "/admin did not render HTML" >&2; exit 1; }
 
 # 5. Clean shutdown.

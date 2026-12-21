@@ -10,9 +10,7 @@
 //! - CLI terminal events determine the original verdict. An optional local
 //!   tap records transport evidence. Later Router confirmation can supplement
 //!   the administrator's read-only preview without rewriting that verdict.
-//! - Retries and daily invocation budgets belong to the scheduler/planner layer.
-//!   Every scenario execution is persisted with the exact number of attempts it
-//!   used (currently one for a started attempt, zero for one never started).
+//! - Reserve at enqueue, debit each started attempt, release unused reservations on exit.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -27,8 +25,8 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use crate::db::Db;
 use crate::matrix::{self, CellAvailability, ScenarioOutcome};
 use crate::models::{
-    Agent, CellStatus, Environment, Machine, Protocol, RunStatus, Scenario, Settings, StepStatus,
-    Target, Trigger,
+    Agent, CellStatus, Environment, Machine, RunStatus, Scenario, Settings, StepStatus, Target,
+    Trigger,
 };
 use crate::runner::executor::{
     ArtifactInput, CancellationReceiver, Executor, RunOutcome, ScenarioRun, ScenarioRunRequest,
@@ -153,6 +151,8 @@ pub struct CellRunRequest {
     pub scenarios: Vec<Scenario>,
     pub trigger: Trigger,
     pub recommended: bool,
+    reserved: i64,
+    expected_context: Option<String>,
 }
 
 impl CellRunRequest {
@@ -169,9 +169,15 @@ impl CellRunRequest {
             scenarios,
             trigger: Trigger::Manual,
             recommended: false,
+            reserved: 0,
+            expected_context: None,
         }
     }
 
+    pub(crate) fn with_context(mut self, context: String) -> Self {
+        self.expected_context = Some(context);
+        self
+    }
     pub fn with_trigger(mut self, trigger: Trigger) -> Self {
         self.trigger = trigger;
         self
@@ -233,6 +239,7 @@ pub enum CellCancelOutcome {
     NotFound,
 }
 
+type ActiveGuards = (CellGuard, CellTokenGuard);
 struct CellTokenGuard {
     key: CellKey,
     tokens: Arc<StdMutex<HashMap<CellKey, CancellationToken>>>,
@@ -257,7 +264,7 @@ struct CellKey {
 
 struct CellGuard {
     key: CellKey,
-    active: Arc<StdMutex<HashSet<CellKey>>>,
+    active: Arc<StdMutex<HashMap<CellKey, i64>>>,
 }
 
 impl Drop for CellGuard {
@@ -268,18 +275,22 @@ impl Drop for CellGuard {
     }
 }
 
+type ShareGates = Arc<StdMutex<HashMap<(i64, String), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
 /// Async orchestrator shared by manual runs, the in-memory queue worker and
 /// future scheduler code.
 #[derive(Clone)]
 pub struct Orchestrator {
+    pub(crate) maintenance: Arc<std::sync::atomic::AtomicBool>,
     db: Arc<Db>,
     data_dir: PathBuf,
     executor: Executor,
     config: OrchestratorConfig,
     concurrency: Arc<Semaphore>,
-    active_cells: Arc<StdMutex<HashSet<CellKey>>>,
+    active_cells: Arc<StdMutex<HashMap<CellKey, i64>>>,
     active_tokens: Arc<StdMutex<HashMap<CellKey, CancellationToken>>>,
     queue: Arc<StdMutex<VecDeque<CellRunRequest>>>,
+    share_gates: ShareGates,
     tap: Option<crate::runner::tap::Tap>,
 }
 
@@ -300,9 +311,11 @@ impl Orchestrator {
             data_dir,
             concurrency: Arc::new(Semaphore::new(config.max_concurrent)),
             config,
-            active_cells: Arc::new(StdMutex::new(HashSet::new())),
+            active_cells: Default::default(),
+            maintenance: Default::default(),
             active_tokens: Arc::new(StdMutex::new(HashMap::new())),
             queue: Arc::new(StdMutex::new(VecDeque::new())),
+            share_gates: Arc::default(),
             tap: None,
         }
     }
@@ -343,7 +356,7 @@ impl Orchestrator {
     ) -> Result<RunReport> {
         let job = CellRunRequest::new(environment_id, agent_id, provider_id, scenarios)
             .with_trigger(self.config.trigger);
-        self.run_cell_impl(job, cancellation).await
+        self.run_cell_impl(job, cancellation, None).await
     }
 
     /// Add a cell to the in-memory FIFO queue. This is intentionally only a
@@ -363,6 +376,13 @@ impl Orchestrator {
 
     /// Add a fully-described job to the queue.
     pub fn enqueue_job(&self, job: CellRunRequest) -> Result<()> {
+        use crate::scheduler::Clock;
+        self.enqueue_for_day(
+            job,
+            crate::scheduler::SystemClock.local_day_start_millis(util::now_millis()),
+        )
+    }
+    pub(crate) fn enqueue_for_day(&self, mut job: CellRunRequest, day: i64) -> Result<()> {
         ensure!(
             !job.scenarios.is_empty(),
             "cannot enqueue a cell with no scenarios"
@@ -374,6 +394,52 @@ impl Orchestrator {
         let environment_id = job.environment_id;
         let agent_id = job.agent_id;
         let provider_id = job.provider_id;
+        ensure!(
+            !self.maintenance.load(std::sync::atomic::Ordering::SeqCst),
+            "服务维护中"
+        );
+        ensure!(queue.len() < 256, "队列已满");
+        ensure!(
+            !queue
+                .iter()
+                .any(|j| (j.environment_id, j.agent_id, j.provider_id)
+                    == (environment_id, agent_id, provider_id))
+                && !self.cell_is_running(environment_id, agent_id, provider_id),
+            "此组合正在运行或已排队"
+        );
+        let context = self.db.with(|c| {
+            use crate::scheduler::estimate_cell_invocations;
+            let settings = store::load_settings(c)?;
+            let used: i64 = c.query_row(
+                "SELECT coalesce(sum(units),0) FROM invocation_debits WHERE at>=?1",
+                [day],
+                |r| r.get(0),
+            )?;
+            check_share(c, environment_id, provider_id, util::now_millis())?;
+            job.reserved = estimate_cell_invocations(&job.scenarios, settings.retry_on_error);
+            let active = self
+                .active_cells
+                .lock()
+                .map_err(|_| anyhow!("active cells"))?
+                .values()
+                .sum::<i64>();
+            let reserved = queue
+                .iter()
+                .chain(std::iter::once(&job))
+                .map(|j| estimate_cell_invocations(&j.scenarios, settings.retry_on_error))
+                .sum::<i64>();
+            ensure!(
+                used.saturating_add(active).saturating_add(reserved)
+                    <= settings.daily_invocation_budget,
+                "今日预算不足，含排队任务及重试预留"
+            );
+            store::execution_context(c, environment_id, agent_id, provider_id)
+        })?;
+        ensure!(!context.is_empty(), "目标不存在");
+        if let Some(expected) = &job.expected_context {
+            ensure!(expected == &context, "测试目标已改变");
+        }
+        job.expected_context = Some(context);
         queue.push_back(job);
         drop(queue);
         self.emit_cell_event("run_queued", environment_id, agent_id, provider_id, None);
@@ -431,6 +497,11 @@ impl Orchestrator {
         Ok(CellCancelOutcome::NotFound)
     }
 
+    pub fn busy(&self) -> bool {
+        self.queue_len().unwrap_or(1) != 0
+            || self.active_cells.lock().map_or(true, |a| !a.is_empty())
+    }
+
     pub fn cell_is_active_or_queued(
         &self,
         environment_id: i64,
@@ -445,7 +516,7 @@ impl Orchestrator {
         let active = self
             .active_cells
             .lock()
-            .map(|cells| cells.contains(&key))
+            .map(|cells| cells.contains_key(&key))
             .unwrap_or(false);
         active
             || self
@@ -470,7 +541,7 @@ impl Orchestrator {
         };
         self.active_cells
             .lock()
-            .map(|cells| cells.contains(&key))
+            .map(|cells| cells.contains_key(&key))
             .unwrap_or(false)
     }
 
@@ -501,16 +572,12 @@ impl Orchestrator {
         &self,
         cancellation: CancellationToken,
     ) -> Result<Option<RunReport>> {
-        let Some(job) = self.pop_queue()? else {
+        let Some((job, guards)) = self.pop_queue(&cancellation)? else {
             return Ok(None);
         };
-        let result = self.run_cell_impl(job.clone(), cancellation).await;
-        if let Err(error) = &result {
-            if error.downcast_ref::<CellAlreadyRunning>().is_some() {
-                self.enqueue_job(job)?;
-            }
-        }
-        result.map(Some)
+        self.run_cell_impl(job, cancellation, Some(guards))
+            .await
+            .map(Some)
     }
 
     /// Worker loop shared by manual trigger plumbing and the future scheduler.
@@ -522,7 +589,8 @@ impl Orchestrator {
             if cancellation.is_cancelled() {
                 return Ok(());
             }
-            let Some(job) = self.pop_queue()? else {
+            let cell_token = CancellationToken::new();
+            let Some((job, guards)) = self.pop_queue(&cell_token)? else {
                 if sleep_or_cancel(&cancellation, Duration::from_millis(100)).await {
                     return Ok(());
                 }
@@ -531,7 +599,6 @@ impl Orchestrator {
             // Every queued cell gets its own token so the matrix stop button can
             // cancel one cell without stopping the worker. Link it to the worker
             // token so process shutdown still cascades into the executor.
-            let cell_token = CancellationToken::new();
             let link = {
                 let parent = cancellation.clone();
                 let child = cell_token.clone();
@@ -540,16 +607,30 @@ impl Orchestrator {
                     child.cancel();
                 })
             };
-            let result = self.run_cell_impl(job.clone(), cell_token).await;
+            let result = self
+                .run_cell_impl(job.clone(), cell_token, Some(guards))
+                .await;
             link.abort();
             if let Err(error) = &result {
                 if error.downcast_ref::<CellAlreadyRunning>().is_some() {
-                    self.enqueue_job(job)?;
+                    tracing::debug!("duplicate queued request superseded by active run");
                     if sleep_or_cancel(&cancellation, Duration::from_millis(75)).await {
                         return Ok(());
                     }
                 } else {
                     tracing::warn!(error = %error, "queued cell run failed");
+                    let detail = format!(
+                        "{} / {} / {} · {}",
+                        job.environment_id, job.agent_id, job.provider_id, error
+                    );
+                    let _=self.db_call(move|c|{c.execute("INSERT INTO audit_log(at,actor_ip,action,detail) VALUES(?1,'','run_rejected',?2)",params![util::now_millis(),detail])?;Ok(())}).await;
+                    self.emit_cell_event(
+                        "run_rejected",
+                        job.environment_id,
+                        job.agent_id,
+                        job.provider_id,
+                        None,
+                    );
                 }
             }
         }
@@ -561,15 +642,65 @@ impl Orchestrator {
         cancellation: CancellationToken,
     ) -> tokio::task::JoinHandle<Result<()>> {
         let orchestrator = Arc::clone(self);
-        tokio::spawn(async move { orchestrator.run_worker(cancellation).await })
+        tokio::spawn(async move {
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..orchestrator.config.max_concurrent {
+                let runner = orchestrator.clone();
+                let stop = cancellation.clone();
+                workers.spawn(async move { runner.run_worker(stop).await });
+            }
+            while let Some(result) = workers.join_next().await {
+                result??;
+            }
+            Ok(())
+        })
     }
 
-    fn pop_queue(&self) -> Result<Option<CellRunRequest>> {
+    fn pop_queue(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<Option<(CellRunRequest, ActiveGuards)>> {
         let mut queue = self
             .queue
             .lock()
             .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
-        Ok(queue.pop_front())
+        let Some(job) = queue.front() else {
+            return Ok(None);
+        };
+        let key = CellKey {
+            environment_id: job.environment_id,
+            agent_id: job.agent_id,
+            provider_id: job.provider_id,
+        };
+        if self.cell_is_running(key.environment_id, key.agent_id, key.provider_id) {
+            return Ok(None);
+        }
+        let guards = self.claim(key, token, job.reserved)?;
+        Ok(queue.pop_front().map(|job| (job, guards)))
+    }
+
+    fn claim(
+        &self,
+        key: CellKey,
+        token: &CancellationToken,
+        reserved: i64,
+    ) -> Result<ActiveGuards> {
+        let cell = self.try_enter_cell(key)?;
+        self.active_cells
+            .lock()
+            .map_err(|_| anyhow!("active cells"))?
+            .insert(key, reserved);
+        self.active_tokens
+            .lock()
+            .map_err(|_| anyhow!("token lock"))?
+            .insert(key, token.clone());
+        Ok((
+            cell,
+            CellTokenGuard {
+                key,
+                tokens: self.active_tokens.clone(),
+            },
+        ))
     }
 
     fn try_enter_cell(&self, key: CellKey) -> Result<CellGuard> {
@@ -578,13 +709,14 @@ impl Orchestrator {
             .lock()
             .map_err(|_| anyhow!("active-cell lock poisoned"))?;
         ensure!(
-            active.insert(key),
+            !active.contains_key(&key),
             CellAlreadyRunning {
                 environment_id: key.environment_id,
                 agent_id: key.agent_id,
                 provider_id: key.provider_id,
             }
         );
+        active.insert(key, 0);
         drop(active);
         Ok(CellGuard {
             key,
@@ -607,6 +739,7 @@ impl Orchestrator {
         &self,
         job: CellRunRequest,
         cancellation: CancellationToken,
+        guards: Option<ActiveGuards>,
     ) -> Result<RunReport> {
         let CellRunRequest {
             environment_id,
@@ -615,6 +748,8 @@ impl Orchestrator {
             scenarios,
             trigger,
             recommended,
+            expected_context,
+            reserved,
         } = job;
         let scenarios = dedupe_scenarios(scenarios);
         ensure!(!scenarios.is_empty(), "cannot run a cell with no scenarios");
@@ -624,14 +759,14 @@ impl Orchestrator {
             agent_id,
             provider_id,
         };
-        let _cell_guard = self.try_enter_cell(key)?;
-        if let Ok(mut tokens) = self.active_tokens.lock() {
-            tokens.insert(key, cancellation.clone());
-        }
-        let _token_guard = CellTokenGuard {
-            key,
-            tokens: Arc::clone(&self.active_tokens),
+        let (_cell_guard, _token_guard) = match guards {
+            Some(guards) => guards,
+            None => self.claim(key, &cancellation, reserved)?,
         };
+        ensure!(
+            !self.maintenance.load(std::sync::atomic::Ordering::SeqCst),
+            "服务维护中"
+        );
         let _permit: OwnedSemaphorePermit = self
             .concurrency
             .clone()
@@ -642,14 +777,71 @@ impl Orchestrator {
         let assembly = self
             .load_cell_assembly(environment_id, agent_id, provider_id)
             .await?;
-        validate_assembly(&assembly, self.config.respect_paused)?;
+        validate_assembly(
+            &assembly,
+            self.config.respect_paused || trigger != Trigger::Manual,
+        )?;
+        if let Some(expected) = expected_context {
+            ensure!(expected == assembly.context, "任务排队期间目标已变更");
+        }
+        ensure!(assembly.environment.allow_inference, "推理已禁用");
+        ensure!(
+            crate::scheduler::free_disk_mb(&self.data_dir)
+                .is_none_or(|mb| mb >= assembly.settings.min_free_disk_mb.max(0) as u64),
+            "磁盘空间不足"
+        );
+        if trigger != Trigger::Manual {
+            ensure!(assembly.auto_allowed, "自动调度已关闭");
+        }
+        ensure!(!cancellation.is_cancelled(), "任务已取消");
 
+        // A routing resource must not be tested concurrently by two CLIs.
+        let share = assembly
+            .target
+            .as_ref()
+            .map(|t| {
+                if t.share_id.is_empty() {
+                    t.base_url.clone()
+                } else {
+                    t.share_id.clone()
+                }
+            })
+            .unwrap_or_default();
+        let gate = {
+            let mut gates = self
+                .share_gates
+                .lock()
+                .map_err(|_| anyhow!("share gates lock"))?;
+            gates.retain(|_, weak| weak.strong_count() > 0);
+            let entry = gates.entry((environment_id, share)).or_default();
+            let gate = entry
+                .upgrade()
+                .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+            *entry = Arc::downgrade(&gate);
+            gate
+        };
+        let _share_guard = tokio::select! {
+            guard=gate.lock()=>guard,
+            _=cancellation.cancelled()=>bail!("任务已取消"),
+        };
+        let current = self
+            .load_cell_assembly(environment_id, agent_id, provider_id)
+            .await?;
+        ensure!(
+            assembly.context == current.context && current.environment.allow_inference,
+            "目标或授权已变更"
+        );
+        validate_assembly(&current, trigger != Trigger::Manual)?;
+        if trigger != Trigger::Manual {
+            ensure!(current.auto_allowed, "已退出自动调度");
+        }
+        self.db_call(move |c| check_share(c, environment_id, provider_id, util::now_millis()))
+            .await?;
         let mut detected_version = None;
         let mut version_error = None;
         match detect_agent_version(&assembly.agent, assembly.machine.as_ref()).await {
             Ok(detected) => {
-                self.persist_detected_version(assembly.agent.id, &detected)
-                    .await?;
+                self.persist_detected_version(&assembly, &detected).await?;
                 detected_version = Some(detected);
             }
             Err(error) => {
@@ -761,7 +953,12 @@ impl Orchestrator {
             let settings = store::load_settings(conn)?;
             let machine = store::machine_for_agent(conn, agent_id)?;
             let availability = matrix::cell_availability(&environment, &agent, target.as_ref());
+            let auto_allowed = matrix::is_native_pair(&agent, &provider)
+                && store::cell_auto_states(conn, environment_id)?.get(&(agent_id, provider_id))
+                    != Some(&false);
             Ok(CellAssembly {
+                auto_allowed,
+                context: store::execution_context(conn, environment_id, agent_id, provider_id)?,
                 environment,
                 agent,
                 machine,
@@ -777,14 +974,18 @@ impl Orchestrator {
 
     async fn persist_detected_version(
         &self,
-        agent_id: i64,
+        assembly: &CellAssembly,
         detected: &DetectedVersion,
     ) -> Result<()> {
+        let agent_id = assembly.agent.id;
+        let env = assembly.environment.id;
+        let provider = assembly.target.as_ref().context("未配置目标")?.provider_id;
+        let expected = assembly.context.clone();
         let detected = detected.clone();
         let now = util::now_millis();
         self.db_call(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let (current_version, current_sha): (String, String) = tx.query_row(
+            ensure!(store::execution_context(&tx,env,agent_id,provider)?==expected,"执行配置已变化");let (current_version, current_sha): (String, String) = tx.query_row(
                 "SELECT last_version, last_binary_sha256 FROM agents WHERE id = ?1",
                 [agent_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -828,6 +1029,7 @@ impl Orchestrator {
         } else {
             format!("cell:{agent_id}:{provider_id}")
         };
+        let expected = assembly.context.clone();
         let scenario_csv = Scenario::list_to_csv(scenarios);
         let trigger = trigger.as_str().to_string();
         let snapshot = snapshot.clone();
@@ -839,6 +1041,7 @@ impl Orchestrator {
 
         self.db_call(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            ensure!(store::execution_context(&tx,environment_id,agent_id,provider_id)?==expected,"测试配置已变更");
             tx.execute(
                 "INSERT INTO runs (
                    environment_id, scope, scenarios, trigger, status, total, completed,
@@ -962,7 +1165,7 @@ impl Orchestrator {
     ) -> Vec<ScenarioEvidence> {
         let mut out = Vec::with_capacity(scenarios.len());
         let mut secrets = collect_configured_secrets(assembly);
-        let mut templates = command_templates_from_agent(&assembly.agent);
+        let mut templates = command_templates_from_agent(&assembly.agent, assembly.zen);
         if snapshot.recommended {
             if let Err(error) = self.configure_zen(assembly, snapshot, &mut templates).await {
                 let detail = redact_text(&error.to_string(), &secrets);
@@ -993,54 +1196,80 @@ impl Orchestrator {
             crate::runner::executor::DEFAULT_TIMEOUT
         };
 
-        let mut zen_limited = false;
+        let mut limited = false;
         for &scenario in scenarios {
             if cancellation.is_cancelled() {
                 out.push(ScenarioEvidence::cancelled_before_start(scenario));
                 continue;
             }
-            if zen_limited {
+            if limited {
                 out.push(ScenarioEvidence::not_started(
                     scenario,
                     StepStatus::Skipped,
-                    "skipped:zen_rate_limit",
-                    "前一场景已触发 Zen 限流，本轮不再发送生成请求。".into(),
+                    if assembly.zen {
+                        "skipped:zen_rate_limit"
+                    } else {
+                        "skipped:rate_limit"
+                    },
+                    "前一场景已触发限流，本轮不再发送生成请求。".into(),
                     String::new(),
                 ));
                 continue;
             }
 
-            match self
-                .execute_one_scenario(
-                    assembly,
-                    snapshot,
-                    &base_context,
-                    &templates,
-                    &binary_path,
-                    timeout,
-                    run_id,
-                    cell_result_id,
-                    scenario,
-                    cancellation,
-                    &mut secrets,
-                )
-                .await
-            {
-                Ok(result) => {
-                    zen_limited = assembly.zen && result.reason_code == "rate_limited";
-                    out.push(result);
-                }
-                Err(error) => {
-                    let text = error.to_string();
-                    if execution_error.is_none() {
-                        *execution_error = Some(redact_text(&text, &secrets));
-                    }
-                    out.push(ScenarioEvidence::error_before_start(
+            let mut previous_processes = 0;
+            for attempt in 0..=assembly.settings.retry_on_error.clamp(0, 5) {
+                match self
+                    .execute_one_scenario(
+                        assembly,
+                        snapshot,
+                        &base_context,
+                        &templates,
+                        &binary_path,
+                        timeout,
+                        run_id,
+                        cell_result_id,
                         scenario,
-                        "interrupted",
-                        format!("orchestrator error: {text}"),
-                    ));
+                        cancellation,
+                        &mut secrets,
+                    )
+                    .await
+                {
+                    Ok(mut result) => {
+                        result.attempts += attempt;
+                        result.process_count += previous_processes;
+                        if !assembly.zen
+                            && result.reason_code == "upstream_unavailable"
+                            && attempt < assembly.settings.retry_on_error.clamp(0, 5)
+                        {
+                            previous_processes = result.process_count;
+                            if !sleep_or_cancel(
+                                cancellation,
+                                Duration::from_secs(
+                                    assembly.settings.retry_backoff_secs.clamp(1, 86400) as u64,
+                                ),
+                            )
+                            .await
+                            {
+                                continue;
+                            }
+                        }
+                        limited = result.reason_code == "rate_limited";
+                        out.push(result);
+                    }
+                    Err(error) => {
+                        let text = error.to_string();
+                        if execution_error.is_none() {
+                            *execution_error = Some(redact_text(&text, &secrets));
+                        }
+                        out.push(ScenarioEvidence::error_before_start(
+                            scenario,
+                            "interrupted",
+                            format!("orchestrator error: {text}"),
+                        ));
+                    }
                 }
+                break;
             }
         }
         out
@@ -1061,6 +1290,9 @@ impl Orchestrator {
         cancellation: &CancellationToken,
         secrets: &mut Vec<String>,
     ) -> Result<ScenarioEvidence> {
+        let attempt_id = uuid::Uuid::new_v4();
+        let limited_until = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let tap_turn = Arc::new(std::sync::atomic::AtomicI64::new(1));
         let spec = ScenarioSpec::new(scenario);
         let mut scenario_templates = templates.clone();
         if scenario == Scenario::Tool {
@@ -1071,9 +1303,12 @@ impl Orchestrator {
         // Executor::run_scenario will apply. Besides validating the template,
         // this lets us collect sensitive rendered environment values without
         // changing the executor interface.
-        let sandbox = self
-            .executor
-            .scenario_sandbox_paths_for(run_id, scenario, assembly.machine.as_ref());
+        let sandbox = self.executor.scenario_sandbox_paths_for(
+            run_id,
+            scenario,
+            attempt_id,
+            assembly.machine.as_ref(),
+        );
         let mut pre_context = base_context.clone();
         pre_context.prompt = spec.first_prompt.clone();
         pre_context.home = sandbox.home.to_string_lossy().into_owned();
@@ -1096,17 +1331,34 @@ impl Orchestrator {
         // strict foreign key). finalize_cell updates this row in place.
         let expected_for_insert = spec.expected.clone();
         let scenario_name = scenario.as_str().to_string();
-        let scenario_result_id = self
-            .db_call(move |conn| {
-                conn.execute(
-                    "INSERT INTO scenario_results (cell_result_id, scenario, status, expected, created_at)
-                     VALUES (?1, ?2, 'running', ?3, ?4)",
-                    params![cell_result_id, scenario_name, expected_for_insert, util::now_millis()],
-                )?;
-                Ok(conn.last_insert_rowid())
-            })
-            .await
-            .context("pre-insert scenario_results row")?;
+        let reservations = self.active_cells.clone();
+        let key = CellKey {
+            environment_id: assembly.environment.id,
+            agent_id: assembly.agent.id,
+            provider_id: snapshot.provider_id,
+        };
+        let scenario_result_id = self.db_call(move |conn| {
+            use crate::scheduler::Clock;
+            let tx=conn.unchecked_transaction()?;
+            let now=util::now_millis();
+            check_share(&tx,key.environment_id,key.provider_id,now)?;
+            let day=crate::scheduler::SystemClock.local_day_start_millis(now);
+            let used:i64=tx.query_row("SELECT coalesce(sum(units),0) FROM invocation_debits WHERE at>=?1",[day],|r|r.get(0))?;
+            let budget=store::load_settings(&tx)?.daily_invocation_budget;
+            ensure!(used+if scenario==Scenario::MultiTurn {2}else{1}<=budget,"今日调用预算不足");
+            ensure!(tx.prepare("SELECT 1 FROM current_results c JOIN environments e ON e.id=c.environment_id JOIN agents a ON a.id=c.agent_id JOIN providers p ON p.id=c.provider_id WHERE c.id=?1 AND e.allow_inference AND a.enabled AND p.enabled")?.exists([cell_result_id])?,"配置已变更，停止后续探测");
+            let id=if tx.execute("UPDATE scenario_results SET attempts=attempts+1,expected=?3 WHERE cell_result_id=?1 AND scenario=?2 AND status='running'",params![cell_result_id,scenario_name,expected_for_insert])?>0 {
+                tx.query_row("SELECT id FROM scenario_results WHERE cell_result_id=?1 AND scenario=?2 AND status='running'",params![cell_result_id,scenario_name],|r|r.get::<_,i64>(0))?
+            } else {
+                tx.execute("INSERT INTO scenario_results(cell_result_id,scenario,status,expected,created_at) VALUES(?1,?2,'running',?3,?4)",params![cell_result_id,scenario_name,expected_for_insert,now])?;
+                tx.last_insert_rowid()
+            };
+            tx.commit()?;
+            if let Some(left)=reservations.lock().map_err(|_|anyhow!("reservations"))?.get_mut(&key) {
+                *left=(*left-if scenario==Scenario::MultiTurn{2}else{1}).max(0);
+            }
+            Ok(id)
+        }).await?;
 
         let mut context = base_context.clone();
         context.prompt = spec.first_prompt.clone();
@@ -1118,7 +1370,8 @@ impl Orchestrator {
                         base_url: base_context.base_url.clone(),
                         protocol: snapshot.protocol.clone(),
                         scenario_result_id,
-                        turn: 1,
+                        limited_until: limited_until.clone(),
+                        turn: tap_turn.clone(),
                         secrets: secrets.clone(),
                     })
                     .await;
@@ -1128,6 +1381,9 @@ impl Orchestrator {
             }
         }
         let request = ScenarioRunRequest {
+            attempt_id,
+            limited_until: limited_until.clone(),
+            tap_turn,
             run_id,
             scenario,
             binary_path: binary_path.to_path_buf(),
@@ -1148,7 +1404,7 @@ impl Orchestrator {
         let mut artifact_paths = std::collections::HashMap::new();
         for outcome in scenario_outcomes(&run) {
             let artifact_key = format!(
-                "{}-{}-turn{}",
+                "{}-{}-{attempt_id}-turn{}",
                 cell_result_id,
                 scenario.as_str(),
                 outcome.turn
@@ -1172,7 +1428,33 @@ impl Orchestrator {
             );
         }
 
-        let judgement = judge_scenario_run(scenario, &run, &spec.expected);
+        let mut judgement = judge_scenario_run(scenario, &run, &spec.expected);
+        let mut until = limited_until.load(std::sync::atomic::Ordering::SeqCst);
+        if until > 0 && judgement.reason_code != "rate_limited" {
+            judgement = Judgement::new(StepStatus::Error, "rate_limited", "Tap HTTP 429");
+        }
+        if judgement.reason_code == "rate_limited" {
+            for outcome in scenario_outcomes(&run) {
+                for text in [outcome.stderr_text(), outcome.stdout_text()] {
+                    for line in text.lines() {
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.trim().eq_ignore_ascii_case("retry-after") {
+                                until = until
+                                    .max(super::tap::retry_deadline(value).unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            if until > util::now_millis() {
+                let share = snapshot.share_id.clone();
+                let env = assembly.environment.id;
+                self.db_call(move|conn|{
+                    conn.execute("INSERT INTO share_cooldowns(environment_id,share_id,until_ms) VALUES(?1,?2,?3) ON CONFLICT(environment_id,share_id) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)",params![env,share,until])?;
+                    Ok(())
+                }).await?;
+            }
+        }
         let outcome_status = judgement.status;
         let evidence = ScenarioEvidence::from_execution(
             scenario,
@@ -1191,11 +1473,12 @@ impl Orchestrator {
         // otherwise valid validation outcome.
         if !should_keep_sandbox(&assembly.settings.keep_sandboxes, outcome_status) {
             if let Some(machine) = &assembly.machine {
-                let script = format!(
-                    "rm -rf -- {}\n",
-                    crate::runner::ssh::shell_quote(&run.turn1.sandbox.root.to_string_lossy())
-                );
-                if let Err(error) = crate::runner::ssh::run_ssh_script(machine, &script).await {
+                if let Err(error) = crate::runner::ssh::remove_remote_dir(
+                    machine,
+                    &run.turn1.sandbox.root.to_string_lossy(),
+                )
+                .await
+                {
                     tracing::warn!(
                         path = %run.turn1.sandbox.root.display(),
                         machine = %machine.ip,
@@ -1290,7 +1573,7 @@ impl Orchestrator {
             for item in &evidence {
                 let updated = tx.execute(
                     "UPDATE scenario_results SET
-                       status = ?3, reason_code = ?4, detail = ?5, attempts = ?6,
+                       status = ?3, reason_code = ?4, detail = ?5, attempts = max(attempts,?6),
                        exit_code = ?7, duration_ms = ?8, command = ?9, expected = ?10,
                        assistant_text = ?11, tool_calls = ?12, stdout_excerpt = ?13,
                        stderr_excerpt = ?14, artifact_path = ?15, process_count = ?16,
@@ -1416,6 +1699,8 @@ async fn sleep_or_cancel(cancellation: &CancellationToken, duration: Duration) -
 }
 
 struct CellAssembly {
+    context: String,
+    auto_allowed: bool,
     environment: Environment,
     agent: Agent,
     machine: Option<Machine>,
@@ -1426,12 +1711,22 @@ struct CellAssembly {
     availability: CellAvailability,
 }
 
+fn check_share(c: &rusqlite::Connection, env: i64, provider: i64, now: i64) -> Result<()> {
+    ensure!(!c.prepare_cached("SELECT 1 FROM targets t JOIN share_cooldowns s ON s.environment_id=t.environment_id AND s.share_id=t.share_id WHERE t.environment_id=?1 AND t.provider_id=?2 AND s.until_ms>?3")?.exists(params![env,provider,now])?,"上游限流，请等待 Retry-After 结束");
+    // Manually configured legacy targets may have no corresponding directory row.
+    let mut stmt=c.prepare_cached("SELECT s.present AND s.can_invoke AND (s.share_status='' OR s.share_status='active'),s.expires_at FROM targets t JOIN providers p ON p.id=t.provider_id JOIN share_cards s ON s.environment_id=t.environment_id AND s.share_id=t.share_id AND s.provider_type=p.provider_type WHERE t.environment_id=?1 AND t.provider_id=?2")?;
+    let mut rows = stmt.query(params![env, provider])?;
+    if let Some(row) = rows.next()? {
+        ensure!(
+            row.get::<_, bool>(0)?
+                && !crate::router_import::expired(&row.get::<_, String>(1)?, now),
+            "Share 已过期或权限已撤回，请同步目录"
+        );
+    }
+    Ok(())
+}
+
 fn validate_assembly(assembly: &CellAssembly, respect_paused: bool) -> Result<()> {
-    ensure!(
-        assembly.environment.allow_inference,
-        "environment {} is read-only (allow_inference=0)",
-        assembly.environment.id
-    );
     ensure!(
         !(respect_paused && assembly.settings.paused),
         "validator is paused"
@@ -1498,16 +1793,26 @@ struct InitialRows {
     cell_result_id: i64,
 }
 
-fn command_templates_from_agent(agent: &Agent) -> CommandTemplates {
-    CommandTemplates {
+pub(super) fn command_templates_from_agent(agent: &Agent, zen: bool) -> CommandTemplates {
+    let mut templates = CommandTemplates {
         args: agent.args_template.clone(),
         continue_args: agent.continue_template.clone(),
         env: agent.env_template.clone(),
         files: agent.files_template.clone(),
+    };
+    // A diagnostic must finish on the first refusal. Codex otherwise waits
+    // out a long Retry-After without emitting a terminal request ID. Only the
+    // built-in preset has a known final TOML section for both turns.
+    if zen && crate::seed::zen_preset_app(agent) == Some("codex") {
+        templates.files.push_str("stream_max_retries = 0\n");
     }
+    templates
 }
 
-async fn detect_agent_version(agent: &Agent, machine: Option<&Machine>) -> Result<DetectedVersion> {
+pub(crate) async fn detect_agent_version(
+    agent: &Agent,
+    machine: Option<&Machine>,
+) -> Result<DetectedVersion> {
     let args = render_args(&agent.version_args, &TemplateContext::default())
         .context("parse agent version_args")?;
     let args = if args.is_empty() {
@@ -1747,7 +2052,7 @@ fn judge_scenario_run(scenario: Scenario, run: &ScenarioRun, expected: &str) -> 
     judge_outcome(scenario, outcome, expected)
 }
 
-fn decisive_outcome<'a>(scenario: Scenario, run: &'a ScenarioRun) -> &'a RunOutcome {
+fn decisive_outcome(scenario: Scenario, run: &ScenarioRun) -> &RunOutcome {
     if scenario == Scenario::MultiTurn {
         if let Some(turn2) = &run.turn2 {
             return turn2;
@@ -1975,7 +2280,7 @@ fn classify_http_evidence(stdout: &str, stderr: &str) -> Option<(String, String)
     if let Some(code) = statuses
         .iter()
         .copied()
-        .find(|code| matches!(*code, 502 | 503 | 504) || (520..530).contains(code))
+        .find(|code| matches!(*code, 502..=504) || (520..530).contains(code))
     {
         return Some(("upstream_unavailable".to_string(), evidence(code)));
     }
@@ -2288,6 +2593,7 @@ fn sum_usage(evidence: &[ScenarioEvidence]) -> (Option<i64>, Option<i64>) {
 mod tests {
     use super::*;
     use crate::db::Db;
+    use crate::models::Protocol;
     use crate::seed;
     use rusqlite::params;
     use std::fs;
@@ -2546,8 +2852,13 @@ exit 0
             .data_dir
             .join("sandboxes")
             .join(report.run_id.to_string())
-            .join("basic")
-            .exists());
+            .read_dir()
+            .unwrap()
+            .any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("basic-")));
 
         #[derive(Debug)]
         struct Row {
@@ -2821,8 +3132,13 @@ exit 0
             .data_dir
             .join("sandboxes")
             .join(report.run_id.to_string())
-            .join("basic")
-            .exists());
+            .read_dir()
+            .unwrap()
+            .any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("basic-")));
     }
 
     #[cfg(unix)]
@@ -2988,6 +3304,34 @@ exit 0
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn queued_target_change_and_duplicate_are_rejected() {
+        let fixture = Fixture::new("pass");
+        let runner = fixture.orchestrator();
+        let job = CellRunRequest::new(
+            fixture.environment_id,
+            fixture.agent_id,
+            fixture.provider_id,
+            vec![Scenario::Basic],
+        );
+        runner.enqueue_job(job.clone()).unwrap();
+        assert!(runner.enqueue_job(job).is_err());
+        fixture
+            .db
+            .with(|c| {
+                c.execute("UPDATE targets SET share_id='replacement'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(runner
+            .run_next()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("变更"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn queue_run_next_executes_one_job() {
         let fixture = Fixture::new("pass");
         let orchestrator = fixture.orchestrator();
@@ -3051,8 +3395,7 @@ exit 0
                 vec![Scenario::Basic],
             )
             .unwrap();
-        let payload: serde_json::Value =
-            serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(payload["type"], "run_queued");
         assert_eq!(payload["environment_id"], fixture.environment_id);
         assert_eq!(payload["agent_id"], fixture.agent_id);

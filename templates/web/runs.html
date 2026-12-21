@@ -1,12 +1,14 @@
 {% extends "web/layout.html" %}
-{% block title %}运行与审计{% endblock %}
+{% block title %}记录{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1 class="page-title">运行与审计</h1>
-  <span class="page-sub">Runs &amp; Audit · 执行历史和管理操作流水</span>
+  <h1 class="page-title">记录</h1>
+  <span class="page-sub">Records · 执行历史和管理操作流水</span>
 </div>
 
 <div class="section-label">运行记录 <span class="count">{{ runs.len() }}</span></div>
+<form class="matrix-tools" method="get"><input type="search" class="input" name="q" value="{{ search }}" aria-label="筛选记录" placeholder="Agent、目标、日期、触发方式、原因或对账状态"><button class="btn">筛选</button><a href="/admin/runs">清除</a></form>
+<nav class="toolbar">{% if page > 1 %}<a href="?q={{ encoded }}&page={{ page - 1 }}">上一页</a>{% endif %} 第 {{ page }} 页 {% if more %}<a href="?q={{ encoded }}&page={{ page + 1 }}">下一页</a>{% endif %}</nav>
 {% if runs.is_empty() %}
 <div class="empty">
   还没有运行记录

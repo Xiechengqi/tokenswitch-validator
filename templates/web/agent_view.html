@@ -1,0 +1,31 @@
+<div class="aview">
+  <div class="aview-grid">
+    <div class="aview-item"><span class="aview-label">名称</span><strong>{{ name }}</strong></div>
+    <div class="aview-item"><span class="aview-label">行标识 key</span><span class="mono">{{ key }}</span></div>
+    <div class="aview-item"><span class="aview-label">协议</span>{{ protocol_label }}</div>
+    <div class="aview-item"><span class="aview-label">CLI family</span><span class="mono">{{ client_family }}</span></div>
+    <div class="aview-item"><span class="aview-label">Router agent key</span><span class="mono">{{ router_agent_key }}</span></div>
+    <div class="aview-item"><span class="aview-label">执行机器</span>{% if machine_ip.is_empty() %}<span class="faint">未分配</span>{% else %}<span class="mono">{{ machine_ip }}</span>{% endif %}</div>
+    <div class="aview-item"><span class="aview-label">远程二进制</span><span class="mono">{{ binary_path }}</span></div>
+    <div class="aview-item"><span class="aview-label">版本</span>{% if version.is_empty() %}<span class="faint">未检测</span>{% else %}<span class="mono">{{ version }}</span>{% endif %}</div>
+    <div class="aview-item"><span class="aview-label">输出格式</span>{{ output_format }}</div>
+    <div class="aview-item"><span class="aview-label">超时</span>{{ timeout_secs }}s{% if use_tap %} · tap 代理{% endif %}</div>
+  </div>
+  {% if !notes.is_empty() %}<p class="small muted mt10">{{ notes }}</p>{% endif %}
+  <details class="mt10">
+    <summary class="small muted">启动参数模板</summary>
+    <pre class="aview-pre mono">{{ args_template }}</pre>
+  </details>
+  <details class="mt6">
+    <summary class="small muted">续跑模板</summary>
+    <pre class="aview-pre mono">{{ continue_template }}</pre>
+  </details>
+  <details class="mt6">
+    <summary class="small muted">环境变量模板</summary>
+    <pre class="aview-pre mono">{{ env_template }}</pre>
+  </details>
+  <details class="mt6">
+    <summary class="small muted">文件模板</summary>
+    <pre class="aview-pre mono">{{ files_template }}</pre>
+  </details>
+</div>

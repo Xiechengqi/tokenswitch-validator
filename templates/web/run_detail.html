@@ -20,9 +20,10 @@
   </dl>
 </div>
 
+<button type="button" class="btn btn-sm mt10" data-summary="运行 #{{ run_id }} · {{ status_label }} · {{ progress }}{% for c in cells %}&#10;{{ c.status_label }} · {{ c.reconcile_label }} · {{ c.duration_text }}{% endfor %}">复制脱敏摘要</button>
 <div class="section-label">格子结果 <span class="count">{{ cells.len() }}</span></div>
 {% if cells.is_empty() %}
-<div class="empty">这次运行还没有格子结果<span class="empty-hint">执行引擎（M2）接入后，这里列出本次运行每个格子的结论。</span></div>
+<div class="empty">这次运行还没有格子结果<span class="empty-hint">请核对运行状态与审计记录。</span></div>
 {% else %}
 <div class="card table-wrap" style="padding:6px 0;">
   <table class="table">

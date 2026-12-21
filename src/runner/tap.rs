@@ -24,7 +24,8 @@ pub struct TapTarget {
     pub base_url: String,
     pub protocol: String,
     pub scenario_result_id: i64,
-    pub turn: i64,
+    pub limited_until: Arc<std::sync::atomic::AtomicI64>,
+    pub turn: Arc<std::sync::atomic::AtomicI64>,
     pub secrets: Vec<String>,
 }
 
@@ -37,26 +38,41 @@ struct Registry {
 #[derive(Clone)]
 pub struct Tap {
     state: Arc<Mutex<Registry>>,
-    db: Arc<crate::db::Db>,
+
     port: u16,
 }
 
 pub struct TapHandle {
     pub port: u16,
     stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl TapHandle {
-    pub fn stop(self) {
+    pub async fn stop(self) {
         let _ = self.stop.send(());
+        if tokio::time::timeout(std::time::Duration::from_secs(1), self.task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Tap drain timeout");
+        }
     }
 }
 
 fn hop_by_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "host" | "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization"
-            | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length"
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
     )
 }
 
@@ -67,9 +83,12 @@ fn normalize_base(base: &str) -> String {
 fn detect_stream_completed(protocol: &str, sse_types: &[String], saw_done: bool) -> bool {
     match protocol {
         "messages" => sse_types.iter().any(|t| t == "message_stop"),
-        "responses" => sse_types
-            .iter()
-            .any(|t| matches!(t.as_str(), "response.completed" | "response.incomplete" | "response.failed")),
+        "responses" => sse_types.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "response.completed" | "response.incomplete" | "response.failed"
+            )
+        }),
         "chat" => saw_done,
         _ => saw_done || sse_types.iter().any(|t| t.contains("finish")),
     }
@@ -100,21 +119,31 @@ impl Tap {
     /// Bind a tap listener on a random loopback port and spawn its server.
     pub async fn start(db: Arc<crate::db::Db>) -> Result<(Self, TapHandle)> {
         let state: Arc<Mutex<Registry>> = Arc::new(Mutex::new(Registry::default()));
-        let app_state = TapState { registry: state.clone(), db: db.clone() };
+        let app_state = TapState {
+            registry: state.clone(),
+            db: db.clone(),
+        };
         let router = Router::new()
             .route("/{token}/{*rest}", any(forward))
             .with_state(app_state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
                 .await;
         });
-        Ok((Tap { state, db, port }, TapHandle { port, stop: tx }))
+        Ok((
+            Tap { state, port },
+            TapHandle {
+                port,
+                stop: tx,
+                task,
+            },
+        ))
     }
 
     pub fn port(&self) -> u16 {
@@ -149,6 +178,19 @@ impl Tap {
 struct TapState {
     registry: Arc<Mutex<Registry>>,
     db: Arc<crate::db::Db>,
+}
+
+pub(super) fn retry_deadline(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return i64::try_from(seconds)
+            .ok()?
+            .checked_mul(1000)?
+            .checked_add(crate::util::now_millis());
+    }
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|date| date.timestamp_millis().max(1))
 }
 
 async fn forward(
@@ -192,6 +234,7 @@ async fn forward_inner(
     };
 
     // WebSocket upgrades get a 501 so agents fall back to HTTP (§6.12).
+    let turn = target.turn.load(std::sync::atomic::Ordering::SeqCst);
     if headers
         .get("upgrade")
         .map(|v| v.to_str().unwrap_or("").eq_ignore_ascii_case("websocket"))
@@ -230,6 +273,16 @@ async fn forward_inner(
     let ttfb = crate::util::now_millis() - started;
     let status = upstream.status().as_u16() as i64;
     let resp_headers = upstream.headers().clone();
+    if status == 429 {
+        let until = resp_headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(retry_deadline)
+            .unwrap_or_else(crate::util::now_millis);
+        target
+            .limited_until
+            .fetch_max(until, std::sync::atomic::Ordering::SeqCst);
+    }
     let request_id = resp_headers
         .get("x-tokenswitch-request-id")
         .and_then(|v| v.to_str().ok())
@@ -282,14 +335,29 @@ async fn forward_inner(
     let path = format!("/{rest}");
 
     let db = state.db.clone();
-    let (sid, turn) = (target.scenario_result_id, target.turn);
+    let sid = target.scenario_result_id;
     let row = (
-        sid, turn, seq, method.as_str().to_string(), path, status, request_model,
-        is_stream as i64, stream_completed.map(|b| b as i64), sse_json, error_code_header,
-        error_excerpt, request_id, ttfb, finished - started, req_bytes, resp_bytes, started,
+        sid,
+        turn,
+        seq,
+        method.as_str().to_string(),
+        path,
+        status,
+        request_model,
+        is_stream as i64,
+        stream_completed.map(|b| b as i64),
+        sse_json,
+        error_code_header,
+        error_excerpt,
+        request_id,
+        ttfb,
+        finished - started,
+        req_bytes,
+        resp_bytes,
+        started,
     );
     tokio::task::spawn_blocking(move || {
-        let _ = db.with(|conn| {
+        db.with(|conn| {
             conn.execute(
                 "INSERT INTO http_exchanges (scenario_result_id, turn, seq, method, path, status,
                    request_model, is_stream, stream_completed, sse_events, error_code, error_excerpt,
@@ -301,8 +369,8 @@ async fn forward_inner(
                 ],
             )?;
             Ok(())
-        });
-    });
+        })
+    }).await.context("join Tap evidence writer")??;
 
     // Rebuild the upstream response for the agent.
     let mut builder = Response::builder().status(status as u16);
@@ -352,7 +420,8 @@ mod tests {
                 base_url: "https://example.com".into(),
                 protocol: "chat".into(),
                 scenario_result_id: 1,
-                turn: 1,
+                limited_until: Default::default(),
+                turn: Arc::new(1.into()),
                 secrets: vec![],
             })
             .await;
@@ -372,12 +441,11 @@ mod tests {
                 .status(200)
                 .header("content-type", "text/event-stream")
                 .header("x-tokenswitch-request-id", "req-test-1")
-                .body(Body::from(
-                    "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
-                ))
+                .body(Body::from("data: {\"choices\":[]}\n\ndata: [DONE]\n\n"))
                 .unwrap()
         }
-        let upstream = Router::new().route("/v1/chat/completions", axum::routing::post(sse_handler));
+        let upstream =
+            Router::new().route("/v1/chat/completions", axum::routing::post(sse_handler));
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream_listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -408,7 +476,8 @@ mod tests {
                 base_url: format!("http://127.0.0.1:{upstream_port}"),
                 protocol: "chat".into(),
                 scenario_result_id: 1,
-                turn: 1,
+                limited_until: Default::default(),
+                turn: Arc::new(1.into()),
                 secrets: vec![],
             })
             .await;
@@ -428,7 +497,9 @@ mod tests {
         // The insert happens in spawn_blocking; give it a moment.
         for _ in 0..50 {
             let count: i64 = db
-                .with(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM http_exchanges", [], |r| r.get(0))?))
+                .with(|conn| {
+                    Ok(conn.query_row("SELECT COUNT(*) FROM http_exchanges", [], |r| r.get(0))?)
+                })
                 .unwrap();
             if count == 1 {
                 break;
@@ -453,5 +524,4 @@ mod tests {
         let state = tap.state.lock().await;
         assert!(state.targets.is_empty() && state.seq.is_empty());
     }
-
 }

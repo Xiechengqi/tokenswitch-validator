@@ -20,7 +20,7 @@
     </div>
     <div class="card">
       <h1 class="card-title">管理员登录 / Sign in</h1>
-      <p class="field-hint mt6 mb14">密码即启动时 <span class="mono">--admin-password</span>（或 <span class="mono">TSV_ADMIN_PASSWORD</span>）指定的值。</p>
+      <p class="field-hint mt6 mb14">请使用管理员当前密码。初始密码由启动时 <span class="mono">--admin-password</span>（或 <span class="mono">TSV_ADMIN_PASSWORD</span>）指定。</p>
       {% if !error.is_empty() %}
       <div class="alert alert-err" role="alert">{{ error }}</div>
       {% endif %}
@@ -29,12 +29,6 @@
           <label class="field-label" for="password">密码<span class="en">Password</span></label>
           <input class="input" type="password" id="password" name="password" autocomplete="current-password" required autofocus>
         </div>
-        {% if totp %}
-        <div class="field">
-          <label class="field-label" for="totp">验证码<span class="en">Authenticator code</span></label>
-          <input class="input mono" type="text" id="totp" name="totp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字" required>
-        </div>
-        {% endif %}
         <div class="form-actions">
           <button type="submit" class="btn btn-primary-outline grow">登录</button>
         </div>

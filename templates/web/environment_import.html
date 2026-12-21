@@ -14,8 +14,9 @@
     （新建 {{ report.cards_created }}，更新 {{ report.cards_updated }}）；
     新建供应商 {{ report.providers_created }} 个，复用 {{ report.providers_reused }} 个；
     刷新已选目标 {{ report.targets_refreshed }} 个；
-    跳过 {{ report.skipped.len() }} 个。
-    {% if report.cards_ghosted > 0 %}<span class="badge st-partial">{{ report.cards_ghosted }} 张已选卡片在 Router 消失</span>{% endif %}
+    跳过 {{ report.skipped.len() }} 个；
+    消失清理：卡片 {{ report.cards_retired }} 张，已暂停目标 {{ report.targets_cleared }} 个，保留供应商及运行历史。
+
   </p>
   <p class="small muted mb14">导入只加载卡片，不会自动启用任何 Share；到「供应商」页点击卡片来选择用哪个 Share 做测试。</p>
   {% if !report.warnings.is_empty() %}

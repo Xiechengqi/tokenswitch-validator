@@ -145,9 +145,11 @@ fn paint_css(key: &str, p: &Paint, out: &mut String) {
 
 fn palette_css(p: &Palette) -> String {
     let mut out = String::with_capacity(512);
+    // `.icc` paints monochrome brand glyphs through currentColor: they track
+    // the title color so near-black marks stay visible on the dark theme.
     out.push_str(&format!(
-        ".sbg{{fill:{}}}.sfr{{stroke:{}}}.tfg{{fill:{}}}.mfg{{fill:{}}}.rgt{{fill:{}}}",
-        p.surface, p.frame, p.title, p.muted, p.regression
+        ".sbg{{fill:{}}}.sfr{{stroke:{}}}.tfg{{fill:{}}}.mfg{{fill:{}}}.rgt{{fill:{}}}.icc{{color:{}}}",
+        p.surface, p.frame, p.title, p.muted, p.regression, p.title
     ));
     out.push_str(".napb{fill:");
     out.push_str(p.na_base);

@@ -25,6 +25,7 @@ fn sample_input() -> EmbedInput {
             EmbedRow {
                 agent_name: "Claude Code".to_string(),
                 agent_icon: "claude-code".to_string(),
+                agent_version: "2.1.0".to_string(),
                 cells: vec![
                     EmbedCell::new(CellState::Pass),
                     EmbedCell::new(CellState::Partial),
@@ -34,6 +35,7 @@ fn sample_input() -> EmbedInput {
             EmbedRow {
                 agent_name: "Codex".to_string(),
                 agent_icon: "codex".to_string(),
+                agent_version: "2.1.0".to_string(),
                 cells: vec![
                     EmbedCell::new(CellState::Stale(Box::new(CellState::Pass))),
                     EmbedCell::new(CellState::Error),
@@ -43,6 +45,7 @@ fn sample_input() -> EmbedInput {
             EmbedRow {
                 agent_name: "π Agent".to_string(),
                 agent_icon: "pi".to_string(),
+                agent_version: "2.1.0".to_string(),
                 cells: vec![
                     EmbedCell::new(CellState::NotConfigured),
                     EmbedCell::regression(CellState::Stale(Box::new(CellState::Partial))),
@@ -52,9 +55,6 @@ fn sample_input() -> EmbedInput {
         ],
         generated_at: Utc.with_ymd_and_hms(2026, 12, 17, 20, 5, 0).unwrap(),
         revision: 12,
-        fresh_count: 7,
-        stale_count: 2,
-        public_base_url: "https://validator.tokenswitch.org/some/path".to_string(),
         stale_after_days: 30,
     }
 }
@@ -185,7 +185,6 @@ fn check_xml(input: &str) -> Result<(), String> {
                         if root_seen {
                             return Err("multiple root elements".to_string());
                         }
-                        root_seen = true;
                         if !input[i..].trim().is_empty() {
                             return Err("content after root element".to_string());
                         }
@@ -216,7 +215,11 @@ fn assert_svg_ok(svg: &str) {
     assert!(!svg.contains("<!--"), "no XML comments allowed");
     assert!(!svg.contains("<script"), "no scripts allowed");
     assert!(!svg.contains("src="), "no external resource attributes");
-    assert!(!svg.contains("href"), "no external links or references");
+    // `<use href="#…">` references in-document symbols; anything else is an
+    // external link and forbidden.
+    for part in svg.split("href=\"").skip(1) {
+        assert!(part.starts_with('#'), "href must reference in-document ids");
+    }
     assert!(!svg.contains("@import"), "no CSS imports");
     // The only absolute URL in the document is the SVG namespace itself.
     assert_eq!(
@@ -246,14 +249,16 @@ fn renders_well_formed_svg_in_all_themes() {
 fn exact_dimensions_match_layout_spec() {
     let input = sample_input(); // 3 columns, 3 rows
     let svg = render_matrix(&input, Theme::Light);
-    // width = 10 + 132 + 3*96 + 10 = 440
-    // height = 10 + 30 + 28 + 3*24 + 18 + 10 = 168
+    // Column auto-fit: Devin 30px text and CodeBuddy 54px text stay at the
+    // 96px minimum; OpenCode Zen (12 chars x 6px = 72px text) needs 98px.
+    // width  = 10 + 132 + (96 + 96 + 98) + 10 = 442
+    // height = 10 + 30 + 28 + 3*32 + 18 + 10 = 192
     assert!(
-        svg.contains("width=\"440\" height=\"168\""),
+        svg.contains("width=\"442\" height=\"192\""),
         "got: {}",
         &svg[..200]
     );
-    assert!(svg.contains("viewBox=\"0 0 440 168\""));
+    assert!(svg.contains("viewBox=\"0 0 442 192\""));
 }
 
 #[test]
@@ -295,10 +300,38 @@ fn long_names_are_truncated_with_title_fallback() {
 }
 
 #[test]
+fn provider_headers_autofit_without_truncation() {
+    // "OpenCode Zen" exceeds the old fixed 96px column budget; the column
+    // must grow to fit it, so the full name renders with no ellipsis and no
+    // truncation <title>.
+    let input = sample_input();
+    let svg = render_matrix(&input, Theme::Light);
+    assert!(svg.contains("OpenCode Zen</text>"));
+    assert!(
+        !svg.contains("<title>OpenCode Zen</title>"),
+        "auto-fitted header must not be truncated"
+    );
+}
+
+#[test]
+fn extremely_long_provider_names_still_truncate_beyond_the_cap() {
+    let mut input = sample_input();
+    input.columns[0].provider_name =
+        "A Provider Name So Long It Cannot Possibly Fit Even The Widest Column".to_string();
+    let svg = render_matrix(&input, Theme::Light);
+    assert_svg_ok(&svg);
+    assert!(
+        svg.contains(
+            "<title>A Provider Name So Long It Cannot Possibly Fit Even The Widest Column</title>"
+        ),
+        "names beyond MAX_COL_W fall back to truncation with a title"
+    );
+}
+
+#[test]
 fn short_names_are_not_truncated() {
     let mut input = sample_input();
     input.env_name = "env".to_string();
-    input.public_base_url = "https://v.io".to_string();
     for col in &mut input.columns {
         col.provider_name = "P".to_string();
     }
@@ -307,15 +340,6 @@ fn short_names_are_not_truncated() {
     }
     let svg = render_matrix(&input, Theme::Light);
     assert!(!svg.contains('…'));
-}
-
-#[test]
-fn cramped_footer_truncates_host_with_title_fallback() {
-    // A long host that cannot fit beside the freshness summary is truncated
-    // with an ellipsis and keeps its full form in a <title>.
-    let input = sample_input(); // 440px wide, host is 27 chars
-    let svg = render_matrix(&input, Theme::Light);
-    assert!(svg.contains("<title>validator.tokenswitch.org</title>"));
 }
 
 #[test]
@@ -328,7 +352,7 @@ fn root_title_summarizes_matrix() {
     assert!(svg.contains("2 stale"));
     assert!(svg.contains("1 not run"));
     assert!(svg.contains("1 not configured"));
-    assert!(svg.contains("1 not applicable"));
+    assert!(svg.contains("1 not supported"));
     assert!(svg.contains("revision 12"));
 }
 
@@ -353,29 +377,83 @@ fn regression_draws_corner_triangle() {
 }
 
 #[test]
-fn footer_shows_time_revision_freshness_and_host_without_path() {
+fn footer_shows_only_the_evidence_timestamp() {
     let input = sample_input();
     let svg = render_matrix(&input, Theme::Light);
     assert!(svg.contains("2026-12-17 20:05 UTC"));
-    assert!(svg.contains("rev 12"));
-    assert!(svg.contains("7 fresh"));
-    assert!(svg.contains("2 stale"));
-    assert!(svg.contains("validator.tokenswitch.org"));
     assert!(
-        !svg.contains("some/path"),
-        "footer host must never include the path"
+        !svg.contains("rev 12"),
+        "revision is a cache-invalidation detail, not viewer information"
+    );
+    assert!(
+        !svg.contains("fresh"),
+        "freshness counts duplicate what the cells and legend already show"
+    );
+    assert!(
+        !svg.contains("status.example.com") && !svg.contains("some/path"),
+        "the service host adds no viewer value and is never rendered"
     );
 }
 
 #[test]
-fn host_extraction_strips_scheme_path_and_userinfo() {
-    assert_eq!(host_of("https://example.com/x/y"), "example.com");
-    assert_eq!(
-        host_of("http://user:pw@example.com:8443/x"),
-        "example.com:8443"
+fn legend_decodes_present_symbols_and_marks_only() {
+    // The legend shares the footer line with the timestamp, so give the
+    // matrix production-like width (long provider names autofit their
+    // columns wider) for every entry to fit.
+    let mut input = sample_input();
+    for col in input.columns.iter_mut() {
+        col.provider_name = format!("{} With A Fairly Long Provider Name", col.provider_name);
+    }
+    let svg = render_matrix(&input, Theme::Light);
+    // The sample matrix exercises every state, so the full legend renders:
+    // colored symbol + label pairs plus the stale and regression swatches.
+    for label in [
+        "pass",
+        "partial",
+        "fail",
+        "error",
+        "not run",
+        "not configured",
+        "not supported",
+        "stale",
+        "regression",
+    ] {
+        assert!(
+            svg.contains(&format!(">{label}</text>")),
+            "legend label {label} missing"
+        );
+    }
+
+    // A matrix whose cells are all plain passes explains only what appears:
+    // no stale swatch, no regression swatch, no failure vocabulary.
+    let mut calm = sample_input();
+    for row in calm.cells.iter_mut() {
+        for cell in row.cells.iter_mut() {
+            *cell = EmbedCell::new(CellState::Pass);
+        }
+    }
+    // `calm` inherits the widened columns, so its one-entry legend fits too.
+    let svg = render_matrix(&calm, Theme::Light);
+    assert!(svg.contains(">pass</text>"));
+    assert!(
+        !svg.contains(">fail</text>"),
+        "absent states are not explained"
     );
-    assert_eq!(host_of("example.com"), "example.com");
-    assert_eq!(host_of("example.com/"), "example.com");
+    assert!(
+        !svg.contains("stroke-dasharray=\"2 2\""),
+        "stale swatch only renders when a stale cell exists"
+    );
+
+    // In a narrow matrix the trailing entries yield to the timestamp: the
+    // regression swatch is the first to go while the leading vocabulary
+    // stays; cell tooltips still explain everything.
+    // Match exact text elements: cell tooltips mention these words too.
+    let narrow = render_matrix(&sample_input(), Theme::Light);
+    assert!(
+        !narrow.contains(">regression</text>"),
+        "trailing legend entry dropped"
+    );
+    assert!(narrow.contains(">pass</text>"), "leading entries survive");
 }
 
 #[test]
@@ -397,6 +475,7 @@ fn short_rows_are_padded_and_long_rows_clamped() {
         .map(|i| EmbedRow {
             agent_name: format!("A{i}"),
             agent_icon: "pi".to_string(),
+            agent_version: "2.1.0".to_string(),
             cells: vec![EmbedCell::new(CellState::Pass); 60],
         })
         .collect();
@@ -446,7 +525,7 @@ fn etag_for_input_covers_content_influences() {
     other.stale_after_days = 7;
     assert_ne!(a, etag_for_input(&other, Theme::Auto));
     let mut other = input.clone();
-    other.public_base_url = "https://other.example.com".to_string();
+    other.env_name = "other-env".to_string();
     assert_ne!(a, etag_for_input(&other, Theme::Auto));
 }
 
@@ -464,7 +543,7 @@ fn themes_produce_different_palettes() {
     assert!(auto.contains("@media (prefers-color-scheme:dark)"));
     // Same geometry regardless of theme.
     for svg in [&light, &dark, &auto] {
-        assert!(svg.contains("width=\"440\" height=\"168\""));
+        assert!(svg.contains("width=\"442\" height=\"192\""));
     }
 }
 
@@ -478,4 +557,163 @@ fn xml_checker_itself_detects_broken_markup() {
     assert!(check_xml("<a x='y'/>").is_err());
     assert!(check_xml("<!-- c --><a/>").is_err());
     assert!(check_xml("<a/><a/>").is_err());
+}
+
+#[test]
+fn markdown_matrix_is_a_self_describing_table() {
+    let input = sample_input();
+    let md = render_markdown(&input);
+    // Header: title, environment, evidence time, stale window.
+    assert!(md.starts_with("# TokenSwitch compatibility matrix\n"));
+    assert!(md.contains(&input.env_name));
+    assert!(md.contains("2026-12-17 20:05 UTC"));
+    // Legend fixes the full vocabulary for parsers regardless of presence.
+    for word in [
+        "`pass`",
+        "`partial pass`",
+        "`fail`",
+        "`error`",
+        "`not run`",
+        "`not configured`",
+        "`not supported`",
+        "`(stale)` suffix",
+        "`(regression)` suffix",
+    ] {
+        assert!(md.contains(word), "legend entry {word} missing");
+    }
+    // Table: one pipe row per agent, header row carries provider names.
+    let header = md
+        .lines()
+        .find(|line| line.starts_with("| Agent"))
+        .expect("table header");
+    for col in &input.columns {
+        assert!(header.contains(&col.provider_name), "column header missing");
+    }
+    let sep = md
+        .lines()
+        .find(|line| line.starts_with("| ---"))
+        .expect("separator");
+    assert_eq!(sep.matches("---").count(), input.columns.len() + 1);
+    // The sample fixture exercises every state incl. stale + regression;
+    // the table annotates both.
+    assert!(md.contains("(stale)"), "stale annotated");
+    assert!(md.contains("(regression)"), "regression annotated");
+    // Agent rows carry name and version.
+    assert!(
+        md.contains("| Claude Code 2.1.0"),
+        "agent version column missing"
+    );
+}
+
+#[test]
+fn markdown_escapes_pipes_and_collapses_whitespace_in_names() {
+    let mut input = sample_input();
+    input.columns[0].provider_name = "weird | pipe\nname".to_string();
+    let md = render_markdown(&input);
+    assert!(
+        md.contains("weird \\| pipe name"),
+        "pipes escaped, newlines collapsed: {md}"
+    );
+    // No raw pipe from the name breaks the table structure.
+    let header = md
+        .lines()
+        .find(|line| line.starts_with("| Agent"))
+        .expect("header");
+    let bare_pipes = header.matches('|').count() - header.matches("\\|").count();
+    assert_eq!(
+        bare_pipes,
+        input.columns.len() + 2,
+        "table column count stable"
+    );
+}
+
+#[test]
+fn markdown_without_providers_says_so_instead_of_an_empty_table() {
+    let mut input = sample_input();
+    input.columns.clear();
+    let md = render_markdown(&input);
+    assert!(md.contains("No providers are published"));
+    assert!(!md.contains("| ---"));
+}
+
+fn failure_input() -> FailureReportInput {
+    FailureReportInput {
+        env_name: "test-env".to_string(),
+        generated_at: chrono::Utc
+            .with_ymd_and_hms(2026, 12, 21, 6, 27, 0)
+            .unwrap(),
+        stale_after_days: 60,
+        entries: vec![FailureEntry {
+            agent_name: "Codex".to_string(),
+            agent_version: "0.169.0".to_string(),
+            provider_name: "OpenCode Zen".to_string(),
+            status: "error".to_string(),
+            stale: false,
+            regressed: true,
+            protocol: "responses".to_string(),
+            cli_mode: "default".to_string(),
+            model: String::new(),
+            run_id: 41,
+            tested_at: Some(1797816259665),
+            steps: vec![
+                FailureStep {
+                    scenario: "basic".to_string(),
+                    status: "pass".to_string(),
+                    reason_code: String::new(),
+                    detail: String::new(),
+                    duration_ms: Some(5900),
+                    attempts: 1,
+                    exit_code: Some(0),
+                },
+                FailureStep {
+                    scenario: "tool".to_string(),
+                    status: "error".to_string(),
+                    reason_code: "rate_limited".to_string(),
+                    detail: "HTTP 429 from upstream, key sk-livekey123456 was throttled"
+                        .to_string(),
+                    duration_ms: Some(11900),
+                    attempts: 2,
+                    exit_code: Some(255),
+                },
+            ],
+        }],
+    }
+}
+
+#[test]
+fn failure_report_lists_steps_and_redacted_error_details() {
+    let md = render_failures_markdown(&failure_input());
+    assert!(md.starts_with("# TokenSwitch failure report\n"));
+    assert!(md.contains("## Codex 0.169.0 × OpenCode Zen"));
+    assert!(md.contains("regression (did better before)"));
+    // Step table: bilingual labels, compact durations, per-step status.
+    assert!(md.contains("| basic (基础对话) | pass | 5.9s | 1 |"));
+    assert!(md.contains("| tool (工具调用) | error | 11.9s | 2 |"));
+    // Error detail only for the non-passing step, with reason + exit code.
+    assert!(md.contains("### Error detail — tool (工具调用)"));
+    assert!(!md.contains("### Error detail — basic"));
+    assert!(md.contains("reason: `rate_limited` · exit code: 255"));
+    // Model hidden when the operator keeps it private.
+    assert!(!md.contains("Model:"));
+}
+
+#[test]
+fn failure_report_never_echoes_credential_shapes() {
+    let md = render_failures_markdown(&failure_input());
+    // The fixture detail carries a token-shaped string; serve-time redaction
+    // must strip it even though write-time redaction is the primary barrier.
+    assert!(
+        !md.contains("sk-livekey123456"),
+        "credential shape survived: {md}"
+    );
+    assert!(md.contains("***"), "redaction marker present");
+}
+
+#[test]
+fn failure_report_all_clear_when_nothing_fails() {
+    let mut input = failure_input();
+    input.entries.clear();
+    let md = render_failures_markdown(&input);
+    assert!(md.contains("every configured combination currently passes"));
+    assert!(!md.contains("## Codex"));
 }

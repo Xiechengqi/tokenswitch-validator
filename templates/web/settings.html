@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">设置</h1>
-  <span class="page-sub">Settings · 默认无需调整；核心配置在环境和 Agents CLI 页</span>
+  <span class="page-sub">公开地址与嵌入设置 · 调度参数在兼容矩阵中调整</span>
 </div>
 
 {% if !error.is_empty() %}
@@ -13,148 +13,86 @@
 <div class="card mt18">
   <div class="flex flex-wrap">
     <span class="card-title grow">安全 / Security</span>
-    <a class="btn btn-sm" href="/admin/password">修改密码</a>
-    <a class="btn btn-sm" href="/admin/totp">{% if totp_configured %}重新绑定 TOTP{% else %}绑定 TOTP{% endif %}</a>
   </div>
-  <p class="small muted mt6">两步验证{% if totp_configured %}已绑定，登录需要密码加验证码{% else %}<strong>未绑定</strong>——按要求必须绑定后才能正常使用{% endif %}。审计日志见<a href="/admin/runs#audit">运行与审计</a>。</p>
+  <p class="small muted mt6">审计日志见<a href="/admin/runs#audit">记录</a>。</p>
 </div>
 
-<form method="post" action="/admin/settings" class="mt14">
-  <details class="card fold">
-    <summary class="small muted">高级：运行参数（通常保留默认）</summary>
-    <div class="section-label mt14">运行 <span class="count">Runner</span></div>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="concurrency">并发格子数<span class="en">concurrency</span></label>
-        <input class="input" id="concurrency" name="concurrency" type="number" min="1" max="8" value="{{ concurrency }}" required>
-        <div class="field-hint">全局同时执行的格子数，上限 8。</div>
-      </div>
-      <div class="field">
-        <label class="field-label" for="daily_invocation_budget">每日调用预算<span class="en">budget</span></label>
-        <input class="input" id="daily_invocation_budget" name="daily_invocation_budget" type="number" min="0" value="{{ daily_invocation_budget }}" required>
-        <div class="field-hint">每天最多启动多少次 CLI；多轮续聊算 2 次。</div>
-      </div>
-      <div class="field">
-        <label class="field-label" for="retry_on_error">无法判定重试次数<span class="en">retry</span></label>
-        <input class="input" id="retry_on_error" name="retry_on_error" type="number" min="0" max="5" value="{{ retry_on_error }}" required>
-      </div>
-      <div class="field">
-        <label class="field-label" for="retry_backoff_secs">重试等待（秒）<span class="en">backoff</span></label>
-        <input class="input" id="retry_backoff_secs" name="retry_backoff_secs" type="number" min="0" value="{{ retry_backoff_secs }}" required>
-      </div>
-    </div>
-    <div class="field">
-      <span class="field-label">默认场景<span class="en">default_scenarios</span></span>
-      <div class="flex flex-wrap" style="gap:18px;">
-        <label class="check"><input type="checkbox" name="s_basic" {% if s_basic %}checked{% endif %}> 基础对话</label>
-        <label class="check"><input type="checkbox" name="s_tool" {% if s_tool %}checked{% endif %}> 工具调用</label>
-        <label class="check"><input type="checkbox" name="s_multi_turn" {% if s_multi_turn %}checked{% endif %}> 多轮续聊</label>
-      </div>
-    </div>
-    <label class="check"><input type="checkbox" name="paused" {% if paused %}checked{% endif %}> 暂停自动调度<span class="en" style="margin-left:4px;">只影响自动调度，不阻止手工启动格子</span></label>
-  </details>
+<div class="card mt14">
+  <div class="flex flex-wrap">
+    <span class="card-title grow">版本 / Version</span>
+    <form method="post" action="/admin/service/check-updates" style="display:inline;">
+      <button type="submit" class="btn btn-sm">检查更新</button>
+    </form>
+  </div>
+  <div class="ver-grid mt10">
+    <span class="ver-label">当前版本</span>
+    <span class="ver-value mono">{{ ver_version }} <span class="muted">({{ ver_commit }})</span></span>
+    <span class="ver-label">构建时间</span>
+    <span class="ver-value mono">{{ ver_build_time }}</span>
+    <span class="ver-label">运行时长</span>
+    <span class="ver-value">{{ ver_uptime }}</span>
+    <span class="ver-label">二进制</span>
+    <span class="ver-value mono ver-path">{{ ver_exe_path }}</span>
+    <span class="ver-label">服务方式</span>
+    <span class="ver-value">{{ ver_service_manager }}{% if ver_service_active %} · <span class="aview-ok">运行中</span>{% endif %}{% if !ver_service_state.is_empty() && ver_service_state != "active" %} <span class="muted">({{ ver_service_state }})</span>{% endif %}</span>
+    <span class="ver-label">最新发布</span>
+    <span class="ver-value">
+      {% if ver_release_available %}
+      可下载{% if !ver_release_size.is_empty() %}（{{ ver_release_size }}）{% endif %}
+      {% else if !ver_release_error.is_empty() %}
+      <span class="muted">不可用：{{ ver_release_error }}</span>
+      {% else %}
+      <span class="muted">未知</span>
+      {% endif %}
+      {% if !ver_release_checked.is_empty() %}<span class="muted small"> · {{ ver_release_checked }}</span>{% endif %}
+    </span>
+    {% if !ver_outcome.is_empty() %}
+    <span class="ver-label">上次升级</span>
+    <span class="ver-value {% if ver_outcome_ok %}aview-ok{% else %}aview-fail{% endif %}">{{ ver_outcome }}</span>
+    {% endif %}
+  </div>
+  <div class="form-actions ver-actions">
+    <form method="post" action="/admin/service/upgrade" data-service-action="upgrade" data-confirm="确定升级服务二进制吗？下载校验后将自动重启服务。">
+      <button type="submit" class="btn btn-sm" {% if !ver_release_available && !ver_release_error.is_empty() %}disabled title="发布不可用，无法升级"{% endif %}>升级</button>
+    </form>
+    <form method="post" action="/admin/service/restart" data-service-action="restart" data-confirm="确定重启服务吗？期间页面会短暂不可用。">
+      <button type="submit" class="btn btn-sm">重启服务</button>
+    </form>
+    {% if ver_rollback_available %}
+    <form method="post" action="/admin/service/rollback" data-service-action="rollback" data-confirm="确定回滚到上一版本吗？当前二进制将被备份替换并重启。">
+      <button type="submit" class="btn btn-sm">回滚</button>
+    </form>
+    {% endif %}
+  </div>
+  <div id="service-progress" hidden>
+    <div class="small muted" id="service-progress-status">准备中…</div>
+    <pre class="mono ver-log" id="service-progress-log"></pre>
+  </div>
+</div>
 
-  <details class="card fold">
-    <summary class="small muted">高级：保留与磁盘（通常保留默认）</summary>
-    <div class="section-label mt14">保留 <span class="count">Retention</span></div>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="stale_after_days">复验周期（天）<span class="en">stale_after_days</span></label>
-        <input class="input" id="stale_after_days" name="stale_after_days" type="number" min="1" value="{{ stale_after_days }}" required>
-        <div class="field-hint">与合同的复验周期一致，默认 60。</div>
-      </div>
-      <div class="field">
-        <label class="field-label" for="keep_sandboxes">沙箱保留<span class="en">keep_sandboxes</span></label>
-        <select class="input" id="keep_sandboxes" name="keep_sandboxes">
-          <option value="none"{% if keep_sandboxes == "none" %} selected{% endif %}>none · 全删</option>
-          <option value="failed"{% if keep_sandboxes == "failed" %} selected{% endif %}>failed · 只留失败的</option>
-          <option value="all"{% if keep_sandboxes == "all" %} selected{% endif %}>all · 全留</option>
-        </select>
-      </div>
-      <div class="field">
-        <label class="field-label" for="artifact_retention_days">输出保留（天）<span class="en">artifact_retention_days</span></label>
-        <input class="input" id="artifact_retention_days" name="artifact_retention_days" type="number" min="1" value="{{ artifact_retention_days }}" required>
-      </div>
-      <div class="field">
-        <label class="field-label" for="min_free_disk_mb">磁盘余量下限（MB）<span class="en">min_free_disk_mb</span></label>
-        <input class="input" id="min_free_disk_mb" name="min_free_disk_mb" type="number" min="0" value="{{ min_free_disk_mb }}" required>
-        <div class="field-hint">低于这个值拒绝新运行，并在顶部提示。</div>
-      </div>
-    </div>
-  </details>
-
-  <details class="card fold">
-    <summary class="small muted">高级：公开与嵌入</summary>
-    <div class="section-label mt14">公开与嵌入 <span class="count">Public &amp; Embed</span></div>
+<form method="post" action="/admin/settings">
+  <div class="card mt14">
+    <div class="section-label" style="margin-top:0;">公开 <span class="count">Public</span></div>
     <div class="field-row">
       <div class="field">
         <label class="field-label" for="public_base_url">公开地址<span class="en">public_base_url</span></label>
-        <input class="input mono" id="public_base_url" name="public_base_url" value="{{ public_base_url }}" placeholder="https://validator.tokenswitch.org">
-        <div class="field-hint">生成嵌入代码和绝对链接时用。</div>
+        <input class="input mono" id="public_base_url" name="public_base_url" value="{{ public_base_url }}" placeholder="留空按访问地址自动推导">
+        <div class="field-hint">生成嵌入代码和绝对链接时用。留空表示不固定：按访问者实际使用的域名或 IP:port 推导，通常不需要填写。</div>
       </div>
       <div class="field">
         <label class="field-label" for="default_public_env">默认公开环境<span class="en">default_public_env</span></label>
         <select class="input" id="default_public_env" name="default_public_env">
-          <option value=""{% if default_public_env.is_empty() %} selected{% endif %}>（未设置）</option>
+          <option value=""{% if default_public_env.is_empty() %} selected{% endif %}>（自动选择）</option>
           {% for e in env_slugs %}
           <option value="{{ e.slug }}"{% if e.current %} selected{% endif %}>{{ e.name }}（{{ e.slug }}）</option>
           {% endfor %}
         </select>
-      </div>
-      <div class="field">
-        <label class="field-label" for="display_utc_offset_minutes">显示时区（分钟）<span class="en">UTC offset</span></label>
-        <input class="input" id="display_utc_offset_minutes" name="display_utc_offset_minutes" type="number" value="{{ display_utc_offset_minutes }}" required>
-        <div class="field-hint">UTC+8 是 480。</div>
-      </div>
-      <div class="field">
-        <label class="field-label" for="public_rate_limit_per_min">公开接口限流/分钟<span class="en">rate limit</span></label>
-        <input class="input" id="public_rate_limit_per_min" name="public_rate_limit_per_min" type="number" min="1" value="{{ public_rate_limit_per_min }}" required>
+        <div class="field-hint">首页矩阵默认展示的环境；只有一个环境时留空即可。</div>
       </div>
     </div>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="embed_default_lang">嵌入默认语言<span class="en">embed_default_lang</span></label>
-        <select class="input" id="embed_default_lang" name="embed_default_lang">
-          <option value="zh"{% if embed_default_lang == "zh" %} selected{% endif %}>中文</option>
-          <option value="en"{% if embed_default_lang == "en" %} selected{% endif %}>English</option>
-        </select>
-      </div>
-      <div class="field">
-        <label class="field-label" for="embed_frame_ancestors">允许嵌入站点<span class="en">frame-ancestors</span></label>
-        <input class="input mono" id="embed_frame_ancestors" name="embed_frame_ancestors" value="{{ embed_frame_ancestors }}" placeholder="*">
-        <div class="field-hint">允许哪些站点用 iframe 嵌入实时嵌入页，<span class="mono">*</span> 是任何站点。</div>
-      </div>
+    <div class="form-actions" style="margin-top:14px;">
+      <button type="submit" class="btn btn-primary-outline">保存设置</button>
     </div>
-    <label class="check"><input type="checkbox" name="public_show_models" {% if public_show_models %}checked{% endif %}> 公开输出显示模型名<span class="en" style="margin-left:4px;">默认不公开</span></label>
-  </details>
-
-  <details class="card fold">
-    <summary class="small muted">高级：自动化细节（矩阵页有主开关）</summary>
-    <div class="section-label mt14">自动化 <span class="count">Automation</span></div>
-    <div class="field-row">
-      <div class="field">
-        <label class="field-label" for="schedule">定时运行<span class="en">schedule</span></label>
-        <input class="input mono" id="schedule" name="schedule" value="{{ schedule }}" placeholder="off 或 daily@03:30">
-      </div>
-      <div class="field">
-        <label class="field-label" for="version_check_interval_mins">版本检查间隔（分钟）<span class="en">version_check</span></label>
-        <input class="input" id="version_check_interval_mins" name="version_check_interval_mins" type="number" min="5" value="{{ version_check_interval_mins }}">
-      </div>
-      <div class="field">
-        <label class="field-label" for="webhook_url">Webhook<span class="en">webhook_url</span></label>
-        <input class="input mono" id="webhook_url" name="webhook_url" value="{{ webhook_url }}" placeholder="空">
-      </div>
-      <div class="field">
-        <label class="field-label" for="contract_source_url">合同来源<span class="en">contract_source_url</span></label>
-        <input class="input mono" id="contract_source_url" name="contract_source_url" value="{{ contract_source_url }}">
-      </div>
-    </div>
-    <label class="check"><input type="checkbox" name="auto_run_on_version_change" {% if auto_run_on_version_change %}checked{% endif %}> Agent 版本变化后自动复验该行</label>
-  </details>
-
-  <div class="form-actions">
-    <button type="submit" class="btn btn-primary-outline">保存设置</button>
-    <span class="small faint">认证类键（密码哈希、TOTP 密钥）不在此表单，见上方「安全」。</span>
   </div>
 </form>
 {% endblock %}

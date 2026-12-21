@@ -3,38 +3,37 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">Agents CLI</h1>
-  <span class="page-sub">执行机器 · 只需要填写 IP，Scanner 自动发现 CLI</span>
+  <form method="post" action="/admin/agents/restore"><button class="btn btn-sm" title="仅补回缺失的预置，随后请重新扫描机器">补回缺失预置</button></form>
+  <span class="page-sub">执行机器 · Scanner 自动发现 CLI 并接入</span>
 </div>
 
 <div class="card mt18">
-  <div class="section-label" style="margin-top:0;">执行机器 <span class="count">SSH Machines</span></div>
-  <form method="post" action="/admin/machines" class="field-row" style="align-items:end;">
-    <div class="field" style="max-width:360px;">
-      <label class="field-label" for="machine-ip">机器 IP<span class="en">passwordless root SSH</span></label>
-      <input class="input mono" id="machine-ip" name="ip" placeholder="10.0.0.8" required>
-      <div class="field-hint">保存后会立即扫描 <span class="mono">/data/&lt;cli&gt;/bin</span>，发现的 CLI 自动接入并从该机器远程执行。</div>
-    </div>
-    <div class="field" style="flex:0 0 auto;">
-      <button type="submit" class="btn btn-primary-outline">添加并扫描</button>
-    </div>
+  <div class="section-label" style="margin-top:0;">执行机器 <span class="count">SSH Machines</span>
+    <span class="small muted" style="margin-left:auto;font-weight:400;text-transform:none;letter-spacing:normal;">{% if auto_sync_enabled %}自动获取已开启 · 每 {{ auto_sync_mins }} 分钟扫描{% else %}自动获取已停用{% endif %}<a href="/admin/matrix" class="muted-link" style="margin-left:6px;">调整</a></span><span class="info-tip" tabindex="0" aria-label="说明">i<span class="info-tip-body">SSH 用户默认 <span class="mono">root</span>，要求已配置密钥免密；端口留空默认 22。保存后立即扫描 <span class="mono">/data/&lt;cli&gt;/bin</span>，发现的 CLI 自动接入并从该机器远程执行。</span></span></div>
+  <form method="post" action="/admin/machines" class="machine-add">
+    <input class="input mono machine-add-ip" name="ip" placeholder="SSH IP · 10.0.0.8" aria-label="SSH IP" required>
+    <input class="input mono machine-add-port" name="port" type="number" min="1" max="65535" placeholder="22" aria-label="SSH 端口（默认 22）">
+    <input class="input machine-add-port" name="user" placeholder="root" aria-label="SSH 用户名">
+    <button type="submit" class="btn btn-primary-outline">添加并扫描</button>
   </form>
 
   {% if machines.is_empty() %}
-  <div class="empty mt14">还没有执行机器<span class="empty-hint">只需要 IP；SSH 用户固定为 root，端口 22，要求已配置密钥免密。</span></div>
+  <div class="empty mt14">还没有执行机器<span class="empty-hint">填写 SSH IP 即可；端口默认 22，用户默认 root，要求已配置密钥免密。</span></div>
   {% else %}
-  <div class="table-wrap mt14">
+  <div class="agent-tables table-wrap mt14">
     <table class="table">
       <thead><tr><th>IP</th><th>扫描状态</th><th>接入 Agents</th><th>最后扫描</th><th></th></tr></thead>
       <tbody>
         {% for m in machines %}
         <tr>
-          <td class="mono"><strong>{{ m.ip }}</strong></td>
+          <td class="mono"><strong>{{ m.user }}@{{ m.ip }}</strong>{% if m.ssh_port != 22 %}<span class="small muted">:{{ m.ssh_port }}</span>{% endif %}</td>
           <td>{% if m.status == "ok" %}<span class="badge st-pass">正常</span>{% else %}<span class="badge st-error">{{ m.status }}</span>{% endif %}</td>
           <td class="mono small">{{ m.agent_count }}</td>
           <td class="small muted">{{ m.last_scan_text }}</td>
           <td class="nowrap">
             <form method="post" action="/admin/machines" class="nav-form" style="display:inline;">
               <input type="hidden" name="ip" value="{{ m.ip }}">
+              <input type="hidden" name="port" value="{{ m.ssh_port }}">
               <button type="submit" class="btn btn-sm">重新扫描</button>
             </form>
             <form method="post" action="/admin/machines/{{ m.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除机器 {{ m.ip }} 后，关联 Agent 将不再远程执行。确定删除？">
@@ -49,23 +48,20 @@
   {% endif %}
 </div>
 
-<details class="card mt14 fold">
-  <summary class="small muted">高级：Agent 模板与手工覆盖（通常不需要配置）</summary>
-  <div class="toolbar mt14">
-    <a class="btn" href="/admin/agents/new">新建自定义 Agent</a>
-  </div>
+<div class="card mt14">
+  <div class="section-label" style="margin-top:0;">Agents <span class="count">已接入 CLI</span></div>
   {% if agents.is_empty() %}
   <div class="empty">还没有 Agent<span class="empty-hint">先添加并扫描执行机器。</span></div>
   {% else %}
-  <div class="table-wrap mt10">
+  <div class="agent-tables table-wrap mt10">
     <table class="table">
       <thead><tr><th>名称</th><th>行标识</th><th>协议</th><th>机器</th><th>远程二进制</th><th>版本</th><th>启用</th><th></th></tr></thead>
       <tbody>
         {% for a in agents %}
         <tr>
-          <td><a href="/admin/agents/{{ a.id }}"><strong>{{ a.name }}</strong></a></td>
+          <td><strong>{{ a.name }}</strong></td>
           <td class="mono small">{{ a.key }}</td>
-          <td class="small">{{ a.protocol_label }}</td>
+          <td class="small">{{ a.protocol_label }}{% if !a.public %} · 私有{% endif %}{% if a.use_tap %} · Tap{% endif %}</td>
           <td class="mono small">{% if a.machine_ip.is_empty() %}<span class="faint">未分配</span>{% else %}{{ a.machine_ip }}{% endif %}</td>
           <td class="mono small muted" style="max-width:220px;overflow-wrap:anywhere;">{{ a.binary_path }}</td>
           <td class="small mono muted">{% if a.version.is_empty() %}<span class="faint">未检测</span>{% else %}{{ a.version }}{% endif %}</td>
@@ -78,9 +74,10 @@
             </form>
           </td>
           <td class="nowrap">
-            <a class="btn btn-sm" href="/admin/agents/{{ a.id }}">编辑</a>
-            <form method="post" action="/admin/agents/{{ a.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除 Agent「{{ a.name }}」会级联删掉它的全部结果。确定删除？">
-              <button type="submit" class="btn btn-sm btn-danger">删除</button>
+            <button type="button" class="btn btn-sm" data-agent-view="/admin/agents/{{ a.id }}/view" data-agent-name="{{ a.name }}">查看</button>
+            <button type="button" class="btn btn-sm" data-agent-upgrade="/admin/agents/{{ a.id }}/upgrade" data-agent-name="{{ a.name }}" {% if a.machine_ip.is_empty() %}disabled title="未分配执行机器，无法升级"{% endif %}>升级</button>
+            <form method="post" action="/admin/agents/{{ a.id }}/delete" class="nav-form" style="display:inline;" data-confirm="停用并解绑「{{ a.name }}」会保留历史。恢复时请重新扫描机器并手动启用。确定继续？">
+              <button type="submit" class="btn btn-sm btn-danger">停用并解绑</button>
             </form>
           </td>
         </tr>
@@ -89,5 +86,15 @@
     </table>
   </div>
   {% endif %}
-</details>
+</div>
+
+<dialog id="agent-modal" class="agent-modal">
+  <div class="agent-modal-head">
+    <strong id="agent-modal-title">Agent</strong>
+    <button type="button" class="agent-modal-close" data-agent-modal-close aria-label="关闭">×</button>
+  </div>
+  <div id="agent-modal-body" class="agent-modal-body"></div>
+  <pre id="agent-modal-output" class="agent-modal-output mono" hidden></pre>
+  <div id="agent-modal-status" class="small muted mt6" hidden></div>
+</dialog>
 {% endblock %}

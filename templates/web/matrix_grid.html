@@ -1,0 +1,66 @@
+<div id="matrix-grid"><div class="card matrix-scroll" style="padding:6px 0;">
+  <table class="matrix">
+    <thead>
+      <tr>
+        <th scope="col" class="corner"><span class="small muted">Agent ＼ 供应商</span></th>
+        {% for col in live.cols %}
+        <th scope="col">
+          <div class="col-head-name">{{ col.name }}</div>
+          <div class="col-head-type">{{ col.provider_type }}</div>
+          {% if !col.target_ok %}
+          <div class="col-head-meta"><a href="/admin/providers?provider={{ col.key }}">未配置目标 →</a></div>
+          {% else %}
+          <div class="col-head-meta">{{ col.protocols_text }}</div>
+          {% endif %}
+        </th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in live.rows %}
+      <tr>
+        <th scope="row">
+          <div>{{ row.name }}</div>
+          <div class="row-head-meta">{{ row.machine }} · {{ row.protocol_short }}{% if !row.version.is_empty() %} · {{ row.version }}{% endif %}</div>
+        </th>
+        {% for cell in row.cells %}
+        <td data-provider="{{ live.cols[loop.index0].name }}">
+          <div class="cell-wrap">
+            <button type="button"
+                    class="cell-btn{% if cell.dim %} cell-dim{% endif %}"
+                    hx-get="{{ cell.drawer_url }}"
+                    hx-target="#drawer"
+                    hx-swap="innerHTML"
+                    aria-label="{{ cell.aria }}">
+              <span class="cell-state {{ cell.text_class }}">
+                <span aria-hidden="true">{{ cell.icon }}</span> {{ cell.state_label }}
+                {% if cell.stale %}<span class="stale-mark">过期{% if !cell.stale_tip.is_empty() %}<span class="stale-tip" role="tooltip">{{ cell.stale_tip }}</span>{% endif %}</span>{% endif %}
+                {% if cell.regressed %}<span class="regress-mark">回归</span>{% endif %}
+              </span>
+              <span class="cell-meta">
+                {% for dot in cell.dots %}<span class="dot {{ dot.class }}" aria-hidden="true"></span>{% endfor %}
+                {% if !cell.rel_time.is_empty() %}<span>{{ cell.rel_time }}</span>{% endif %}
+              </span>
+            </button>
+            <div class="cell-actions" role="group" aria-label="{{ cell.cell_name }} 控制">
+              {% if cell.active %}
+              <button type="button" class="cell-action cell-stop" hx-post="{{ cell.stop_url }}" hx-swap="none">停止</button>
+              {% else if cell.can_run %}
+              <button type="button" class="cell-action cell-start" hx-post="{{ cell.run_url }}" hx-swap="none">启动</button>
+              {% endif %}
+              {% if cell.native %}
+              <button type="button" class="cell-action{% if cell.auto_enabled %} cell-auto-on{% endif %}" hx-post="{{ cell.auto_url }}" hx-swap="none" title="是否允许自动调度这个格子">{% if cell.auto_enabled %}自动开{% else %}自动关{% endif %}</button>
+              {% else %}
+              <button type="button" class="cell-action cell-auto-na" disabled title="自动调度仅覆盖供应商原生 CLI 格子；此跨产品组合只能手工启动">非原生</button>
+              {% endif %}
+            </div>
+          </div>
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="small faint mt10">三个小点依次是：基础对话、工具调用、多轮续聊。列头 M/R/C/G 分别是 Messages/Responses/Chat/Gemini；格内“无 Responses”等表示当前目标声明未开放该协议。点击格子查看具体原因；使用格内按钮启动或停止，原生 CLI 格子可单独开关自动调度（默认开）。状态会通过 SSE 实时刷新。</p>
+</div>

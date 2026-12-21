@@ -724,7 +724,7 @@ pub struct ScenarioResult {
 }
 
 /// Runner and site settings, loaded from the `settings` key-value table.
-/// Secrets (admin_password_hash, admin_totp_secret) are handled by auth, not here.
+/// Secrets (admin_password_hash) are handled by auth, not here.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub concurrency: i64,
@@ -733,6 +733,10 @@ pub struct Settings {
     pub retry_backoff_secs: i64,
     pub daily_invocation_budget: i64,
     pub paused: bool,
+    /// Periodic resource refresh (machine scans + Router share syncs),
+    /// independent of the matrix master switch: inventory freshness is not
+    /// test execution.
+    pub resource_sync_enabled: bool,
     pub stale_after_days: i64,
     pub keep_sandboxes: String,
     pub artifact_retention_days: i64,
@@ -760,11 +764,18 @@ impl Default for Settings {
             retry_backoff_secs: 30,
             daily_invocation_budget: 400,
             paused: true,
+            resource_sync_enabled: true,
             stale_after_days: 60,
             keep_sandboxes: "failed".to_string(),
             artifact_retention_days: 30,
             min_free_disk_mb: 2048,
-            public_base_url: "https://validator.tokenswitch.org".to_string(),
+            // Empty means "not pinned": embed snippets and SVG footers are
+            // derived from the request's own Host, so the service works under
+            // any domain or bare IP:port without configuration. Operators can
+            // still pin a canonical public URL in settings or via
+            // `--public-base-url` when the advertised address should differ
+            // from the access address.
+            public_base_url: String::new(),
             default_public_env: String::new(),
             public_show_models: false,
             display_utc_offset_minutes: 480,

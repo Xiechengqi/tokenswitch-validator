@@ -103,18 +103,8 @@ pub fn normalize_agent_key(key: &str) -> &str {
 /// Run the remote scan. SSH authentication must already be passwordless; the
 /// command never prompts and fails closed when a key or host permission is absent.
 pub async fn scan_machine(machine: &Machine) -> Result<MachineScanReport> {
-    let mut command = tokio::process::Command::new("ssh");
+    let mut command = crate::runner::ssh::ssh_command(machine, "bash -s");
     command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-p")
-        .arg(machine.ssh_port.to_string())
-        .arg(machine.ssh_destination())
-        .arg("bash -s")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -154,18 +144,19 @@ pub fn apply_scan_to_agents(
     now: i64,
 ) -> Result<usize> {
     let tx = conn.unchecked_transaction()?;
+    let mut changed = false;
     // A rescan is authoritative for preset CLIs on this machine: if a binary
     // disappeared, the row must not continue executing stale remote evidence.
     for key in KNOWN_CLIS.iter().map(|key| normalize_agent_key(key)) {
         if report.agents.iter().any(|agent| agent.key == key) {
             continue;
         }
-        tx.execute(
+        changed |= tx.execute(
             "UPDATE agents SET enabled = 0, updated_at = ?3
              WHERE (key = ?1 OR preset_key = ?1 OR client_family = ?1)
-               AND id IN (SELECT agent_id FROM agent_machines WHERE machine_id = ?2)",
+               AND enabled=1 AND id IN (SELECT agent_id FROM agent_machines WHERE machine_id = ?2)",
             rusqlite::params![key, machine_id, now],
-        )?;
+        )? > 0;
     }
     let mut applied = 0;
     for discovered in &report.agents {
@@ -177,8 +168,24 @@ pub fn apply_scan_to_agents(
             )
             .optional()?;
         let Some(agent_id) = agent_id else { continue };
+        let assigned = crate::store::machine_for_agent(&tx, agent_id)?;
+        if assigned.as_ref().is_some_and(|m| m.id != machine_id) {
+            continue;
+        }
+        let existing = crate::store::get_agent(&tx, agent_id)?.unwrap();
+        changed |= assigned.is_none()
+            || existing.binary_path != discovered.binary_path
+            || existing.last_version != discovered.version
+            || existing.last_binary_sha256 != discovered.sha256
+            || (!existing.enabled
+                && !tx.query_row(
+                    "SELECT operator_disabled FROM agents WHERE id=?1",
+                    [agent_id],
+                    |r| r.get::<_, bool>(0),
+                )?);
+
         tx.execute(
-            "UPDATE agents SET binary_path = ?2, use_tap = 0, enabled = 1,
+            "UPDATE agents SET binary_path = ?2, use_tap = 0, enabled = NOT operator_disabled,
                last_version = ?3, last_binary_sha256 = ?4, version_checked_at = ?5, updated_at = ?5
              WHERE id = ?1",
             rusqlite::params![
@@ -196,7 +203,7 @@ pub fn apply_scan_to_agents(
         )?;
         applied += 1;
     }
-    if applied > 0 {
+    if changed {
         crate::store::bump_all_revisions(&tx)?;
     }
     tx.commit()?;
@@ -225,7 +232,7 @@ mod tests {
         let db = crate::db::Db::open_memory().unwrap();
         db.with(|conn| {
             assert!(crate::seed::seed_if_empty(conn, 1)?);
-            let machine_id = crate::store::upsert_machine(conn, "127.0.0.1", 1)?;
+            let machine_id = crate::store::upsert_machine(conn, "127.0.0.1", 22, 1)?;
             let report = MachineScanReport {
                 agents: vec![
                     DiscoveredAgent {
@@ -260,6 +267,11 @@ mod tests {
             )?;
             assert_eq!(enabled, 3);
 
+            conn.execute("UPDATE agents SET enabled=0,operator_disabled=1 WHERE key='freehand'",[])?;
+            apply_scan_to_agents(conn,machine_id,&report,3)?;
+            assert!(!conn.query_row("SELECT enabled FROM agents WHERE key='freehand'",[],|r|r.get::<_,bool>(0))?);
+            let second=crate::store::upsert_machine(conn,"192.0.2.100",22,4)?;
+            assert_eq!(apply_scan_to_agents(conn,second,&report,5)?,0);
             let rescan = MachineScanReport {
                 agents: report.agents[..1].to_vec(),
                 raw_output: String::new(),

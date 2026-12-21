@@ -363,6 +363,15 @@ fn persist_verdict(
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let mut detail = verdict.detail();
+    if let ReconcileVerdict::Matched { request_count } = verdict {
+        if job.request_ids.is_empty() {
+            detail.push_str(" · 时间窗与客户端身份推断");
+        } else if *request_count as usize > job.request_ids.len() {
+            detail.push_str(" · 请求 ID 与时间窗混合证据");
+        } else {
+            detail.push_str(" · 精确请求 ID");
+        }
+    }
     for receipt in confirmations {
         let updated = tx.execute("UPDATE scenario_results SET router_http_status=?1 WHERE cell_result_id=?2 AND terminal_request_id=?3", rusqlite::params![receipt.status, job.cell_result_id, receipt.request_id])?;
         if let Some(hint) = receipt
@@ -409,6 +418,192 @@ pub fn next_recheck_delay_secs(job: &ReconcileJob, now_secs: i64) -> Option<i64>
     }
     let idx = (job.attempts as usize).min(RECHECK_SCHEDULE_SECS.len() - 1);
     Some(RECHECK_SCHEDULE_SECS[idx])
+}
+
+// ---------------------------------------------------------------------------
+// Background worker: the database is the queue.
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Load cell results that need a reconciliation attempt right now.
+/// A row qualifies when it finished, has a share target, and its status is
+/// empty (never tried) or `pending` with the next recheck due.
+pub fn due_jobs(conn: &Connection, now: i64) -> Result<Vec<ReconcileJob>> {
+    load_jobs(conn, now, None)
+}
+
+/// A single completed legacy run selected in the admin drawer. Reading its
+/// evidence must never requeue it or change its original reconciliation.
+pub(crate) fn historical_job(conn: &Connection, cell_id: i64) -> Result<Option<ReconcileJob>> {
+    Ok(load_jobs(conn, crate::util::now_millis(), Some(cell_id))?.pop())
+}
+
+fn load_jobs(conn: &Connection, now: i64, historical: Option<i64>) -> Result<Vec<ReconcileJob>> {
+    let mut stmt = conn.prepare(
+        "SELECT cr.id, cr.environment_id, cr.share_id, e.router_url, e.read_token,
+                coalesce(nullif(cr.tested_family,''),a.client_family), cr.agent_version, coalesce(nullif(cr.tested_agent_key,''),a.router_agent_key), cr.started_at, cr.finished_at, cr.protocol,
+                EXISTS(SELECT 1 FROM cell_results other WHERE other.id!=cr.id
+                AND other.environment_id=cr.environment_id AND other.share_id=cr.share_id
+                AND other.protocol=cr.protocol AND other.started_at<=cr.finished_at
+                AND (other.finished_at IS NULL OR other.finished_at>=cr.started_at)),
+                cr.reconcile_attempts
+         FROM cell_results cr
+         JOIN environments e ON e.id = cr.environment_id
+         JOIN agents a ON a.id = cr.agent_id
+         WHERE cr.finished_at IS NOT NULL
+           AND cr.share_id != ''
+           AND e.read_token != ''
+           AND e.router_url != ''
+           AND ((?3 IS NULL AND cr.reconcile_status IN ('', 'pending')
+                 AND cr.finished_at <= ?1 AND cr.reconcile_after_ms <= ?2)
+             OR (cr.id=?3 AND cr.judgement_version=1))
+         ORDER BY cr.id DESC
+         LIMIT 50",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![now - 20_000, now, historical], |row| {
+        Ok(ReconcileJob {
+            cell_result_id: row.get(0)?,
+            environment_id: row.get(1)?,
+            share_id: row.get(2)?,
+            router_url: row.get(3)?,
+            read_token: row.get(4)?,
+            client_family: row.get(5)?,
+            client_version: row.get::<_, String>(6)?,
+            router_agent_key: row.get(7)?,
+            started_at: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+            finished_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+            first_attempt_at: row.get(9)?,
+            attempts: row.get(12)?,
+            protocol: row.get(10)?,
+            request_ids: HashMap::new(),
+            overlapping: row.get(11)?,
+            windows: Vec::new(),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut job = row?;
+        let mut stmt = conn.prepare(
+            "SELECT s.created_at,COALESCE(s.finished_at,s.created_at+s.duration_ms),s.terminal_request_id,h.request_id
+             FROM scenario_results s LEFT JOIN http_exchanges h ON s.id=h.scenario_result_id AND h.method='POST'
+             AND (h.path LIKE '%/messages' OR h.path LIKE '%/responses' OR h.path LIKE '%/chat/completions'
+                  OR h.path LIKE '%:generateContent' OR h.path LIKE '%:streamGenerateContent')
+             JOIN cell_results c ON s.cell_result_id=c.id
+             WHERE s.cell_result_id=?1 AND s.attempts>0 AND (c.judgement_version=1 OR s.process_count>0)",
+        )?;
+        let mut details = stmt.query([job.cell_result_id])?;
+        while let Some(entry) = details.next()? {
+            let Some(end) = entry.get::<_, Option<i64>>(1)? else {
+                continue;
+            };
+            let window = (entry.get(0)?, end);
+            if !job.windows.contains(&window) {
+                job.windows.push(window);
+            }
+            for index in [2, 3] {
+                if let Some(id) = entry
+                    .get::<_, Option<String>>(index)?
+                    .filter(|id| !id.is_empty())
+                {
+                    job.add_anchor(id, window);
+                }
+            }
+        }
+        out.push(job);
+    }
+    out.retain(|job| job.started_at > 0 && job.finished_at >= job.started_at);
+    Ok(out)
+}
+
+/// Resolve HTTP failures only for exact, unambiguous request IDs. This
+/// step does no writes and never holds the SQLite lock across HTTP.
+pub(crate) async fn review_logs(
+    client: &reqwest::Client,
+    job: &ReconcileJob,
+) -> Result<(ReconcileVerdict, Vec<Confirmation>)> {
+    if job.windows.is_empty() {
+        return Ok((judge(&[], job), Vec::new()));
+    }
+    let entries = query_logs(client, job).await?;
+    let verdict = judge(&entries, job);
+    let mut confirmations = Vec::new();
+    if matches!(verdict, ReconcileVerdict::Matched { .. }) {
+        for e in entries
+            .iter()
+            .filter(|e| eligible(e, job) && job.request_ids.contains_key(&e.request_id))
+        {
+            if let Some(status @ 400..=599) = e.status_code {
+                confirmations.push(Confirmation {
+                    request_id: e.request_id.clone(),
+                    status,
+                    hint: e.zen_hint.filter(|_| status == 429).map(ZenLimit::hint),
+                });
+            }
+        }
+    }
+    Ok((verdict, confirmations))
+}
+
+/// Run one reconciliation pass over all due jobs.
+pub async fn run_once(db: &Arc<crate::db::Db>, client: &reqwest::Client) -> Result<usize> {
+    let now = crate::util::now_millis();
+    let jobs = db.with(|conn| due_jobs(conn, now))?;
+    let mut processed = 0;
+    for job in jobs {
+        let (mut verdict, confirmations) = review_logs(client, &job)
+            .await
+            .unwrap_or_else(|_| (ReconcileVerdict::Pending, Vec::new()));
+        let now = crate::util::now_millis();
+        if verdict == ReconcileVerdict::Pending
+            && next_recheck_delay_secs(&job, now / 1000).is_none()
+        {
+            verdict = ReconcileVerdict::NotFound;
+        }
+        db.with(|conn| persist_verdict(conn, &job, &verdict, &confirmations, now))?;
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+/// Keep the Router read credential on the configured origin.
+pub(crate) fn log_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("tokenswitch-validator/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()?)
+}
+
+pub fn spawn_worker(
+    db: Arc<crate::db::Db>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(client) = log_client() else {
+            tracing::error!("could not initialize Router reconciliation client");
+            return;
+        };
+        loop {
+            if *cancel.borrow() {
+                return;
+            }
+            let db2 = db.clone();
+            let client2 = client.clone();
+            if let Err(error) = run_once(&db2, &client2).await {
+                tracing::warn!(error = %error, "reconcile pass failed");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -495,7 +690,10 @@ mod tests {
     fn version_normalization() {
         assert_eq!(normalize_version("v1.7.0+build5"), "1.7.0");
         let entries = vec![entry("pi", "v1.7.0+99", "pi")];
-        assert!(matches!(judge(&entries, &job()), ReconcileVerdict::Matched { .. }));
+        assert!(matches!(
+            judge(&entries, &job()),
+            ReconcileVerdict::Matched { .. }
+        ));
     }
 
     #[test]
@@ -663,7 +861,7 @@ mod tests {
             let saved: (String, String, u16) = conn.query_row("SELECT reconcile_detail,reason_code,router_http_status FROM cell_results c JOIN scenario_results s ON c.id=s.cell_result_id WHERE c.id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-            assert_eq!(saved, ("matched 2 requests".into(), "agent_error".into(), 400));
+            assert!(saved.0.starts_with("matched 2 requests · ")); assert_eq!((saved.1,saved.2),("agent_error".into(),400));
             assert_eq!(conn.query_row("SELECT reconcile_status FROM cell_results WHERE id=2", [], |r| r.get::<_, String>(0))?, "skipped");
             assert!(historical_job(conn, 1)?.is_none());
             conn.execute("UPDATE cell_results SET judgement_version=1,reconcile_detail='matched 13 requests' WHERE id=1", [])?;
@@ -705,187 +903,4 @@ mod tests {
         j.first_attempt_at = 0;
         assert_eq!(next_recheck_delay_secs(&j, 2000), None);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Background worker: the database is the queue.
-// ---------------------------------------------------------------------------
-
-use std::sync::Arc;
-use std::time::Duration;
-
-/// Load cell results that need a reconciliation attempt right now.
-/// A row qualifies when it finished, has a share target, and its status is
-/// empty (never tried) or `pending` with the next recheck due.
-pub fn due_jobs(conn: &Connection, now: i64) -> Result<Vec<ReconcileJob>> {
-    load_jobs(conn, now, None)
-}
-
-/// A single completed legacy run selected in the admin drawer. Reading its
-/// evidence must never requeue it or change its original reconciliation.
-pub(crate) fn historical_job(conn: &Connection, cell_id: i64) -> Result<Option<ReconcileJob>> {
-    Ok(load_jobs(conn, crate::util::now_millis(), Some(cell_id))?.pop())
-}
-
-fn load_jobs(conn: &Connection, now: i64, historical: Option<i64>) -> Result<Vec<ReconcileJob>> {
-    let mut stmt = conn.prepare(
-        "SELECT cr.id, cr.environment_id, cr.share_id, e.router_url, e.read_token,
-                a.client_family, cr.agent_version, a.router_agent_key, cr.started_at, cr.finished_at, cr.protocol,
-                EXISTS(SELECT 1 FROM cell_results other WHERE other.id!=cr.id
-                AND other.environment_id=cr.environment_id AND other.share_id=cr.share_id
-                AND other.protocol=cr.protocol AND other.started_at<=cr.finished_at
-                AND (other.finished_at IS NULL OR other.finished_at>=cr.started_at)),
-                cr.reconcile_attempts
-         FROM cell_results cr
-         JOIN environments e ON e.id = cr.environment_id
-         JOIN agents a ON a.id = cr.agent_id
-         WHERE cr.finished_at IS NOT NULL
-           AND cr.share_id != ''
-           AND e.read_token != ''
-           AND e.router_url != ''
-           AND ((?3 IS NULL AND cr.reconcile_status IN ('', 'pending')
-                 AND cr.finished_at <= ?1 AND cr.reconcile_after_ms <= ?2)
-             OR (cr.id=?3 AND cr.judgement_version=1))
-         ORDER BY cr.id DESC
-         LIMIT 50",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![now - 20_000, now, historical], |row| {
-        Ok(ReconcileJob {
-            cell_result_id: row.get(0)?,
-            environment_id: row.get(1)?,
-            share_id: row.get(2)?,
-            router_url: row.get(3)?,
-            read_token: row.get(4)?,
-            client_family: row.get(5)?,
-            client_version: row.get::<_, String>(6)?,
-            router_agent_key: row.get(7)?,
-            started_at: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-            finished_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-            first_attempt_at: row.get(9)?,
-            attempts: row.get(12)?,
-            protocol: row.get(10)?,
-            request_ids: HashMap::new(),
-            overlapping: row.get(11)?,
-            windows: Vec::new(),
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let mut job = row?;
-        let mut stmt = conn.prepare(
-            "SELECT s.created_at,COALESCE(s.finished_at,s.created_at+s.duration_ms),s.terminal_request_id,h.request_id
-             FROM scenario_results s LEFT JOIN http_exchanges h ON s.id=h.scenario_result_id AND h.method='POST'
-             AND (h.path LIKE '%/messages' OR h.path LIKE '%/responses' OR h.path LIKE '%/chat/completions'
-                  OR h.path LIKE '%:generateContent' OR h.path LIKE '%:streamGenerateContent')
-             JOIN cell_results c ON s.cell_result_id=c.id
-             WHERE s.cell_result_id=?1 AND s.attempts>0 AND (c.judgement_version=1 OR s.process_count>0)",
-        )?;
-        let mut details = stmt.query([job.cell_result_id])?;
-        while let Some(entry) = details.next()? {
-            let Some(end) = entry.get::<_, Option<i64>>(1)? else {
-                continue;
-            };
-            let window = (entry.get(0)?, end);
-            if !job.windows.contains(&window) {
-                job.windows.push(window);
-            }
-            for index in [2, 3] {
-                if let Some(id) = entry
-                    .get::<_, Option<String>>(index)?
-                    .filter(|id| !id.is_empty())
-                {
-                    job.add_anchor(id, window);
-                }
-            }
-        }
-        out.push(job);
-    }
-    out.retain(|job| job.started_at > 0 && job.finished_at >= job.started_at);
-    Ok(out)
-}
-
-/// Resolve HTTP failures only for exact, unambiguous request IDs. This
-/// step does no writes and never holds the SQLite lock across HTTP.
-pub(crate) async fn review_logs(
-    client: &reqwest::Client,
-    job: &ReconcileJob,
-) -> Result<(ReconcileVerdict, Vec<Confirmation>)> {
-    if job.windows.is_empty() {
-        return Ok((judge(&[], job), Vec::new()));
-    }
-    let entries = query_logs(client, job).await?;
-    let verdict = judge(&entries, job);
-    let mut confirmations = Vec::new();
-    if matches!(verdict, ReconcileVerdict::Matched { .. }) {
-        for e in entries
-            .iter()
-            .filter(|e| eligible(e, job) && job.request_ids.contains_key(&e.request_id))
-        {
-            if let Some(status @ 400..=599) = e.status_code {
-                confirmations.push(Confirmation {
-                    request_id: e.request_id.clone(),
-                    status,
-                    hint: e.zen_hint.filter(|_| status == 429).map(ZenLimit::hint),
-                });
-            }
-        }
-    }
-    Ok((verdict, confirmations))
-}
-
-/// Run one reconciliation pass over all due jobs.
-pub async fn run_once(db: &Arc<crate::db::Db>, client: &reqwest::Client) -> Result<usize> {
-    let now = crate::util::now_millis();
-    let jobs = db.with(|conn| due_jobs(conn, now))?;
-    let mut processed = 0;
-    for job in jobs {
-        let (mut verdict, confirmations) = review_logs(client, &job)
-            .await
-            .unwrap_or_else(|_| (ReconcileVerdict::Pending, Vec::new()));
-        let now = crate::util::now_millis();
-        if verdict == ReconcileVerdict::Pending
-            && next_recheck_delay_secs(&job, now / 1000).is_none()
-        {
-            verdict = ReconcileVerdict::NotFound;
-        }
-        db.with(|conn| persist_verdict(conn, &job, &verdict, &confirmations, now))?;
-        processed += 1;
-    }
-    Ok(processed)
-}
-
-/// Keep the Router read credential on the configured origin.
-pub(crate) fn log_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("tokenswitch-validator/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()?)
-}
-
-pub fn spawn_worker(db: Arc<crate::db::Db>, mut cancel: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let Ok(client) = log_client() else {
-            tracing::error!("could not initialize Router reconciliation client");
-            return;
-        };
-        loop {
-            if *cancel.borrow() {
-                return;
-            }
-            let db2 = db.clone();
-            let client2 = client.clone();
-            if let Err(error) = run_once(&db2, &client2).await {
-                tracing::warn!(error = %error, "reconcile pass failed");
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
-                        return;
-                    }
-                }
-            }
-        }
-    })
 }

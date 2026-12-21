@@ -30,6 +30,13 @@
 //! - **Master switch (总开关)**: while `paused` is set the whole tick is a
 //!   no-op; nothing new is scheduled (§6.2). Cells already running finish on
 //!   their own, which is the runner's business, not this module's.
+//! - **Native pairs only (原生搭配)**: automatic execution is restricted to
+//!   cells where the agent is the provider's own product CLI, derived by name
+//!   (`matrix::is_native_pair` — `claude_oauth` × `claude-code`, `codex_oauth`
+//!   × `codex`, …). Cross-product cells never auto-run, however they are
+//!   manually startable. Native pairs are enrolled by default; a
+//!   `cell_controls` row with `auto_enabled = false` is the operator's
+//!   per-cell opt-out.
 //! - **Avoidance (防重入/避让)**: a cell whose latest result row is still
 //!   queued/running is never re-enqueued, and neither is a cell this process
 //!   already auto-enqueued that has not started yet.
@@ -64,8 +71,7 @@ use crate::models::{
     Agent, CellResult, Environment, Provider, Scenario, Settings, Target, Trigger,
 };
 use crate::runner::orchestrator::{CancellationToken, CellRunRequest, Orchestrator};
-use crate::runner::template::{render_args, TemplateContext};
-use crate::runner::version::detect_version;
+
 use crate::store;
 use crate::util;
 
@@ -213,7 +219,7 @@ pub fn diagonal_positions(rows: usize, cols: usize) -> Vec<(usize, usize)> {
 /// Worst-case invocation cost of one cell, per §6.2: every CLI start counts
 /// once, a multi-turn continuation counts twice, and an inconclusive attempt
 /// may be retried up to `retry_on_error` extra times.
-fn estimate_cell_invocations(scenarios: &[Scenario], retry_on_error: i64) -> i64 {
+pub(crate) fn estimate_cell_invocations(scenarios: &[Scenario], retry_on_error: i64) -> i64 {
     let attempts_per_scenario = 1 + retry_on_error.max(0);
     let per_attempt: i64 = scenarios
         .iter()
@@ -250,7 +256,12 @@ fn is_stale_due(
     if latest.status.is_active() {
         return false;
     }
-    if !matrix::is_stale_result(latest, agent, settings, "", now) {
+    if !matrix::staleness_reasons(latest, agent, settings, "", now)
+        .iter()
+        .any(|reason| {
+            settings.auto_run_on_version_change || matches!(reason, matrix::StaleReason::Age { .. })
+        })
+    {
         return false;
     }
     now.saturating_sub(latest.created_at) >= cooldown_ms
@@ -261,13 +272,17 @@ type CellKey = (i64, i64, i64); // (environment_id, agent_id, provider_id)
 /// One tick's worth of loaded state: the cross-environment rows every
 /// scheduling decision needs, read once so the whole cycle is consistent.
 struct Snapshot {
+    contexts: HashMap<CellKey, String>,
     settings: Settings,
     environments: Vec<Environment>,
     agents: Vec<Agent>,
     providers: Vec<Provider>,
     targets: Vec<Target>,
-    /// Cells explicitly enrolled in automatic execution.
-    auto_cells: HashSet<(i64, i64, i64)>,
+    /// Explicit per-cell automation states, keyed like [`CellKey`]. Absence
+    /// means the native-pair default applies: native pairs are enrolled,
+    /// non-native pairs never auto-run. A stored `false` is the operator's
+    /// per-cell opt-out.
+    auto_states: HashMap<(i64, i64, i64), bool>,
     /// Latest result row per cell, keyed the same way as [`CellKey`].
     latest: HashMap<CellKey, CellResult>,
     invocations_used_today: i64,
@@ -281,6 +296,8 @@ pub struct TickReport {
     pub paused: bool,
     pub disk_blocked: bool,
     pub version_checked: usize,
+    pub machines_scanned: usize,
+    pub router_synced: usize,
     pub version_changed: usize,
     pub daily_fired: bool,
     pub enqueued: usize,
@@ -299,6 +316,9 @@ pub struct Scheduler {
     /// its run actually starts and writes the initial rows. Entries are
     /// garbage-collected when the run shows up or after a hard TTL.
     pending_auto: StdMutex<HashMap<CellKey, i64>>,
+    /// Shared application state for the resource-refresh phase; `None` in
+    /// scheduler unit tests, which exercise matrix scheduling only.
+    app: Option<Arc<crate::AppState>>,
 }
 
 impl Scheduler {
@@ -312,7 +332,16 @@ impl Scheduler {
             orchestrator,
             config,
             pending_auto: StdMutex::new(HashMap::new()),
+            app: None,
         }
+    }
+
+    /// Attach the shared application state, enabling the resource-refresh
+    /// phase (periodic machine scans and Router share syncs). Tests that
+    /// exercise only matrix scheduling leave it unset; the phase then no-ops.
+    pub fn with_app(mut self, app: Arc<crate::AppState>) -> Self {
+        self.app = Some(app);
+        self
     }
 
     /// Spawn the scheduler loop on the current Tokio runtime. The task exits
@@ -372,13 +401,70 @@ impl Scheduler {
     /// configuration change applies from the next tick onward.
     pub async fn tick(&self) -> Result<TickReport> {
         let now = self.config.clock.now_millis();
+        let root = self.orchestrator.data_dir().to_owned();
+        let db = self.db.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || crate::retention::sweep(&db, &root, now)).await?
+        {
+            tracing::warn!(%error,"artifact maintenance failed");
+        }
+        let report = self.tick_inner().await?;
+        let reason = if report.disk_blocked {
+            "磁盘空间不足，已暂停新增任务"
+        } else if report.budget_blocked > 0 {
+            "今日剩余预算不足，部分任务未排队"
+        } else {
+            ""
+        };
+        self.db_call(move |conn| {
+            if store::get_setting(conn, "scheduler_pause_reason")?.unwrap_or_default() != reason {
+                store::set_setting(conn, "scheduler_pause_reason", reason)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(report)
+    }
+
+    async fn tick_inner(&self) -> Result<TickReport> {
+        let now = self.config.clock.now_millis();
         let (_, minute_of_day) = self.config.clock.local_time(now);
         let day_start = self.config.clock.local_day_start_millis(now);
         let mut report = TickReport::default();
 
+        if self
+            .orchestrator
+            .maintenance
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(report);
+        }
         let mut snapshot = self.load_snapshot(day_start).await?;
         let settings = snapshot.settings.clone();
 
+        // Resource refresh runs before the master-switch gate: machine scans
+        // and Router share syncs are read-only inventory discovery, not test
+        // execution. An operator who paused automatic test runs still wants
+        // share cards and machine CLIs fresh for manual work; the phase has
+        // its own switch for fleets that must stay fully silent.
+        if settings.resource_sync_enabled {
+            if let Some(app) = self.app.clone() {
+                let interval_ms = settings
+                    .version_check_interval_mins
+                    .max(1)
+                    .saturating_mul(MILLIS_PER_MINUTE);
+                self.refresh_machines(&app, interval_ms, now, &mut report)
+                    .await;
+                self.refresh_router_shares(&app, interval_ms, now, &mut report)
+                    .await;
+                snapshot = self.load_snapshot(day_start).await?;
+                if app.service_action.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(report);
+                }
+            }
+        }
+
+        let settings = snapshot.settings.clone();
         // 总开关: paused means the whole cycle is a no-op (§6.2).
         if settings.paused {
             report.paused = true;
@@ -404,11 +490,7 @@ impl Scheduler {
         } else {
             settings.default_scenarios.clone()
         };
-        let cooldown_ms = self
-            .config
-            .auto_cooldown
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
+        let cooldown_ms = self.config.auto_cooldown.as_millis().min(i64::MAX as u128) as i64;
         let mut budget_used = snapshot.invocations_used_today;
         let budget = settings.daily_invocation_budget;
         let cell_cost = estimate_cell_invocations(&scenarios, settings.retry_on_error);
@@ -431,8 +513,28 @@ impl Scheduler {
             .cloned()
             .collect();
         for agent in agents_to_check {
+            let _guard = if let Some(app) = &self.app {
+                let Ok(guard) = app.begin_import().await else {
+                    return Ok(report);
+                };
+                Some(guard)
+            } else {
+                None
+            };
+            let id = agent.id;
+            // A scan or detach may have replaced the placement since this tick started.
+            let Some(current) = self.db_call(move |c| store::get_agent(c, id)).await? else {
+                continue;
+            };
+            if !current.enabled || current.binary_path != agent.binary_path {
+                continue;
+            }
             report.version_checked += 1;
-            match detect_agent_version(&agent).await {
+            let machine = self
+                .db_call(move |conn| store::machine_for_agent(conn, id))
+                .await?;
+            match crate::runner::orchestrator::detect_agent_version(&agent, machine.as_ref()).await
+            {
                 Ok(detected) => {
                     let changed = detected.version != agent.last_version
                         || detected.binary_sha256 != agent.last_binary_sha256;
@@ -448,8 +550,7 @@ impl Scheduler {
                         // Later phases of this tick must compare evidence
                         // against the NEW fingerprint; refresh the snapshot
                         // copy in place.
-                        if let Some(row) =
-                            snapshot.agents.iter_mut().find(|row| row.id == agent.id)
+                        if let Some(row) = snapshot.agents.iter_mut().find(|row| row.id == agent.id)
                         {
                             row.last_version = detected.version.clone();
                             row.last_binary_sha256 = detected.binary_sha256.clone();
@@ -549,10 +650,12 @@ impl Scheduler {
             let providers = store::list_providers(conn)?;
             let targets = store::list_targets(conn)?;
             let mut latest = HashMap::new();
-            let mut auto_cells = HashSet::new();
+            let mut auto_states = HashMap::new();
             for environment in &environments {
-                for (agent_id, provider_id) in store::cell_auto_map(conn, environment.id)? {
-                    auto_cells.insert((environment.id, agent_id, provider_id));
+                for ((agent_id, provider_id), enabled) in
+                    store::cell_auto_states(conn, environment.id)?
+                {
+                    auto_states.insert((environment.id, agent_id, provider_id), enabled);
                 }
                 for result in store::latest_cell_results(conn, environment.id)? {
                     latest.insert(
@@ -565,21 +668,26 @@ impl Scheduler {
             // continuations count double (§6.2). `attempts` is exact even for
             // zero-attempt rows, which contribute nothing.
             let invocations_used_today: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(attempts * CASE WHEN scenario = 'multi_turn' THEN 2 ELSE 1 END), 0)
-                   FROM scenario_results
-                  WHERE created_at >= ?1",
+                "SELECT coalesce(sum(units),0) FROM invocation_debits WHERE at>=?1",
                 [day_start],
                 |row| row.get(0),
             )?;
             let last_daily_fire =
                 store::get_setting(conn, LAST_DAILY_FIRE_KEY)?.unwrap_or_default();
+            let contexts = conn
+                .prepare(
+                    "SELECT environment_id,agent_id,provider_id,context FROM execution_contexts",
+                )?
+                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             Ok(Snapshot {
+                contexts,
                 settings,
                 environments,
                 agents,
                 providers,
                 targets,
-                auto_cells,
+                auto_states,
                 latest,
                 invocations_used_today,
                 last_daily_fire,
@@ -588,10 +696,186 @@ impl Scheduler {
         .await
     }
 
-    /// Drop pending entries whose enqueued run has since started (the database
-    /// shows a row created after the enqueue) or that are older than the hard
-    /// TTL. Runs that failed before writing their initial rows therefore
-    /// become retryable after the TTL instead of never.
+    /// Scan due machines over SSH and apply discoveries to the agent roster.
+    /// One bad machine never blocks the others; failures are recorded as the
+    /// machine's scan status so the UI shows what happened.
+    async fn refresh_machines(
+        &self,
+        app: &Arc<crate::AppState>,
+        interval_ms: i64,
+        now: i64,
+        report: &mut TickReport,
+    ) {
+        let Ok(_guard) = app.begin_import().await else {
+            return;
+        };
+        let machines = match self.db_call(crate::store::list_machines).await {
+            Ok(machines) => machines,
+            Err(error) => {
+                tracing::warn!(error = %error, "resource refresh: list machines failed");
+                return;
+            }
+        };
+        for machine in machines {
+            let due = match machine.last_scan_at {
+                None => true,
+                Some(scanned_at) => now.saturating_sub(scanned_at) >= interval_ms,
+            };
+            if !due {
+                continue;
+            }
+            report.machines_scanned += 1;
+            match crate::machines::scan_machine(&machine).await {
+                Ok(scan) => {
+                    let scan_json =
+                        serde_json::to_string(&scan).unwrap_or_else(|_| "{}".to_string());
+                    let count = scan.agents.len();
+                    let machine_id = machine.id;
+                    let applied = app
+                        .db(move |conn| {
+                            crate::store::update_machine_scan(
+                                conn, machine_id, "ok", &scan_json, now,
+                            )?;
+                            crate::machines::apply_scan_to_agents(conn, machine_id, &scan, now)
+                        })
+                        .await;
+                    match applied {
+                        Ok(applied) => {
+                            tracing::info!(
+                                machine = %machine.ip,
+                                count,
+                                applied,
+                                "resource refresh: machine scanned"
+                            );
+                            self.write_audit(
+                                "machine_auto_scanned",
+                                serde_json::json!({"machine": machine.ip, "agents_discovered": count, "applied": applied}),
+                                now,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(machine = %machine.ip, error = %error, "resource refresh: apply scan failed");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(machine = %machine.ip, error = %error, "resource refresh: machine scan failed");
+                    let machine_id = machine.id;
+                    let detail = format!("{error:#}");
+                    let _ = app
+                        .db(move |conn| {
+                            crate::store::update_machine_scan(
+                                conn, machine_id, "error", &detail, now,
+                            )
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Re-sync Router share cards for every environment that holds a refresh
+    /// session and is due. Rotation and persistence semantics are exactly
+    /// those of the manual button — the same import pipeline runs.
+    async fn refresh_router_shares(
+        &self,
+        app: &Arc<crate::AppState>,
+        interval_ms: i64,
+        now: i64,
+        report: &mut TickReport,
+    ) {
+        let Ok(_guard) = app.begin_import().await else {
+            return;
+        };
+        let environments = match self.db_call(crate::store::list_environments).await {
+            Ok(envs) => envs,
+            Err(error) => {
+                tracing::warn!(error = %error, "resource refresh: list environments failed");
+                return;
+            }
+        };
+        let web_state = crate::web::WebState { app: app.clone() };
+        for env in environments {
+            if env.router_url.trim().is_empty() {
+                continue;
+            }
+            let env_id = env.id;
+            let has_session = match app
+                .db(move |conn| {
+                    crate::store::get_setting(
+                        conn,
+                        &crate::web::crud::router_refresh_token_key(env_id),
+                    )
+                })
+                .await
+            {
+                Ok(token) => token.map(|t| !t.trim().is_empty()).unwrap_or(false),
+                Err(_) => false,
+            };
+            if !has_session {
+                continue;
+            }
+            let last_sync = match app
+                .db(move |conn| {
+                    crate::store::get_setting(
+                        conn,
+                        &crate::web::crud::router_last_sync_at_key(env_id),
+                    )
+                })
+                .await
+            {
+                Ok(raw) => raw
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .unwrap_or(0),
+                Err(_) => 0,
+            };
+            if last_sync > 0 && now.saturating_sub(last_sync) < interval_ms {
+                continue;
+            }
+            match crate::web::crud::connect_and_import_with_refresh(&web_state, env_id).await {
+                Ok(import) => {
+                    report.router_synced += 1;
+                    crate::web::crud::record_router_sync(
+                        &web_state,
+                        env_id,
+                        "ok",
+                        "定时自动获取成功",
+                    )
+                    .await;
+                    tracing::info!(
+                        env = %env.slug,
+                        created = import.cards_created,
+                        updated = import.cards_updated,
+                        "resource refresh: router shares synced"
+                    );
+                    self.write_audit(
+                        "environment_router_auto_synced",
+                        serde_json::json!({"environment": env.slug, "cards_created": import.cards_created, "cards_updated": import.cards_updated, "targets_refreshed": import.targets_refreshed, "skipped": import.skipped.len()}),
+                        now,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    crate::web::crud::record_router_sync(
+                        &web_state,
+                        env_id,
+                        "error",
+                        "定时自动获取失败；详情见审计日志",
+                    )
+                    .await;
+                    tracing::warn!(env = %env.slug, error = %format!("{error:#}"), "resource refresh: router sync failed");
+                    self.write_audit(
+                        "environment_router_auto_sync_failed",
+                        serde_json::json!({"environment": env.slug, "error": format!("{error:#}")}),
+                        now,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     fn gc_pending_auto(&self, snapshot: &Snapshot, now: i64) {
         let Ok(mut pending) = self.pending_auto.lock() else {
             return;
@@ -669,8 +953,18 @@ impl Scheduler {
                 }
                 let job =
                     CellRunRequest::new(environment.id, agent_id, provider_id, scenarios.to_vec())
-                        .with_trigger(trigger);
-                if let Err(error) = self.orchestrator.enqueue_job(job) {
+                        .with_trigger(trigger)
+                        .with_context(
+                            snapshot
+                                .contexts
+                                .get(&(environment.id, agent_id, provider_id))
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                if let Err(error) = self
+                    .orchestrator
+                    .enqueue_for_day(job, self.config.clock.local_day_start_millis(now))
+                {
                     tracing::warn!(error = %error, "scheduler failed to enqueue cell");
                     continue;
                 }
@@ -733,17 +1027,22 @@ impl Scheduler {
         let mut due_positions: HashSet<(usize, usize)> = HashSet::new();
         for (row, agent) in agents.iter().enumerate() {
             for (col, provider) in providers.iter().enumerate() {
-                let target = targets_by_pair
-                    .get(&(provider.id, environment.id))
-                    .copied();
+                let target = targets_by_pair.get(&(provider.id, environment.id)).copied();
                 let availability = matrix::cell_availability(environment, agent, target);
                 if availability != CellAvailability::Runnable {
                     continue;
                 }
                 let key = (environment.id, agent.id, provider.id);
-                // Automatic execution is strictly opt-in per cell. The global
-                // scheduler switch alone never arms a matrix cell.
-                if !snapshot.auto_cells.contains(&key) {
+                // Automatic execution is restricted to native pairs — the
+                // provider's own product CLI (see `matrix::is_native_pair`).
+                // Cross-product cells never auto-run; they remain manually
+                // startable.
+                if !matrix::is_native_pair(agent, provider) {
+                    continue;
+                }
+                // Native pairs are enrolled by default; a stored `false` is
+                // the operator's explicit per-cell opt-out.
+                if snapshot.auto_states.get(&key) == Some(&false) {
                     continue;
                 }
                 if self.pending_contains(&key) {
@@ -758,14 +1057,9 @@ impl Scheduler {
                     // path applying freshness as a positive requirement plus
                     // the cooldown frequency guardrail: it revalidates cells
                     // that are stale or never ran.
-                    Trigger::Stale => is_stale_due(
-                        true,
-                        latest,
-                        agent,
-                        &snapshot.settings,
-                        now,
-                        cooldown_ms,
-                    ),
+                    Trigger::Stale => {
+                        is_stale_due(true, latest, agent, &snapshot.settings, now, cooldown_ms)
+                    }
                     // A version change revalidates exactly the evidence the
                     // change expired: cells with no result or a stale one.
                     // Cells already fresh on the new fingerprint stay put.
@@ -883,22 +1177,11 @@ impl Scheduler {
 
 /// Probe the agent exactly like the orchestrator does before a cell run:
 /// render `version_args` with the empty context, fall back to `--version`.
-async fn detect_agent_version(agent: &Agent) -> Result<crate::runner::version::DetectedVersion> {
-    let args = render_args(&agent.version_args, &TemplateContext::default())
-        .context("parse agent version_args")?;
-    let args = if args.is_empty() {
-        vec!["--version".to_string()]
-    } else {
-        args
-    };
-    detect_version(Path::new(&agent.binary_path), &args).await
-}
-
 /// Free space of the filesystem holding `path`, in MiB. Unknown on non-unix
 /// platforms or when the probe fails; an unknown value never blocks
 /// scheduling, matching the "reject new runs" semantics of §6.1 where only a
 /// positively low reading matters.
-fn free_disk_mb(path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_mb(path: &Path) -> Option<u64> {
     free_disk_mb_impl(path)
 }
 
@@ -912,7 +1195,7 @@ fn free_disk_mb_impl(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
     Some(free / (1024 * 1024))
 }
 
@@ -1109,22 +1392,16 @@ mod tests {
                         store::insert_environment(conn, &test_env("test", allow_inference), now)?;
                     let agent_id =
                         store::insert_agent(conn, &test_agent("agent-a", Some(now)), now)?;
-                    let provider_id = store::insert_provider(conn, &test_provider("prov-a"), now)?;
+                    // The provider key matches the agent's client family, so
+                    // the pair is native (`agent-a` × `agent-a_oauth`) and is
+                    // enrolled in automatic scheduling by default — no
+                    // cell_controls row needed.
+                    let provider_id = store::insert_provider(conn, &test_provider("agent-a"), now)?;
                     store::insert_target(conn, &test_target(provider_id, environment_id), now)?;
                     // Free disk is effectively unbounded for tests unless one
                     // deliberately exercises the disk guardrail.
                     store::set_setting(conn, "min_free_disk_mb", "0")?;
-                    // The product default is manual-only. Scheduler behavior tests
-                    // opt in explicitly, exactly as an operator would.
                     store::set_setting(conn, "paused", "false")?;
-                    store::set_cell_auto_enabled(
-                        conn,
-                        environment_id,
-                        agent_id,
-                        provider_id,
-                        true,
-                        now,
-                    )?;
                     Ok::<_, anyhow::Error>((environment_id, agent_id, provider_id))
                 })
                 .unwrap();
@@ -1337,8 +1614,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_version_trigger_survives_cooldown() {
+        let fixture = Fixture::new();
+        fixture.insert_result(
+            fixture.clock.now_millis() - MILLIS_PER_DAY - 1,
+            "pass",
+            "0.9.0",
+        );
+        assert_eq!(fixture.scheduler.tick().await.unwrap().enqueued, 0);
+    }
+
+    #[tokio::test]
     async fn version_mismatch_makes_result_stale_and_due() {
         let fixture = Fixture::new();
+        fixture
+            .db
+            .with(|c| store::set_setting(c, "auto_run_on_version_change", "1"))
+            .unwrap();
         let now = fixture.clock.now_millis();
         // Fresh by age, but recorded with an agent version that no longer
         // matches — exactly the §3.3/§6.10 expiry semantics. Created more
@@ -1371,6 +1663,10 @@ mod tests {
     #[tokio::test]
     async fn cooldown_suppresses_immediate_refire_and_expires() {
         let fixture = Fixture::new();
+        fixture
+            .db
+            .with(|c| store::set_setting(c, "auto_run_on_version_change", "1"))
+            .unwrap();
         let now = fixture.clock.now_millis();
         // Pathological case: the newest row is 12 h old and stale by version
         // mismatch. Without the cooldown every tick would re-enqueue it; the
@@ -1758,13 +2054,12 @@ mod tests {
         let report = fixture.scheduler.tick().await.unwrap();
         assert_eq!(report.version_checked, 1);
         assert_eq!(report.version_changed, 1);
-        assert_eq!(
-            report.enqueued, 1,
-            "version-change revalidation of the row"
-        );
+        assert_eq!(report.enqueued, 1, "version-change revalidation of the row");
         let audits = fixture.audit_details();
-        assert!(audits.iter().any(|(action, detail)| action == "schedule_batch"
-            && detail.contains("\"kind\":\"version_change\"")));
+        assert!(audits
+            .iter()
+            .any(|(action, detail)| action == "schedule_batch"
+                && detail.contains("\"kind\":\"version_change\"")));
         // The fingerprint is persisted and the sighting recorded (§6.10).
         let agent_id = fixture.agent_id;
         fixture
@@ -1860,7 +2155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_scan_is_inert_without_per_cell_opt_in() {
+    async fn non_native_cells_are_never_auto_scheduled() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -1869,14 +2164,17 @@ mod tests {
         let db = Arc::new(Db::open_memory().unwrap());
         db.with(|conn| {
             let environment_id = store::insert_environment(conn, &test_env("manual", true), now)?;
+            // `agent-a` × `prov-a_oauth` is a cross-product pair: the stem
+            // `prov-a` matches neither the family `agent-a` exactly nor at a
+            // hyphen boundary.
             let agent_id = store::insert_agent(conn, &test_agent("agent-a", Some(now)), now)?;
             let provider_id = store::insert_provider(conn, &test_provider("prov-a"), now)?;
             store::insert_target(conn, &test_target(provider_id, environment_id), now)?;
             store::set_setting(conn, "min_free_disk_mb", "0")?;
-            // Even with the global automatic switch on, no individual cell is
-            // enrolled until the operator enables it from the matrix.
             store::set_setting(conn, "paused", "false")?;
-            let _ = (agent_id, provider_id);
+            // Even a leftover explicit opt-in row cannot arm a non-native
+            // cell: the native-pair restriction is hard, not a default.
+            store::set_cell_auto_enabled(conn, environment_id, agent_id, provider_id, true, now)?;
             Ok(())
         })
         .unwrap();
@@ -1885,14 +2183,51 @@ mod tests {
             data_dir,
             OrchestratorConfig::default(),
         ));
-        let scheduler = Scheduler::new(
-            db,
-            orchestrator,
-            scheduler_config(clock),
-        );
+        let scheduler = Scheduler::new(db, orchestrator, scheduler_config(clock));
         let report = scheduler.tick().await.unwrap();
         assert_eq!(report.enqueued, 0);
         drop(temp);
+    }
+
+    #[tokio::test]
+    async fn native_pair_opt_out_blocks_and_reenable_restores_scheduling() {
+        let fixture = Fixture::new();
+        let now = fixture.clock.now_millis();
+        // The operator opts the native cell out before the first tick. The
+        // never-run cell would otherwise be due immediately, so nothing
+        // enqueued can only be the opt-out at work.
+        fixture
+            .db
+            .with(move |conn| {
+                store::set_cell_auto_enabled(
+                    conn,
+                    fixture.environment_id,
+                    fixture.agent_id,
+                    fixture.provider_id,
+                    false,
+                    now,
+                )
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 0);
+
+        // Re-enabling restores the default behavior.
+        fixture
+            .db
+            .with(move |conn| {
+                store::set_cell_auto_enabled(
+                    conn,
+                    fixture.environment_id,
+                    fixture.agent_id,
+                    fixture.provider_id,
+                    true,
+                    now,
+                )
+            })
+            .unwrap();
+        let report = fixture.scheduler.tick().await.unwrap();
+        assert_eq!(report.enqueued, 1);
     }
 
     // ---------- ordering across a matrix ----------
@@ -1907,46 +2242,26 @@ mod tests {
         let db = Arc::new(Db::open_memory().unwrap());
         db.with(|conn| {
             let environment_id = store::insert_environment(conn, &test_env("multi", true), now)?;
-            for (idx, key) in ["agent-a", "agent-b"].iter().enumerate() {
+            // Matching names: agent `alpha` × provider `alpha_oauth` and
+            // `beta` × `beta_oauth` are the two native pairs of this 2×2
+            // matrix; the cross combinations are never auto-scheduled.
+            for (idx, key) in ["alpha", "beta"].iter().enumerate() {
                 let mut agent = test_agent(key, Some(now));
                 agent.sort_order = idx as i64;
                 store::insert_agent(conn, &agent, now)?;
-            }
-            for (idx, key) in ["prov-a", "prov-b"].iter().enumerate() {
                 let mut provider = test_provider(key);
                 provider.sort_order = idx as i64;
                 store::insert_provider(conn, &provider, now)?;
             }
-            let provider_a: i64 =
-                conn.query_row("SELECT id FROM providers WHERE key = 'prov-a'", [], |r| {
-                    r.get(0)
-                })?;
-            let provider_b: i64 =
-                conn.query_row("SELECT id FROM providers WHERE key = 'prov-b'", [], |r| {
-                    r.get(0)
-                })?;
-            for provider in [provider_a, provider_b] {
-                store::insert_target(conn, &test_target(provider, environment_id), now)?;
+            for key in ["alpha", "beta"] {
+                let provider_id: i64 =
+                    conn.query_row("SELECT id FROM providers WHERE key = ?1", [key], |row| {
+                        row.get(0)
+                    })?;
+                store::insert_target(conn, &test_target(provider_id, environment_id), now)?;
             }
             store::set_setting(conn, "min_free_disk_mb", "0")?;
             store::set_setting(conn, "paused", "false")?;
-            for agent_key in ["agent-a", "agent-b"] {
-                let agent_id: i64 = conn.query_row(
-                    "SELECT id FROM agents WHERE key = ?1",
-                    [agent_key],
-                    |row| row.get(0),
-                )?;
-                for provider_id in [provider_a, provider_b] {
-                    store::set_cell_auto_enabled(
-                        conn,
-                        environment_id,
-                        agent_id,
-                        provider_id,
-                        true,
-                        now,
-                    )?;
-                }
-            }
             Ok(())
         })
         .unwrap();
@@ -1962,9 +2277,10 @@ mod tests {
         ));
 
         let report = scheduler.tick().await.unwrap();
-        // A 2×2 fully runnable, never-run matrix: all four cells in one batch.
-        assert_eq!(report.enqueued, 4);
-        assert_eq!(orchestrator.queue_len().unwrap(), 4);
+        // All four cells are runnable and never ran, but only the two native
+        // diagonal pairs are eligible for automatic scheduling.
+        assert_eq!(report.enqueued, 2);
+        assert_eq!(orchestrator.queue_len().unwrap(), 2);
         let audits = db
             .with(|conn| {
                 let mut stmt =
@@ -1974,7 +2290,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(audits.len(), 1, "one audit row for the single environment");
-        assert!(audits[0].contains("\"cells\":4"));
+        assert!(audits[0].contains("\"cells\":2"));
         drop(temp);
     }
 }

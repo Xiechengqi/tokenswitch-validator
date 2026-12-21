@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">供应商</h1>
-  <span class="page-sub">Providers · 点击 Share 卡片选择用哪个 Share 做测试</span>
+  <span class="page-sub">连接 Router → 同步目录 → 选择目标 → 扫描 CLI → 允许推理并首测</span>
 </div>
 
 {% if sync_failed %}
@@ -11,12 +11,17 @@
 {% endif %}
 
 <div class="toolbar">
+  {% if routers.is_empty() %}
   <a class="btn" href="/admin/environments/new">添加 Router</a>
-  <a class="btn btn-ghost" href="/admin/providers/new">新建供应商</a>
+  {% else %}
+  <span class="btn disabled" aria-disabled="true" title="只支持一个 Router 连接；如需更换请先删除现有连接">添加 Router</span>
+  {% endif %}
 </div>
 
 <div class="card mt18">
-  <div class="section-label" style="margin-top:0;">Router 连接 <span class="count">{{ routers.len() }}</span></div>
+  <div class="section-label" style="margin-top:0;">Router 连接 <span class="count">{{ routers.len() }}</span>
+    <span class="small muted" style="margin-left:auto;font-weight:400;text-transform:none;letter-spacing:normal;">{% if auto_sync_enabled %}自动获取已开启 · 每 {{ auto_sync_mins }} 分钟同步 Share 卡片{% else %}自动获取已停用{% endif %}<a href="/admin/matrix" class="muted-link" style="margin-left:6px;">调整</a></span>
+  </div>
 
   {% if routers.is_empty() %}
   <div class="empty mt14">
@@ -40,7 +45,7 @@
             <div class="small faint">设备 <span class="mono">{{ r.device_label }}</span></div>
           </td>
           <td><span class="badge {{ r.session_class }}">{{ r.session_label }}</span></td>
-          <td class="small nowrap"><span class="mono">{{ r.card_count }}</span> 卡片 / <span class="mono">{{ r.target_count }}</span> 目标</td>
+          <td class="small nowrap"><span class="mono">{{ r.provider_count }} 供应商 / {{ r.card_count }}</span> 卡片 / <span class="mono">{{ r.target_count }}</span> 目标</td>
           <td>
             <span class="badge {{ r.last_sync_class }}">{{ r.last_sync_label }}</span>
             <div class="small muted mt6">{{ r.last_sync_text }}</div>
@@ -52,6 +57,9 @@
             </form>
             {% if !r.can_sync %}<a class="btn btn-sm" href="/admin/environments/{{ r.id }}">密码重连</a>{% endif %}
             <a class="btn btn-sm btn-ghost" href="/admin/environments/{{ r.id }}">编辑</a>
+            <form method="post" action="/admin/environments/{{ r.id }}/delete" class="nav-form" style="display:inline;" data-confirm="删除 Router「{{ r.name }}」会级联删掉它的全部 Share 卡片、目标和测试结果。确定删除？">
+              <button type="submit" class="btn btn-sm btn-danger">删除</button>
+            </form>
           </td>
         </tr>
         {% endfor %}
@@ -64,12 +72,12 @@
 {% if tabs.is_empty() %}
 <div class="empty mt18">
   还没有供应商
-  <span class="empty-hint">正常安装时种子数据会写入预设供应商；也可以从<a href="/admin/providers/new">新建供应商</a>开始。</span>
+  <span class="empty-hint">在上方添加 Router 并连接导入后，可测试的供应商会自动出现在这里。</span>
 </div>
 {% else %}
 <nav class="ptab-row" aria-label="供应商">
   {% for t in tabs %}
-  <a class="ptab{% if t.active %} active{% endif %}{% if !t.enabled %} ptab-disabled{% endif %}" href="{{ t.url }}"{% if t.active %} aria-current="page"{% endif %}>
+  <a class="ptab{% if t.active %} active{% endif %}{% if !t.enabled %} ptab-disabled{% endif %}" data-provider="{{ t.key }}" href="{{ t.url }}"{% if t.active %} aria-current="page"{% endif %}>
     <span class="ptab-logo">{{ t.logo_html|safe }}</span>
     <span class="ptab-name">{{ t.name }}</span>
     <span class="ptab-count{% if t.card_count == 0 %} ptab-count-zero{% endif %}">{{ t.card_count }}</span>
@@ -84,7 +92,7 @@
     <div class="ppanel-title">
       <strong>{{ p.name }}</strong>
       {% if !p.name_en.is_empty() %}<span class="small faint">{{ p.name_en }}</span>{% endif %}
-      <div class="mono small muted">{{ p.key }} · {{ p.provider_type }}</div>
+      <div class="mono small muted">{{ p.key }} · {{ p.provider_type }}{% if !p.public %} · 私有{% endif %}</div>
     </div>
     <form method="post" action="/admin/providers/{{ p.id }}/toggle-enabled" class="nav-form">
       <label class="switch" aria-label="启用开关" title="停用后矩阵整列不再调度">
@@ -92,10 +100,6 @@
         <span class="track"></span>
       </label>
     </form>
-    <a class="btn btn-sm" href="/admin/providers/{{ p.id }}">编辑供应商</a>
-    {% if can_create_target %}
-    <a class="btn btn-sm btn-ghost" href="/admin/targets/new?provider={{ p.key }}">手工目标</a>
-    {% endif %}
     <form method="post" action="/admin/providers/{{ p.id }}/delete" class="nav-form" data-confirm="删除供应商「{{ p.name }}」会级联删掉它的目标和全部结果，且已发布的嵌入地址里的列会消失。确定删除？">
       <button type="submit" class="btn btn-sm btn-danger">删除</button>
     </form>
@@ -104,7 +108,7 @@
   {% if p.sections.is_empty() %}
   <div class="empty mt14">
     这个供应商还没有可用的 Share 卡片
-    <span class="empty-hint">在上方「重新获取并更新」同步 Router；只要账号里有可调用此供应商的 Share，卡片就会出现在这里。也可以手工<a href="/admin/targets/new?provider={{ p.key }}">配置目标</a>。</span>
+    <span class="empty-hint">在上方「重新获取并更新」同步 Router；只要账号里有可调用此供应商的 Share，卡片就会出现在这里。点击卡片下方按钮选择测试目标。</span>
   </div>
   {% endif %}
 
@@ -117,15 +121,14 @@
     {% if let Some(t) = section.target %}
     <div class="ptarget{% if t.gone %} ptarget-gone{% endif %}">
       <span class="badge {{ t.state_class }}">{{ t.state_label }}</span>
-      <strong class="ptarget-name">{{ t.share_label }}</strong>
+      <span class="small muted">#{{ t.target_id }}{% if t.manual %} 手工{% endif %}</span><strong class="ptarget-name">{{ t.share_label }}</strong>
       <span class="mono small muted ptarget-url" title="{{ t.base_url }}">{{ t.base_url }}</span>
       {% if !t.detail.is_empty() %}<span class="small{% if t.gone %} tx-fail{% else %} faint{% endif %}">{{ t.detail }}</span>{% endif %}
-      <a class="btn btn-sm btn-ghost ptarget-edit" href="/admin/targets/{{ t.target_id }}">编辑目标</a>
     </div>
     {% else %}
     <div class="ptarget ptarget-none">
       <span class="badge st-none">未选择</span>
-      <span class="small muted">点击下方卡片，选择用哪个 Share 测试 {{ p.name }}。</span>
+      <span class="small muted">通过卡片下方按钮选择用于测试的 Share ·  {{ p.name }}。</span>
     </div>
     {% endif %}
 
@@ -139,7 +142,7 @@
           <strong class="pcard-name" title="{{ c.share_name }}">{{ c.share_name }}</strong>
           <span class="pcard-logo">{{ c.logo_html|safe }}</span>
           {% if !c.access_label.is_empty() %}<span class="badge {{ c.access_class }}">{{ c.access_label }}</span>{% endif %}
-          {% if c.selected %}<span class="badge st-pass">测试中</span>{% endif %}
+          {% if c.selected %}<span class="badge st-pass">已选目标</span>{% endif %}
           {% if c.ghost %}<span class="badge st-fail">已消失</span>{% endif %}
           {% if !c.env_label.is_empty() %}<span class="badge st-muted">{{ c.env_label }}</span>{% endif %}
         </div>
@@ -166,6 +169,18 @@
             <strong class="num">{{ c.expiry_text }}</strong>
           </div>
         </div>
+        <details class="diagnostics">
+          <summary>路由与市场验证</summary>
+          <form action="/admin/share-cards/{{ c.id }}/diagnostics" method="post" data-diagnostic>
+            <label>接口<select class="input" name="app">{% for app in c.apps %}<option>{{ app }}</option>{% endfor %}</select></label>
+            <label>Agent 层<input class="input" name="agent" placeholder="留空使用默认层"></label>
+            <label>请求模型<input class="input" name="model" placeholder="留空使用卡片模型"></label>
+            <button class="btn" name="action" value="resolve">只读解析</button>
+            <button class="btn" name="action" value="market">核对租约</button>
+            <button class="btn" name="action" value="live"{% if !c.inference %} disabled title="请先在环境中允许推理"{% endif %}>实测已保存路由</button>
+            <output role="status"></output>
+          </form>
+        </details>
         <div class="pcard-foot">
           <span class="mono small faint" title="{{ c.share_id }}">{{ c.share_id }}</span>
           <span class="small faint">同步 {{ c.last_seen_text }}</span>

@@ -11,23 +11,25 @@
 //!
 //! The public-information boundary of §10.5 is enforced structurally: the input
 //! types simply have no fields for base URLs of providers, keys, tokens, model
-//! names, command lines or notes, so they can never leak into the output. The
-//! only URL-ish field is `public_base_url`, of which just the host part (no
-//! path) is rendered in the footer.
+//! names, command lines or notes, so they can never leak into the output.
 
 use chrono::{DateTime, Utc};
 use sha2::Digest;
 
+mod failures;
 mod icons;
+mod markdown;
 mod render;
 mod text;
 mod theme;
 
+pub use failures::{render_failures_markdown, FailureEntry, FailureReportInput, FailureStep};
+pub use markdown::render_markdown;
 pub use render::render_matrix;
 pub use theme::Theme;
 
 /// Renderer version, mixed into ETags so output changes invalidate caches.
-pub const RENDERER_VERSION: &str = "embed-matrix-v1";
+pub const RENDERER_VERSION: &str = "embed-matrix-v2";
 
 /// Top-level input for one matrix render. Pure data, easy to build in tests.
 ///
@@ -48,13 +50,6 @@ pub struct EmbedInput {
     /// Public revision of the environment (§10.4); rendered in the footer and
     /// mixed into ETags.
     pub revision: u64,
-    /// Number of fresh cells, shown in the footer freshness summary.
-    pub fresh_count: u32,
-    /// Number of stale cells, shown in the footer freshness summary.
-    pub stale_count: u32,
-    /// Public base URL of the service. Only the host (no path, no credentials)
-    /// is ever rendered.
-    pub public_base_url: String,
     /// Staleness threshold in days. Not directly rendered; mixed into the ETag
     /// by `etag_for_input` because it influences when cells flip to stale.
     pub stale_after_days: u32,
@@ -76,6 +71,10 @@ pub struct EmbedRow {
     /// Icon key, see `icons` (e.g. "claude-code", "codex"). Unknown keys render
     /// as a first-letter circle.
     pub agent_icon: String,
+    /// Currently scanned CLI version (e.g. "2.1.353"), rendered as a small
+    /// light caption under the agent name. Empty means unknown; nothing is
+    /// rendered then.
+    pub agent_version: String,
     /// Cell states, indexed parallel to `EmbedInput::columns`.
     pub cells: Vec<EmbedCell>,
 }
@@ -150,7 +149,7 @@ impl CellState {
             CellState::Stale(inner) => format!("stale, was {}", inner.label()),
             CellState::NotRun => "not run".to_string(),
             CellState::NotConfigured => "not configured".to_string(),
-            CellState::NotApplicable => "not applicable".to_string(),
+            CellState::NotApplicable => "not supported".to_string(),
         }
     }
 
@@ -204,45 +203,30 @@ pub fn etag_for(revision: u64, theme: Theme, extra_hash_inputs: &[&str]) -> Stri
 
 /// ETag covering everything this renderer draws from an `EmbedInput` beyond
 /// the revision: the day (staleness flips at midnight UTC), the staleness
-/// threshold, the host shown in the footer and the environment title.
+/// threshold, the rendered agent versions and the environment title.
 pub fn etag_for_input(input: &EmbedInput, theme: Theme) -> String {
     let day = input.generated_at.format("%Y-%m-%d").to_string();
     let stale_after = input.stale_after_days.to_string();
+    // Rendered agent versions are not guaranteed to be covered by the
+    // environment revision (a rescan can change a version without touching
+    // any cell state), so they are hashed explicitly.
+    let versions = input
+        .cells
+        .iter()
+        .map(|row| row.agent_version.as_str())
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
     etag_for(
         input.revision,
         theme,
         &[
             day.as_str(),
             stale_after.as_str(),
-            input.public_base_url.as_str(),
             input.env_name.as_str(),
+            versions.as_str(),
+            &format!("{:?}", input.cells),
         ],
     )
-}
-
-/// Extract the host part of a URL-ish string: strips any scheme and userinfo,
-/// drops everything from the first `/` (the path), keeps the port if present.
-pub(crate) fn host_of(base_url: &str) -> String {
-    let mut s = base_url.trim();
-    if let Some(idx) = s.find("://") {
-        s = &s[idx + 3..];
-    }
-    // strip userinfo
-    if let Some(idx) = s.rfind('@') {
-        // only treat as userinfo when no '/' precedes it
-        let slash = s.find('/').unwrap_or(usize::MAX);
-        if idx < slash {
-            s = &s[idx + 1..];
-        }
-    }
-    let end = s.find('/').unwrap_or(s.len());
-    let host = s[..end].trim();
-    if host.is_empty() {
-        // fall back to the raw input trimmed at whitespace, never the path
-        base_url.split_whitespace().next().unwrap_or("").to_string()
-    } else {
-        host.to_string()
-    }
 }
 
 #[cfg(test)]

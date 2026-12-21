@@ -28,6 +28,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
+          components: rustfmt, clippy
 
       - name: Cache Rust validation dependencies
         uses: Swatinem/rust-cache@v2
@@ -36,10 +37,15 @@ jobs:
           cache-targets: true
           cache-bin: false
 
+      - name: Validate formatting and lints
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
       - name: Run test suite
         run: cargo test --locked
 
   build:
+    needs: validate
     name: Build ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     strategy:
@@ -65,6 +71,7 @@ jobs:
           EXPECTED_COMMIT: ${{ inputs.ref }}
         run: |
           actual_commit="$(git rev-parse HEAD)"
+          echo "TSV_BUILD_COMMIT=$actual_commit" >> "$GITHUB_ENV"
           expected_commit="$(git rev-parse "${EXPECTED_COMMIT}^{commit}")"
           if [[ "${actual_commit}" != "${expected_commit}" ]]; then
             echo "checked out ${actual_commit}, expected ${expected_commit}" >&2
@@ -124,6 +131,17 @@ jobs:
           RELEASE_ASSET: ${{ matrix.asset }}
           RELEASE_ARCH: ${{ matrix.arch }}
         run: scripts/smoke/release-asset-startup.sh "./${RELEASE_ASSET}" "${RELEASE_ARCH}"
+
+      - name: Install browser test dependencies
+        if: matrix.arch == 'amd64'
+        run: |
+          python3 -m pip install playwright==1.56.0
+          python3 -m playwright install --with-deps chromium webkit
+      - name: Verify startup, regression, rollback and browser flows
+        if: matrix.arch == 'amd64'
+        run: |
+          export TSV_OFFLINE=1
+          bash scripts/smoke/preflight.sh ./${{ matrix.asset }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

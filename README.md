@@ -1,5 +1,7 @@
 # TokenSwitch Validator
 
+**简体中文** | [English](README_EN.md)
+
 Provider × Agent client compatibility validator for TokenSwitch.
 
 一个 Rust 单二进制 Web 应用：对「Agent CLI × 供应商」矩阵逐格实测——真实启动 CLI、真实发请求、真实判定结果——并把兼容性矩阵以可嵌入的实时 SVG 徽章发布出去。
@@ -41,7 +43,11 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 ./tokenswitch-validator
 ```
 
-零配置即可运行：默认监听 `0.0.0.0:8790`，数据写入 `./data/`。**默认没有登录认证——`/admin` 直接可用**。需要密码保护时启动加 `--admin-password`：
+默认监听 `127.0.0.1:8790`，数据写入 `$HOME/.tokenswitch-validator/`。本机可免密启动。远程监听或通过反向代理开放时请先设置管理员密码。详见[升级、运行与恢复](docs/operations.md)。
+
+升级前请固定数据目录。若当前目录有 `data/validator.db` 且默认位置没有数据库，无参数启动会停止。使用 `--data-dir ./data` 沿用旧库，或显式指定新目录。v9 保留旧远程结果供查阅，换机后需重新验证。
+
+旧版的 `./data` 不会自动迁移。升级时可用 `--data-dir` 指向原目录的绝对路径，继续使用原数据库。
 
 ```sh
 ./tokenswitch-validator --admin-password 'your-secret-password'
@@ -49,9 +55,21 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 
 ### 访问面板
 
-1. 浏览器打开 `http://<服务器地址>:8790/admin`——免密模式下直接进入
-2. 启用认证时：用启动指定的密码登录，首次登录强制绑定 TOTP 二次认证（扫码 + 验证一次动态码）
-3. 面板无任何跨域/域名限制：LAN IP、tailscale、端口转发、反向代理、iframe 嵌入，任意路径可达即可用
+1. 本机打开 `http://127.0.0.1:8790/admin`。
+2. 首次登录使用启动密码。以后可从侧栏修改密码，重启后继续使用新密码。
+3. 管理写操作检查浏览器来源。反代保留外部 Host 和端口，公开嵌入使用独立端点。
+
+## 版本管理与升级
+
+「设置 → 版本」卡片提供服务自管理能力（参考 Router 的同名机制）：
+
+- **信息**：当前版本/commit/构建时间、运行时长、二进制路径、服务方式（systemd 或 nohup）、上次升级结果
+- **检查更新**：对 GitHub `latest` release 的 `tokenswitch-validator-linux-<arch>` 资产做 HEAD 检查；后台每 30 分钟自动刷新
+- **升级**：下载发布二进制 + `.sha256` 校验文件，校验通过后备份当前二进制为 `<二进制>.bak`、原子替换、自动重启。全程页内实时日志，重启后页面自动恢复。因此发布 release 时**必须同时上传 `.sha256` 同名侧车文件**（`build.sh` 已自动产出）
+- **重启**：systemd 部署走 `systemctl restart`；手工（nohup）部署由脚本按原命令行参数和原工作目录重新拉起，输出追加到 `<data-dir>/service.log`
+- **回滚**仅替换程序。涉及数据库版本变化时先按恢复手册停服并还原配套备份。
+
+升级过程跨进程：重启前的进度写入 `<data-dir>/self-upgrade.json`，新进程启动时核对二进制 sha256 并把结果写入 `<data-dir>/self-upgrade-outcome.json` 展示在卡片上。注意**重启会清空内存会话**，所有管理员需要重新登录。
 
 ## 配置
 
@@ -59,20 +77,19 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--listen` | `TSV_LISTEN` | `0.0.0.0:8790` | HTTP 监听地址 |
-| `--data-dir` | `TSV_DATA_DIR` | `./data` | 数据目录（SQLite、产物、沙箱） |
+| `--listen` | `TSV_LISTEN` | `127.0.0.1:8790` | HTTP 监听地址 |
+| `--data-dir` | `TSV_DATA_DIR` | `$HOME/.tokenswitch-validator` | 数据目录（SQLite、产物、沙箱） |
 | `--public-base-url` | `TSV_PUBLIC_BASE_URL` | 空 | 对外地址，如 `https://validator.example.org` |
 | `--trusted-proxies` | `TSV_TRUSTED_PROXIES` | 空 | 可信代理 IP/CIDR，逗号分隔 |
 | `--client-ip-header` | `TSV_CLIENT_IP_HEADER` | 空 | 可信代理传递客户端 IP 的头名 |
-| `--admin-password` | `TSV_ADMIN_PASSWORD` | 空 | 管理员密码。**空 = 完全免密**；设置后每次启动以它为权威密码覆盖 |
+| `--admin-password` | `TSV_ADMIN_PASSWORD` | 空 | 管理员密码。无已有凭据时仅本机允许为空；仅在首次启动时播种初始密码，此后以数据库为准（UI 修改不会被覆盖） |
 | — | `RUST_LOG` | `info` | 日志级别 |
 
 ### 关于 `--public-base-url`
 
 **大多数部署不需要设置**。未配置时：
 
-- 着陆页的嵌入片段按请求的 `Host` 头推导生成（`x-forwarded-proto`  honored）
-- CSRF 校验以 `Origin` 权威部分 == `Host` 头比对——这对多路径可达的自托管服务（LAN IP、tailscale、主机名、反代域名同时可用）是正确行为
+- 着陆页的嵌入片段、SVG 页脚链接按请求的 `Host` 头推导生成（`x-forwarded-proto` honored）——用任意域名或裸 IP:port 访问，复制到的片段都对应当次访问路径
 
 需要显式设置的场景：HTTPS 反代后希望嵌入片段固定生成规范 https 地址。它是设置项 `public_base_url` 的种子值，之后可在管理后台在线修改。
 
@@ -89,11 +106,11 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 ### 配置一个矩阵的步骤
 
 1. **Router**：在「供应商」页点「添加 Router」，只需要填 Router 地址、管理员邮箱、管理员密码，点「保存并连接导入」。密码只用于本次登录；系统注册设备密钥、取回用户 API Token，并把账号下**所有可调用的 Share 全部导入为 Share 卡片**
-2. **选择 Share**：导入后「供应商」页按「供应商 logo + 名称」分页签，每个页签里是该供应商的全部 Share 卡片（在线状态、协议与模型、用量/并发/有效期）。**点击卡片上的「用于测试」选择用哪个 Share 做测试**——导入本身不再自动挑选；换选直接点另一张卡片，自定义 Key 和频率等手工调优会保留
-3. **Agents CLI（执行机器）**：在「Agents CLI」页只填执行机器 IP。机器需提前配置 root SSH 密钥免密；系统通过 SSH 扫描 `/data/<cli>/bin`，自动发现 CLI（含 Freehand）、接入远程二进制并启用对应矩阵行
-4. **触发**：在「矩阵」页把鼠标悬停到格子上点「启动」。默认没有任何自动执行；如需自动化，先打开矩阵顶部全局开关，再逐格打开「自动」
+2. **选择 Share**。同步目录后，通过卡片下的按钮固定目标。换卡需复测，旧目标专用 Key 会被清空。
+3. **执行机器**。在 Agents CLI 页填写 SSH 地址、端口和用户。建议使用已配置密钥的最小权限账户，确保能扫描 `/data/<cli>/bin` 和运行目标 CLI。
+4. **首测**。在环境中启用推理后，打开矩阵格子启动验证。按需单独开启公开发布。自动调度仅覆盖原生组合。
 
-「供应商」页同时展示 Router 连接、供应商 Share 卡片和当前选择：每个 Router 会显示管理员邮箱、设备 ID、免密码同步会话状态、卡片/目标数量、上次同步结果；点击「重新获取并更新」会使用可旋转 refresh session 拉取最新 Share 卡片——新 Share 出现为新卡片，消失的 Share 若仍被目标引用会标记「已消失」并阻止选择，已选目标的地址/协议/模型会静默跟随上游刷新。旧的「目标」入口会重定向到这里。「运行」页同时包含运行历史与审计日志，旧的「审计」入口会重定向到该页的审计区。
+目录缺少关键字段时同步失败。已选 Share 明确撤权或消失后目标留空，保留供应商和历史。更换 Router 地址或账号前先备份，按新身份重新连接。卡片提供只读路由解析、买方租约核对和需确认的真实路由测试。
 
 高级手工 Target/Agent 模板仍保留在折叠区，正常 Router 导入 + 机器扫描流程不需要配置。
 
@@ -109,9 +126,11 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 
 ### OpenCode Zen 的两种连接方式
 
-推荐连接的 Codex 沙箱使用 `stream_max_retries=0`，长 Retry-After 也能及时显示首个失败结果。原始模板继续保留 CLI 自身的重连行为。Zen 测试遇到限流时会跳过本轮其余场景。若 Codex 终态只报告 HTTP 状态和请求 ID，Validator 用同一 ID 的 Router 日志区分免费通道要求和本地冷却，管理端只显示固定的分类提示。
+[OpenCode 官方说明](https://opencode.ai/docs/console/models/#endpoints)要求免费聊天模型在 OpenCode 中使用。收到 `free_lane_gate` 后应停止测试，等待结束不代表获得访问权限。
 
-1. 先更新 Client 和 Router，再启动新版 Validator。启动前备份数据库。迁移 0007 保留已有判定和自定义模板。重新同步测试环境的 Share，获取每个 App 的远端绑定。
+使用未修改的内置 Codex 模板时，原始配置与推荐连接都仅在 Zen 测试沙箱中设置 `stream_max_retries=0`，避免 CLI 长时间等待重连而没有终态。原始模式保留模型、工具、参数和目录设置。数据库模板、全局 CLI 配置、自定义模板与其他供应商不变。Zen 测试遇到限流时会跳过本轮其余场景。若 Codex 终态只报告 HTTP 状态和请求 ID，Validator 用同一 ID 的 Router 日志区分免费通道要求和本地冷却，管理端只显示固定的分类提示。
+
+1. 先更新 Client 和 Router，再启动新版 Validator。启动前备份数据库。升级保留已有判定和自定义模板。重新同步测试环境的 Share，获取每个 App 的远端绑定。
 2. 在管理矩阵打开 OpenCode Zen 的 Codex 或 Claude Code 格子。默认执行原始配置，继续使用数据库中的模板。切到「推荐连接」后单独运行三个场景。两组分别显示最近结果和历史，调度及公开 JSON、SVG 只用原始配置。
 3. 推荐连接只识别未修改的内置模板。它从已导入的 HTTPS Share 查询带 `expectedShareId`、`expectedProviderId` 的当前目录，核对工具、推理档位、模型与目录时间。绑定变化、目录过期、缺少模型或模板被修改时显示预检原因，不改写模板或用户的全局配置。
 4. Codex 使用该 Share 的原生模型清单，预检时带检测到的 `client_version`，在隔离配置中设置顶层 `web_search = "disabled"`。Claude Code 使用目录档位，输出上限最多 32,000，在沙箱中关闭原生思考和延迟工具发现，保留本地 Read。首轮与续聊采用同一份配置。
@@ -122,12 +141,12 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 
 ### 调度与执行控制
 
-**默认严格手工：服务启动后不会自动运行任何矩阵格子。** 自动执行需要两道显式开关同时成立：
+**默认严格手工：服务启动后不会自动运行任何矩阵格子。** 打开矩阵顶部的全局「自动调度」开关后，调度范围自动覆盖**供应商原生 CLI 格子**——即供应商与自家产品 CLI 的搭配，按名字推导：`claude_oauth` × Claude Code、`codex_oauth` × Codex、`codebuddy_oauth` × CodeBuddy、`opencode_zen` × OpenCode。没有同名 CLI 的供应商类型（当前 devin / workbuddy / deepseek）不产生原生格，将来机群加入同名 CLI 后自动生效。
 
-1. 矩阵顶部的全局「自动调度」开关打开
-2. 该格子自己的「自动」开关打开（鼠标悬停格子可见）
-
-手工「启动」永远可用，不受自动调度开关影响。格子运行/排队时悬停可点「停止」：未开始的队列项直接移除，正在执行的 CLI 收到协作式取消。自动模式打开后，调度器仍保留原有的每日定时、过期复验、版本变化复验、24h 冷却、预算和磁盘护栏。
+- 原生格**默认参与**自动调度，鼠标悬停格子可逐格退出（再点恢复）
+- 跨产品组合（如 Grok × Anthropic）**永不自动调度**，格子上的「非原生」标记说明了原因；手工「启动」对任何可运行格子永远可用
+- 格子运行/排队时悬停可点「停止」：未开始的队列项直接移除，正在执行的 CLI 收到协作式取消
+- 自动模式打开后，调度器仍保留原有的每日定时、过期复验、版本变化复验、24h 冷却、预算和磁盘护栏
 
 ## 嵌入徽章
 
@@ -147,8 +166,12 @@ Router 连接                 一套 Router 及其自动发现的 Share 资源
 |---|---|
 | `/` | 着陆页 + 嵌入代码（无公开环境时显示说明） |
 | `/embed/matrix.svg?env=<slug>&theme=<t>` | 实时 SVG 徽章 |
+| `/embed/matrix.md?env=<slug>` | 矩阵 Markdown 纯文本表格（面向爬虫/AI，固定词汇表） |
+| `/embed/failures.md?env=<slug>` | 异常报告：未通过组合的分步结果与脱敏报错（面向 client/router 排障） |
 | `/api/v1/matrix?env=<slug>` | 矩阵 JSON（仅公开环境、脱敏） |
 | `/api/v1/status` | 服务状态 JSON |
+| `/llms.txt` | AI 发现入口：矩阵数据链接 + 项目链接（llms.txt 约定） |
+| `/robots.txt` | 爬虫放行声明（`/admin` 除外） |
 | `/healthz` | 健康检查 |
 
 公开面只读、不泄露密钥；非公开环境的数据不出现在任何公开端点。
@@ -164,7 +187,8 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:8790;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_buffering off;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Real-IP $remote_addr;
     }
@@ -179,6 +203,8 @@ server {
 
 ### systemd 单元示例
 
+此示例用 `--data-dir` 固定数据目录。若要使用 `validator` 账户的 `$HOME/.tokenswitch-validator`，请移除该参数，并确认该账户的主目录可写且未设置 `TSV_DATA_DIR`。
+
 ```ini
 [Unit]
 Description=TokenSwitch Validator
@@ -188,6 +214,7 @@ After=network.target
 Type=simple
 User=validator
 WorkingDirectory=/var/lib/tokenswitch-validator
+EnvironmentFile=-/etc/tokenswitch-validator.env
 ExecStart=/usr/local/bin/tokenswitch-validator --data-dir /var/lib/tokenswitch-validator/data
 Restart=on-failure
 RestartSec=5
@@ -198,12 +225,11 @@ WantedBy=multi-user.target
 
 ## 安全模型速览
 
-**认证是显式选择加入的**：默认完全免密，任何能访问端口的人都能操作面板——请只在内网/可信网络这样跑，或用 `--admin-password` 启用认证。启用后：
+**远程监听必须启用认证**。本机免密端口不可通过反代或隧道向外开放。
 
-- 密码 argon2id 哈希存储；启动参数是权威来源，每次启动覆盖
-- 首次登录强制绑定 TOTP（RFC 6238）二次认证
+- 密码 argon2id 哈希存储；启动参数仅播种初始密码，UI 修改后不会被覆盖
 - 登录限速：单 IP 5 次/分，全局 20 次/15 分钟并锁定
-- 无 CSRF/跨域/域名限制（自托管多路径可达是常态，面板不设此类障碍）；会话 Cookie `HttpOnly; SameSite=Lax`
+- 浏览器跨站写入会被拒绝。会话 Cookie 使用 HttpOnly 和 SameSite=Lax。远程访问应使用 HTTPS。
 - 沙箱执行：每个场景独立 HOME/work/tmp，进程组杀伤，超时强杀，产物脱敏（密钥永不落库摘录）
 - 数据库单文件 SQLite，0600；备份同理
 
@@ -227,8 +253,8 @@ WantedBy=multi-user.target
 ## 开发
 
 ```sh
-cargo test          # 311 个测试
+cargo test
 cargo check
 ```
 
-发布流水线（GitHub Actions）：push 到 `main` 自动构建双架构 musl 二进制、冒烟、发布可变 `latest` release；`workflow_dispatch` 可对任意 main 上的 commit 发布不可变 release。实施规划与决策记录见 [PLAN.md](PLAN.md)。
+发布流水线（GitHub Actions）：push 到 `main` 自动构建双架构 musl 二进制、冒烟、发布可变 `latest` release；`workflow_dispatch` 可对任意 main 上的 commit 发布不可变 release。设计文档见 [docs/](docs/README.md)。

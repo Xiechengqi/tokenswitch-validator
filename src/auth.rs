@@ -1,11 +1,10 @@
 //! Admin authentication (PLAN §12, S1.6): argon2id password hashing, initial
-//! password bootstrap, in-memory sessions, TOTP two-factor, login throttling,
-//! Origin (CSRF) checks and the `/admin` auth middleware.
+//! password bootstrap, in-memory sessions, login throttling
+//! and the `/admin` auth middleware.
 //!
-//! The pure primitives (passwords, tokens, TOTP, throttle, origin parsing,
-//! cookie strings) are kept free of framework and database types so they stay
-//! trivially testable; the session registry and the axum middleware at the
-//! bottom of the module wire them into the running service.
+//! The pure primitives (passwords, tokens, throttle, cookie strings)
+//! are kept free of framework and database types so they stay trivially
+//! testable. Browser write checks live in the web middleware.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -22,19 +21,13 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use data_encoding::BASE32_NOPAD;
-use hmac::{Hmac, Mac};
 use rusqlite::Connection;
-use sha1::Sha1;
-use subtle::ConstantTimeEq;
 
 use crate::store;
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
 // Password hashing (argon2id, library default parameters)
-// ---------------------------------------------------------------------------
-
 /// Hash a password with argon2id using the argon2 crate's default parameters
 /// (m=19 MiB, t=2, p=1) and a random salt. The returned PHC string is safe to
 /// store. The signature returns `String` per spec; with default parameters and
@@ -239,6 +232,14 @@ pub fn install_startup_password(conn: &Connection, password: &str) -> Result<()>
         "admin password must be at least {} characters",
         MIN_PASSWORD_LEN
     );
+    // Bootstrap-only: the CLI password seeds the very first credential. Once
+    // any hash exists, the database is authoritative — a password changed in
+    // the admin UI must survive restarts, or the UI change is a write-only
+    // illusion. Operators who need to recover a lost password delete the
+    // `admin_password_hash` setting row and restart with the CLI password.
+    if store::get_setting(conn, PASSWORD_HASH_KEY)?.is_some() {
+        return Ok(());
+    }
     store::set_setting(conn, PASSWORD_HASH_KEY, &hash_password(password))?;
     store::set_setting(conn, PASSWORD_MUST_CHANGE_KEY, "0")?;
     Ok(())
@@ -304,7 +305,7 @@ pub fn session_expired(created_at_secs: i64, now_secs: i64) -> bool {
 
 /// Current unix time in seconds. Session timestamps use seconds (unlike the
 /// millisecond timestamps elsewhere in the service) because the cookie,
-/// expiry and TOTP arithmetic in this module are all second-based.
+/// expiry arithmetic in this module is second-based.
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -321,25 +322,16 @@ pub struct SessionInfo {
     /// not chosen a new one yet; the middleware only lets it reach the
     /// security settings page.
     pub must_change_password: bool,
-    /// True while TOTP is not yet bound or verified for this login (D13). The
-    /// flag exists from day one so the M2 binding flow only has to set it;
-    /// in M1 no session carries it.
-    pub totp_pending: bool,
 }
 
 /// Create a session in the shared registry and return its token.
-pub async fn create_session(
-    state: &AppState,
-    must_change_password: bool,
-    totp_pending: bool,
-) -> String {
+pub async fn create_session(state: &AppState, must_change_password: bool) -> String {
     let token = new_session();
     state.sessions.write().await.insert(
         token.clone(),
         SessionInfo {
             created_at: now_secs(),
             must_change_password,
-            totp_pending,
         },
     );
     token
@@ -394,123 +386,7 @@ pub async fn sweep_expired_sessions(state: &AppState, now_secs: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// TOTP two-factor authentication (RFC 6238, HMAC-SHA1, 30s step, 6 digits)
 // ---------------------------------------------------------------------------
-
-pub const TOTP_STEP_SECS: u64 = 30;
-pub const TOTP_DIGITS: u32 = 6;
-pub const TOTP_SECRET_BYTES: usize = 20;
-
-type HmacSha1 = Hmac<Sha1>;
-
-/// Generate a new random TOTP secret: 20 random bytes (160 bits), base32
-/// encoded without padding — the format authenticator apps expect.
-pub fn generate_totp_secret() -> String {
-    use rand::RngCore;
-    let mut buf = [0u8; TOTP_SECRET_BYTES];
-    rand::thread_rng().fill_bytes(&mut buf);
-    BASE32_NOPAD.encode(&buf)
-}
-
-/// TOTP code for `secret` at `time_secs` using the standard parameters
-/// (SHA1, 30s step, 6 digits). Returns an empty string when the secret is not
-/// valid base32; secrets are generated and stored internally, so this only
-/// signals data corruption.
-pub fn totp_now(secret: &str, time_secs: u64) -> String {
-    totp_core(secret, time_secs, TOTP_DIGITS).unwrap_or_default()
-}
-
-/// Verify a user-entered TOTP code against `secret` at `time_secs`, accepting
-/// codes within ±`window` 30-second steps (PLAN calls for ±1). The comparison
-/// is constant time per step.
-pub fn verify_totp(secret: &str, code: &str, time_secs: u64, window: u64) -> bool {
-    let key = match decode_totp_secret(secret) {
-        Some(k) => k,
-        None => return false,
-    };
-    let code = code.trim();
-    if code.len() != TOTP_DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let counter = (time_secs / TOTP_STEP_SECS) as i128;
-    let window = window as i128;
-    for offset in -window..=window {
-        let c = counter + offset;
-        if c < 0 {
-            continue;
-        }
-        let candidate = hotp_sha1(&key, c as u64, TOTP_DIGITS);
-        if bool::from(candidate.as_bytes().ct_eq(code.as_bytes())) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Build an `otpauth://` provisioning URI for QR codes and manual entry.
-pub fn totp_uri(secret: &str, issuer: &str, account: &str) -> String {
-    format!(
-        "otpauth://totp/{}:{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
-        percent_encode(issuer),
-        percent_encode(account),
-        percent_encode(secret),
-        percent_encode(issuer),
-        TOTP_DIGITS,
-        TOTP_STEP_SECS,
-    )
-}
-
-/// TOTP with an explicit digit count. The public API fixes 6 digits; the
-/// RFC 6238 test vectors use 8, so tests reach this with `digits = 8`.
-fn totp_core(secret: &str, time_secs: u64, digits: u32) -> Option<String> {
-    let key = decode_totp_secret(secret)?;
-    Some(hotp_sha1(&key, time_secs / TOTP_STEP_SECS, digits))
-}
-
-/// Decode a base32 secret, tolerating whitespace, lowercase and padding so
-/// manually transcribed secrets still work.
-fn decode_totp_secret(secret: &str) -> Option<Vec<u8>> {
-    let cleaned: String = secret
-        .trim()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_uppercase())
-        .filter(|&c| c != '=')
-        .collect();
-    if cleaned.is_empty() {
-        return None;
-    }
-    BASE32_NOPAD.decode(cleaned.as_bytes()).ok()
-}
-
-/// RFC 4226 HOTP with HMAC-SHA1 and dynamic truncation.
-fn hotp_sha1(key: &[u8], counter: u64, digits: u32) -> String {
-    let mut mac =
-        <HmacSha1 as Mac>::new_from_slice(key).expect("hmac-sha1 accepts keys of any length");
-    mac.update(&counter.to_be_bytes());
-    let out = mac.finalize().into_bytes();
-    let offset = (out[19] & 0x0f) as usize;
-    let bin = ((out[offset] as u32 & 0x7f) << 24)
-        | ((out[offset + 1] as u32) << 16)
-        | ((out[offset + 2] as u32) << 8)
-        | (out[offset + 3] as u32);
-    let modulo = 10u32.pow(digits);
-    format!("{:0width$}", bin % modulo, width = digits as usize)
-}
-
-/// RFC 3986 percent-encoding: everything except unreserved characters.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Login throttle (PLAN §12)
@@ -658,109 +534,10 @@ impl Default for LoginThrottle {
 }
 
 // ---------------------------------------------------------------------------
-// Origin check (PLAN §12 CSRF: Origin must equal TSV_PUBLIC_BASE_URL)
-// ---------------------------------------------------------------------------
-
-/// Whether `origin` matches `public_base_url` strictly: same scheme, same
-/// host (case-insensitive, IPv6 literals in brackets) and same effective
-/// port, where a missing port means the scheme default (80/443). Malformed
-/// inputs never match.
-pub fn origin_allowed(origin: &str, public_base_url: &str) -> bool {
-    let o = match parse_authority_url(origin) {
-        Some(p) => p,
-        None => return false,
-    };
-    let b = match parse_authority_url(public_base_url) {
-        Some(p) => p,
-        None => return false,
-    };
-    o.scheme == b.scheme && o.host == b.host && effective_port(&o) == effective_port(&b)
-}
-
-struct UrlParts {
-    scheme: String,
-    host: String,
-    port: Option<u16>,
-}
-
-fn effective_port(p: &UrlParts) -> Option<u16> {
-    p.port.or(match p.scheme.as_str() {
-        "http" | "ws" => Some(80),
-        "https" | "wss" => Some(443),
-        _ => None,
-    })
-}
-
-/// Minimal scheme://authority parser sufficient for Origin headers and the
-/// configured base URL. Returns lowercased scheme and host. Any trailing
-/// path/query/fragment is ignored.
-fn parse_authority_url(url: &str) -> Option<UrlParts> {
-    let (scheme, rest) = url.split_once("://")?;
-    if scheme.is_empty()
-        || !scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
-    {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    // Strip userinfo the way URL semantics define it: everything up to the
-    // last '@'. Origin headers never carry it, but parsing it correctly keeps
-    // confusion attacks (`evil.com@real.host`) from mismatching.
-    let hostport = match authority.rfind('@') {
-        Some(i) => &authority[i + 1..],
-        None => authority,
-    };
-    if hostport.is_empty() {
-        return None;
-    }
-    let (host, port) = if hostport.starts_with('[') {
-        let end = hostport.find(']')?;
-        let host = &hostport[1..end];
-        let after = &hostport[end + 1..];
-        let port = if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            if p.is_empty() {
-                return None;
-            }
-            Some(p.parse::<u16>().ok()?)
-        } else {
-            return None;
-        };
-        (host, port)
-    } else {
-        match hostport.matches(':').count() {
-            0 => (hostport, None),
-            1 => {
-                let (h, p) = hostport.split_once(':')?;
-                if p.is_empty() {
-                    return None;
-                }
-                (h, Some(p.parse::<u16>().ok()?))
-            }
-            // Bare IPv6 literals without brackets are invalid in URLs.
-            _ => return None,
-        }
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some(UrlParts {
-        scheme: scheme.to_ascii_lowercase(),
-        host: host.to_ascii_lowercase(),
-        port,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Session cookie (PLAN §12)
 // ---------------------------------------------------------------------------
 
-/// Session cookie name. The `__Host-` prefix pins it to this host over HTTPS.
+/// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "tsv_session";
 
 /// Build the `Set-Cookie` value for a session token, in the fixed format
@@ -819,13 +596,13 @@ pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // /admin middleware (PLAN §12, S1.6): session enforcement, forced password
-// change, Origin (CSRF) check
+// change
 // ---------------------------------------------------------------------------
 
 /// Where unauthenticated admin requests are sent.
 pub const LOGIN_PATH: &str = "/admin/login";
 /// Where authenticated-but-incomplete sessions are sent: password change and
-/// TOTP binding both live on the security settings page (PLAN §9.6, D13).
+/// live on the security settings page (PLAN §9.6).
 pub const SECURITY_PATH: &str = "/admin/settings/security";
 /// `POST` endpoint that must stay reachable in every session state.
 pub const LOGOUT_PATH: &str = "/admin/logout";
@@ -840,9 +617,9 @@ pub fn is_htmx_request(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
-/// Whether a session that still owes a password change or TOTP binding may
+/// Whether a session that still owes a password change may
 /// reach `path`. Everything except the security settings page and logout is
-/// off limits (D13: "绑定前进不了管理端的其他页面").
+/// off limits.
 pub fn pending_path_allowed(path: &str) -> bool {
     path == LOGOUT_PATH || path == SECURITY_PATH || path.starts_with(&format!("{}/", SECURITY_PATH))
 }
@@ -874,7 +651,7 @@ fn redirect_response(location: &'static str, htmx: bool, htmx_status: StatusCode
 ///
 /// - no valid session token, or an expired one: redirect to the login page —
 ///   `HX-Redirect` for htmx requests, `303 See Other` otherwise;
-/// - a session that still owes a password change or TOTP binding is confined
+/// - a session that still owes a password change is confined
 ///   to the security settings page (and logout);
 /// - everything else passes through.
 pub async fn require_admin(
@@ -891,41 +668,10 @@ pub async fn require_admin(
     };
     match session {
         None => redirect_response(LOGIN_PATH, htmx, StatusCode::UNAUTHORIZED),
-        Some(info)
-            if (info.must_change_password || info.totp_pending) && !pending_path_allowed(&path) =>
-        {
+        Some(info) if info.must_change_password && !pending_path_allowed(&path) => {
             redirect_response(SECURITY_PATH, htmx, StatusCode::FORBIDDEN)
         }
         Some(_) => next.run(request).await,
-    }
-}
-
-/// CSRF guard for `/admin` (PLAN §12): state-changing methods must carry an
-/// `Origin` header equal to the configured public base URL. Together with
-/// `SameSite=Strict` on the session cookie this blocks cross-site form posts
-/// and fetch calls. Safe methods pass unchecked; requests with no `Origin`
-/// header at all are rejected as well, since browsers always send it on
-/// cross-site posts and the admin UI only ever posts same-origin.
-pub async fn origin_guard(
-    State(state): State<Arc<AppState>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    if matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
-        return next.run(request).await;
-    }
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let allowed = origin
-        .as_deref()
-        .is_some_and(|o| origin_allowed(o, &state.config.public_base_url));
-    if allowed {
-        next.run(request).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
     }
 }
 
@@ -1035,129 +781,6 @@ mod tests {
         assert!(session_expired(created, created + SESSION_TTL_SECS * 2));
         // Backwards clock / future-created sessions are expired.
         assert!(session_expired(created, created - 1));
-    }
-
-    // -- TOTP --
-
-    /// RFC 6238 Appendix B test secret (ASCII "12345678901234567890"),
-    /// base32-encoded the way this module stores secrets.
-    const RFC6238_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-
-    #[test]
-    fn rfc6238_secret_encoding_matches_raw_bytes() {
-        let raw = b"12345678901234567890";
-        assert_eq!(BASE32_NOPAD.encode(raw), RFC6238_SECRET);
-    }
-
-    #[test]
-    fn totp_rfc6238_sha1_test_vectors() {
-        // RFC 6238 Appendix B, SHA1, 8 digits, 30s step.
-        let vectors: [(u64, &str); 6] = [
-            (59, "94287082"),
-            (1111111109, "07081804"),
-            (1111111111, "14050471"),
-            (1234567890, "89005924"),
-            (2000000000, "69279037"),
-            (20000000000, "65353130"),
-        ];
-        for (time, expected) in vectors {
-            assert_eq!(
-                totp_core(RFC6238_SECRET, time, 8).unwrap(),
-                expected,
-                "time {}",
-                time
-            );
-        }
-    }
-
-    #[test]
-    fn totp_now_is_six_digits() {
-        let secret = generate_totp_secret();
-        // 1_699_999_980 is exactly 30 * 56666666, i.e. the start of a step,
-        // so +29 seconds stays inside the same step.
-        let aligned = 1_699_999_980u64;
-        let code = totp_now(&secret, aligned);
-        assert_eq!(code.len(), 6);
-        assert!(code.bytes().all(|b| b.is_ascii_digit()));
-        assert_eq!(code, totp_now(&secret, aligned + 29));
-        assert_eq!(code, totp_now(&secret, aligned));
-    }
-
-    #[test]
-    fn verify_totp_window() {
-        let secret = generate_totp_secret();
-        let t = 1_700_000_000u64;
-        let now = totp_now(&secret, t);
-        assert!(verify_totp(&secret, &now, t, 1));
-        // ±1 step accepted with window 1.
-        assert!(verify_totp(&secret, &totp_now(&secret, t - 30), t, 1));
-        assert!(verify_totp(&secret, &totp_now(&secret, t + 30), t, 1));
-        // ±2 steps rejected with window 1, accepted with window 2.
-        let two_back = totp_now(&secret, t - 60);
-        if two_back != now && two_back != totp_now(&secret, t - 30) {
-            assert!(!verify_totp(&secret, &two_back, t, 1));
-        }
-        assert!(verify_totp(&secret, &two_back, t, 2));
-        // Window 0 is exact only.
-        assert!(verify_totp(&secret, &now, t, 0));
-        let ahead = totp_now(&secret, t + 30);
-        if ahead != now {
-            assert!(!verify_totp(&secret, &ahead, t, 0));
-        }
-    }
-
-    #[test]
-    fn verify_totp_rejects_bad_input() {
-        let secret = generate_totp_secret();
-        let t = 1_700_000_000u64;
-        assert!(!verify_totp(&secret, "000000", t, 1) || totp_in_window(&secret, t, "000000"));
-        assert!(!verify_totp(&secret, "12345", t, 1)); // too short
-        assert!(!verify_totp(&secret, "1234567", t, 1)); // too long
-        assert!(!verify_totp(&secret, "abcdef", t, 1)); // not digits
-        assert!(!verify_totp("not valid base32!!!", "123456", t, 1));
-        assert!(!verify_totp("", "123456", t, 1));
-    }
-
-    /// Helper: is `code` genuinely one of the codes in the window?
-    fn totp_in_window(secret: &str, t: u64, code: &str) -> bool {
-        [-1i64, 0, 1].iter().any(|off| {
-            let at = (t as i64 + off * 30) as u64;
-            totp_now(secret, at) == code
-        })
-    }
-
-    #[test]
-    fn totp_secret_format() {
-        let secret = generate_totp_secret();
-        assert_eq!(secret.len(), 32); // 20 bytes -> 32 base32 chars, no padding
-        assert!(secret
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)));
-        assert!(decode_totp_secret(&secret).is_some());
-        // Lenient decoding: lowercase and spaces still decode.
-        let lower = secret.to_lowercase();
-        assert_eq!(
-            decode_totp_secret(&lower).unwrap(),
-            decode_totp_secret(&secret).unwrap()
-        );
-    }
-
-    #[test]
-    fn totp_uri_format() {
-        let uri = totp_uri(
-            "GEZDGNBVGY3TQOJQ",
-            "TokenSwitch Validator",
-            "admin@example.com",
-        );
-        assert!(uri.starts_with("otpauth://totp/"));
-        assert!(uri.contains("secret=GEZDGNBVGY3TQOJQ"));
-        assert!(uri.contains("issuer=TokenSwitch%20Validator"));
-        assert!(uri.contains("admin%40example.com"));
-        assert!(uri.contains("digits=6"));
-        assert!(uri.contains("period=30"));
-        assert!(uri.contains("algorithm=SHA1"));
-        // Label: issuer and account joined by a literal colon.
-        assert!(uri.contains("/totp/TokenSwitch%20Validator:admin%40example.com"));
     }
 
     // -- login throttle --
@@ -1285,120 +908,12 @@ mod tests {
         assert!(t.global_failures.is_empty());
     }
 
-    // -- origin check --
-
-    #[test]
-    fn origin_exact_match() {
-        assert!(origin_allowed(
-            "https://validator.tokenswitch.org",
-            "https://validator.tokenswitch.org"
-        ));
-    }
-
-    #[test]
-    fn origin_default_ports_match() {
-        // Explicit default port equals the omitted one.
-        assert!(origin_allowed(
-            "https://v.example.com:443",
-            "https://v.example.com"
-        ));
-        assert!(origin_allowed(
-            "https://v.example.com",
-            "https://v.example.com:443"
-        ));
-        assert!(origin_allowed(
-            "http://v.example.com:80",
-            "http://v.example.com"
-        ));
-    }
-
-    #[test]
-    fn origin_rejects_mismatches() {
-        let base = "https://validator.tokenswitch.org";
-        // Different host.
-        assert!(!origin_allowed("https://evil.com", base));
-        // Host suffix attack.
-        assert!(!origin_allowed(
-            "https://validator.tokenswitch.org.evil.com",
-            base
-        ));
-        // Scheme mismatch.
-        assert!(!origin_allowed("http://validator.tokenswitch.org", base));
-        // Non-default port mismatch.
-        assert!(!origin_allowed(
-            "https://validator.tokenswitch.org:8443",
-            base
-        ));
-        assert!(!origin_allowed(
-            "https://validator.tokenswitch.org:444",
-            base
-        ));
-        // Userinfo does not smuggle a different host in as a match...
-        assert!(!origin_allowed(
-            "https://validator.tokenswitch.org@evil.com",
-            base
-        ));
-        // ...and userinfo noise is stripped before comparing.
-        assert!(origin_allowed(
-            "https://ignored@validator.tokenswitch.org",
-            base
-        ));
-        // Garbage.
-        assert!(!origin_allowed("", base));
-        assert!(!origin_allowed("validator.tokenswitch.org", base));
-        assert!(!origin_allowed("https://", base));
-        assert!(!origin_allowed(base, ""));
-    }
-
-    #[test]
-    fn origin_host_is_case_insensitive() {
-        assert!(origin_allowed(
-            "https://Validator.TokenSwitch.ORG",
-            "https://validator.tokenswitch.org"
-        ));
-    }
-
-    #[test]
-    fn origin_nonstandard_port_must_match() {
-        assert!(origin_allowed(
-            "https://v.example.com:8443",
-            "https://v.example.com:8443"
-        ));
-        assert!(!origin_allowed(
-            "https://v.example.com:8443",
-            "https://v.example.com:8444"
-        ));
-    }
-
-    #[test]
-    fn origin_ipv6_literals() {
-        assert!(origin_allowed("http://[::1]:8080", "http://[::1]:8080"));
-        assert!(origin_allowed("http://[::1]", "http://[::1]:80"));
-        assert!(!origin_allowed("http://[::1]:8081", "http://[::1]:8080"));
-        assert!(!origin_allowed("http://[::2]", "http://[::1]"));
-        // Bare IPv6 without brackets is malformed and never matches.
-        assert!(!origin_allowed("http://::1:8080", "http://[::1]:8080"));
-    }
-
-    #[test]
-    fn origin_ignores_path_on_base_url() {
-        // The configured base URL should not have a path, but a stray one is
-        // not a mismatch — only scheme/host/port count.
-        assert!(origin_allowed(
-            "https://v.example.com",
-            "https://v.example.com/some/path"
-        ));
-    }
-
     // -- cookie --
 
     #[test]
     fn session_cookie_format() {
         let cookie = session_cookie("abc123");
-        assert_eq!(
-            cookie,
-            "tsv_session=abc123; HttpOnly; SameSite=Lax; Path=/"
-        );
+        assert_eq!(cookie, "tsv_session=abc123; HttpOnly; SameSite=Lax; Path=/");
         assert!(cookie.starts_with(&format!("{}=", SESSION_COOKIE_NAME)));
     }
 
@@ -1443,10 +958,7 @@ mod tests {
         assert_eq!(session_token_from_cookie_header("other=1"), None);
         assert_eq!(session_token_from_cookie_header(""), None);
         // Too short / too long / non-hex.
-        assert_eq!(
-            session_token_from_cookie_header("tsv_session=abc123"),
-            None
-        );
+        assert_eq!(session_token_from_cookie_header("tsv_session=abc123"), None);
         assert_eq!(
             session_token_from_cookie_header(&format!("tsv_session={}ff", t)),
             None
@@ -1594,7 +1106,6 @@ mod tests {
     #[test]
     fn pending_paths() {
         assert!(pending_path_allowed("/admin/settings/security"));
-        assert!(pending_path_allowed("/admin/settings/security/totp"));
         assert!(pending_path_allowed("/admin/logout"));
         assert!(!pending_path_allowed("/admin"));
         assert!(!pending_path_allowed("/admin/settings"));
@@ -1616,6 +1127,7 @@ mod tests {
             trusted_proxies: String::new(),
             client_ip_header: String::new(),
             admin_password: String::new(),
+            password_in_db: false,
         }
     }
 
@@ -1631,12 +1143,11 @@ mod tests {
     #[tokio::test]
     async fn session_registry_lifecycle() {
         let state = test_state();
-        let token = create_session(&state, false, false).await;
+        let token = create_session(&state, false).await;
         assert_eq!(token.len(), 64);
         let now = now_secs();
         let info = validate_session(&state, &token, now).await.unwrap();
         assert!(!info.must_change_password);
-        assert!(!info.totp_pending);
         // Unknown tokens do not validate.
         assert!(validate_session(&state, &"0".repeat(64), now)
             .await
@@ -1655,7 +1166,7 @@ mod tests {
     #[tokio::test]
     async fn expired_session_is_evicted_on_lookup() {
         let state = test_state();
-        let token = create_session(&state, false, false).await;
+        let token = create_session(&state, false).await;
         let created = now_secs();
         assert!(validate_session(&state, &token, created).await.is_some());
         let after_ttl = created + SESSION_TTL_SECS;
@@ -1667,8 +1178,8 @@ mod tests {
     #[tokio::test]
     async fn sweep_expired_sessions_only_drops_old() {
         let state = test_state();
-        let fresh = create_session(&state, false, false).await;
-        let stale = create_session(&state, false, false).await;
+        let fresh = create_session(&state, false).await;
+        let stale = create_session(&state, false).await;
         let now = now_secs();
         update_session(&state, &stale, |i| i.created_at = now - SESSION_TTL_SECS).await;
         sweep_expired_sessions(&state, now).await;
@@ -1745,7 +1256,7 @@ mod tests {
     #[tokio::test]
     async fn middleware_passes_valid_session() {
         let state = test_state();
-        let token = create_session(&state, false, false).await;
+        let token = create_session(&state, false).await;
         let router = protected_router(state);
         let resp = router
             .oneshot(
@@ -1763,7 +1274,7 @@ mod tests {
     #[tokio::test]
     async fn middleware_rejects_expired_session() {
         let state = test_state();
-        let token = create_session(&state, false, false).await;
+        let token = create_session(&state, false).await;
         let now = now_secs();
         update_session(&state, &token, |i| i.created_at = now - SESSION_TTL_SECS).await;
         let router = protected_router(state);
@@ -1784,7 +1295,7 @@ mod tests {
     #[tokio::test]
     async fn middleware_confines_must_change_session_to_security_page() {
         let state = test_state();
-        let token = create_session(&state, true, false).await;
+        let token = create_session(&state, true).await;
         let router = protected_router(state.clone());
 
         // The matrix is off limits...
@@ -1852,109 +1363,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn middleware_confines_totp_pending_session() {
-        let state = test_state();
-        let token = create_session(&state, false, true).await;
-        let router = protected_router(state);
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .uri("/admin")
-                    .header(header::COOKIE, authed_cookie(&token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), SECURITY_PATH);
-    }
-
-    // -- origin guard --
-
-    fn origin_router(state: Arc<AppState>) -> Router {
-        async fn ok() -> &'static str {
-            "ok"
-        }
-        Router::new()
-            .route("/admin/test", get(ok).post(ok))
-            .route_layer(middleware::from_fn_with_state(state.clone(), origin_guard))
-            .with_state(state)
-    }
-
-    #[tokio::test]
-    async fn origin_guard_passes_safe_methods_without_origin() {
-        let state = test_state();
-        let router = origin_router(state);
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/test")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn origin_guard_accepts_matching_origin() {
-        let state = test_state();
-        let router = origin_router(state);
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/test")
-                    .header(header::ORIGIN, "https://validator.example")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn origin_guard_rejects_missing_and_mismatched_origin() {
-        let state = test_state();
-        let router = origin_router(state);
-        // Missing Origin header.
-        let resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/test")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        // Wrong origin.
-        for evil in [
-            "https://evil.example",
-            "http://validator.example",
-            "https://validator.example.evil.com",
-        ] {
-            let resp = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/admin/test")
-                        .header(header::ORIGIN, evil)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin {}", evil);
-        }
     }
 }

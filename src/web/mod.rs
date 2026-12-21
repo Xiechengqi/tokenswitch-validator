@@ -1,7 +1,7 @@
 //! Admin web layer (PLAN §9, S1.7–S1.14): server-rendered pages with askama,
 //! optional cookie-session authentication and embedded static assets.
 //! Authentication is opt-in: unless `--admin-password` is given at startup
-//! the admin panel is fully open and no origin/domain restriction applies.
+//! the listener is limited to loopback. Browser writes are origin checked.
 //!
 //! Everything is mounted by [`router`]; the integration in `main.rs` only
 //! needs `mod web;` plus `.merge(web::router(state.clone()))` before
@@ -13,10 +13,15 @@ pub mod assets;
 pub mod auth_pages;
 pub mod crud;
 pub mod pages;
+pub mod service;
+pub mod upgrade;
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::auth;
+use crate::{util, AppState};
+use askama::Template;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -25,12 +30,26 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use askama::Template;
-use crate::auth;
-use crate::{util, AppState};
 
 /// Crate version stamped onto asset URLs so deploys bust caches.
-pub const ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Cache-busting query value for  URLs. Asset bytes are immutable
+/// per binary build, and the build timestamp is exactly that identity — the
+/// package version is not, since it stays constant across releases and left
+/// browsers serving stale JS for the max-age hour after an upgrade.
+pub const ASSET_VERSION: &str = env!("TSV_BUILD_TIME");
+
+tokio::task_local! {
+    /// Whether the request being served runs with authentication enabled.
+    /// Scoped by [`admin_auth_mw`] so templates can hide password/logout
+    /// controls in open mode without threading a field through every page.
+    static AUTH_ENABLED: bool;
+}
+
+/// Template helper: `true` unless the current request is served in open
+/// (password-less) mode. Defaults to `true` outside the admin middleware.
+pub(crate) fn auth_enabled() -> bool {
+    AUTH_ENABLED.try_with(|v| *v).unwrap_or(true)
+}
 
 /// State for the whole web subtree. The login throttle lives on [`AppState`]
 /// itself, so this wrapper exists only to give the subtree its own axum state
@@ -57,7 +76,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Authenticated admin area. `route_layer` is scoped to exactly these
     // routes; everything merged in later stays public.
     let admin = Router::new()
-        .route("/admin", get(pages::dashboard))
+        .route("/admin", get(pages::admin_index))
         .route("/admin/matrix", get(pages::matrix))
         .route(
             "/admin/cells/{env}/{agent}/{provider}",
@@ -76,13 +95,23 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(pages::cell_auto_toggle),
         )
         .route("/admin/matrix/auto", post(pages::matrix_auto_toggle))
+        .route("/admin/matrix/auto-config", post(pages::matrix_auto_config))
         .route("/admin/runs", get(pages::runs))
         .route("/admin/runs/{id}", get(pages::run_detail))
         .route("/admin/audits", get(pages::audits))
         .route("/admin/events", get(sse_events))
-        .route("/admin/password", get(auth_pages::password_page).post(auth_pages::password_post))
-        .route("/admin/totp", get(auth_pages::totp_page).post(auth_pages::totp_post))
-        .route("/admin/settings", get(crud::settings_page).post(crud::settings_post))
+        .route(
+            "/admin/password",
+            get(auth_pages::password_page).post(auth_pages::password_post),
+        )
+        .route(
+            "/admin/password/modal",
+            get(auth_pages::password_modal_get).post(auth_pages::password_modal_post),
+        )
+        .route(
+            "/admin/settings",
+            get(crud::settings_page).post(crud::settings_post),
+        )
         .route("/admin/environments", get(crud::environments_list))
         .route(
             "/admin/environments/new",
@@ -96,14 +125,51 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/environments/{id}/sync",
             post(crud::environment_sync_now),
         )
-        .route("/admin/environments/{id}/delete", post(crud::environment_delete))
+        .route(
+            "/admin/environments/{id}/delete",
+            post(crud::environment_delete),
+        )
         .route("/admin/agents", get(crud::agents_list))
         .route("/admin/machines", post(crud::machine_create))
         .route("/admin/machines/{id}/delete", post(crud::machine_delete))
-        .route("/admin/agents/new", get(crud::agent_new).post(crud::agent_create))
-        .route("/admin/agents/{id}", get(crud::agent_edit).post(crud::agent_update))
+        .route(
+            "/admin/agents/new",
+            get(crud::agent_new).post(crud::agent_create),
+        )
+        .route(
+            "/admin/agents/{id}",
+            get(crud::agent_edit).post(crud::agent_update),
+        )
+        .route("/admin/agents/restore", post(crud::restore_agents))
         .route("/admin/agents/{id}/delete", post(crud::agent_delete))
-        .route("/admin/agents/{id}/toggle-enabled", post(crud::agent_toggle_enabled))
+        .route(
+            "/admin/agents/{id}/toggle-enabled",
+            post(crud::agent_toggle_enabled),
+        )
+        .route("/admin/agents/{id}/view", get(crud::agent_view))
+        .route(
+            "/admin/agents/{id}/upgrade",
+            post(upgrade::agent_upgrade_start),
+        )
+        .route(
+            "/admin/upgrade-jobs/{job_id}",
+            get(upgrade::agent_upgrade_poll),
+        )
+        .route("/admin/service/restart", post(service::service_restart))
+        .route("/admin/service/rollback", post(service::service_rollback))
+        .route("/admin/service/upgrade", post(service::service_upgrade))
+        .route(
+            "/admin/service/upgrade-jobs/{job_id}",
+            get(service::service_upgrade_poll),
+        )
+        .route(
+            "/admin/service/check-updates",
+            post(service::service_check_updates),
+        )
+        .route(
+            "/admin/service/version-info",
+            get(service::service_version_info),
+        )
         .route("/admin/providers", get(crud::providers_list))
         .route(
             "/admin/providers/new",
@@ -122,14 +188,27 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/share-cards/{id}/select",
             post(crud::share_card_select),
         )
+        .route(
+            "/admin/share-cards/{id}/diagnostics",
+            post(crud::diagnostics),
+        )
         .route("/admin/targets", get(crud::targets_list))
-        .route("/admin/targets/new", get(crud::target_new).post(crud::target_create))
-        .route("/admin/targets/{id}", get(crud::target_edit).post(crud::target_update))
+        .route(
+            "/admin/targets/new",
+            get(crud::target_new).post(crud::target_create),
+        )
+        .route(
+            "/admin/targets/{id}",
+            get(crud::target_edit).post(crud::target_update),
+        )
         .route("/admin/targets/{id}/delete", post(crud::target_delete))
         .route_layer(middleware::from_fn_with_state(web.clone(), admin_auth_mw));
 
     let public = Router::new()
-        .route("/login", get(auth_pages::login_page).post(auth_pages::login_post))
+        .route(
+            "/login",
+            get(auth_pages::login_page).post(auth_pages::login_post),
+        )
         .route(
             "/admin/login",
             get(auth_pages::login_page).post(auth_pages::login_post),
@@ -155,8 +234,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// Admin authentication gate, per PLAN §12/S1.6:
 /// - fully open unless `--admin-password` was given at startup;
 /// - the session cookie must map to a live in-memory session;
-/// - sessions flagged `must_change_password` / `totp_pending` are confined to
-///   the respective forced-flow pages;
+/// - sessions flagged `must_change_password` are confined to the forced
+///   password-change page;
 /// - htmx requests get `HX-Redirect` instead of a plain 303 so the client
 ///   performs a full navigation.
 async fn admin_auth_mw(
@@ -168,10 +247,8 @@ async fn admin_auth_mw(
     // public. Handlers that extract a SessionToken receive a sentinel so the
     // extractor never fails; the token is never validated against anything.
     if !state.app.config.auth_enabled() {
-        request
-            .extensions_mut()
-            .insert(SessionToken(String::new()));
-        return next.run(request).await;
+        request.extensions_mut().insert(SessionToken(String::new()));
+        return AUTH_ENABLED.scope(false, next.run(request)).await;
     }
 
     let htmx = request.headers().contains_key("hx-request");
@@ -181,18 +258,13 @@ async fn admin_auth_mw(
     let snapshot = {
         let sessions = state.app.sessions.read().await;
         token.as_deref().and_then(|t| {
-            sessions.get(t).map(|s| {
-                (
-                    t.to_string(),
-                    s.created_at,
-                    s.must_change_password,
-                    s.totp_pending,
-                )
-            })
+            sessions
+                .get(t)
+                .map(|s| (t.to_string(), s.created_at, s.must_change_password))
         })
     };
 
-    let Some((token, created_at, must_change_password, totp_pending)) = snapshot else {
+    let Some((token, created_at, must_change_password)) = snapshot else {
         return login_redirect(htmx);
     };
 
@@ -205,35 +277,53 @@ async fn admin_auth_mw(
     if must_change_password && !path.starts_with("/admin/password") {
         return redirect_or_hx(htmx, "/admin/password");
     }
-    if !must_change_password && totp_pending && !path.starts_with("/admin/totp") {
-        return redirect_or_hx(htmx, "/admin/totp");
-    }
 
     request.extensions_mut().insert(SessionToken(token));
-    next.run(request).await
+    AUTH_ENABLED.scope(true, next.run(request)).await
 }
 
-/// Admin response headers. No cross-origin or embedding restriction is
-/// applied: the panel may be framed, proxied and reached through any number
-/// of names at once. `nosniff` is deliberately absent too: when a proxy or
-/// tunnel strips Content-Type, the browser may still sniff `<!DOCTYPE` and
-/// render instead of falling back to plaintext — all responses are
-/// server-generated, so MIME-confusion hardening buys nothing here.
-/// `unsafe-inline` is granted to styles only: htmx is configured with
-/// `allowEval: false` and no inline scripts exist.
-async fn security_headers_mw(State(_state): State<WebState>, request: Request, next: Next) -> Response {
+/// Enforce same-origin browser writes independently of login mode.
+async fn security_headers_mw(
+    State(_state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == axum::http::Method::POST {
+        let headers = request.headers();
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let foreign = headers.get(header::ORIGIN).is_some_and(|raw| {
+            let Ok(url) = url::Url::parse(raw.to_str().unwrap_or("")) else {
+                return true;
+            };
+            !matches!(url.scheme(), "http" | "https")
+                || !host.is_some_and(|authority| {
+                    url::Url::parse(&format!("{}://{}", url.scheme(), authority))
+                        .is_ok_and(|expected| expected.origin() == url.origin())
+                })
+        });
+        if foreign
+            || headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v == "cross-site")
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
-         font-src 'self'; script-src 'self'; connect-src 'self'"
+         font-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'self'"
             .parse()
             .expect("static CSP header is valid"),
     );
     headers.insert(
         header::REFERRER_POLICY,
-        "no-referrer".parse().expect("static header is valid"),
+        "same-origin".parse().expect("static header is valid"),
     );
     response
 }
@@ -350,6 +440,7 @@ pub(crate) fn render<T: askama::Template>(tpl: &T) -> Result<Html<String>, WebEr
 /// Uniform error type for web handlers: renders the error page template with
 /// a status-appropriate message and never leaks internals on 500s.
 pub enum WebError {
+    Conflict(String),
     NotFound(String),
     BadRequest(String),
     Internal(anyhow::Error),
@@ -387,10 +478,19 @@ struct ErrorPage {
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         let (status, heading, detail, log) = match self {
-            WebError::NotFound(m) => (StatusCode::NOT_FOUND, "没找到 / Not found".to_string(), m, None),
-            WebError::BadRequest(m) => {
-                (StatusCode::BAD_REQUEST, "请求有误 / Bad request".to_string(), m, None)
-            }
+            WebError::NotFound(m) => (
+                StatusCode::NOT_FOUND,
+                "没找到 / Not found".to_string(),
+                m,
+                None,
+            ),
+            WebError::Conflict(m) => (StatusCode::CONFLICT, "请刷新页面".into(), m, None),
+            WebError::BadRequest(m) => (
+                StatusCode::BAD_REQUEST,
+                "请求有误 / Bad request".to_string(),
+                m,
+                None,
+            ),
             WebError::Internal(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "内部错误 / Internal error".to_string(),
@@ -417,6 +517,8 @@ impl IntoResponse for WebError {
 /// Small helper for query-string driven flash toasts after POST-redirect-GET.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct FlashQuery {
+    pub page: Option<u32>,
+    pub q: Option<String>,
     pub saved: Option<String>,
 }
 
@@ -524,17 +626,28 @@ pub(crate) fn step_dot_class(status: crate::models::StepStatus) -> &'static str 
 // Render + flow smoke tests: memory database, seeded presets, full auth flow
 // ---------------------------------------------------------------------------
 
-
 /// SSE stream of run lifecycle events for live admin UI updates.
-pub(crate) async fn sse_events(
-    State(state): State<WebState>,
-) -> impl axum::response::IntoResponse {
+pub(crate) async fn sse_events(State(state): State<WebState>) -> impl axum::response::IntoResponse {
     use axum::response::sse::{Event, Sse};
     use futures_util::stream::StreamExt;
     let rx = state.app.events.subscribe();
-    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
-        .filter_map(|msg| async move { msg.ok() })
-        .map(|payload| Ok::<Event, std::convert::Infallible>(Event::default().data(payload)));
+    let events = Box::pin(
+        tokio_stream::wrappers::BroadcastStream::new(rx)
+            .filter_map(|msg| async move { msg.ok() })
+            .map(|payload| Ok::<Event, std::convert::Infallible>(Event::default().data(payload))),
+    );
+    // An SSE response never completes on its own, so an open admin tab would
+    // pin graceful shutdown forever. Ending the stream as soon as shutdown is
+    // requested lets connections drain; browsers simply reconnect if the
+    // process is actually reloading rather than exiting.
+    let shutdown = state.app.shutdown.clone();
+    let stream =
+        futures_util::stream::unfold((events, shutdown), |(mut events, shutdown)| async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => None,
+                item = events.next() => item.map(|event| (event, (events, shutdown))),
+            }
+        });
     Sse::new(stream).keep_alive(
         axum::response::sse::KeepAlive::new()
             .interval(std::time::Duration::from_secs(25))
@@ -551,7 +664,7 @@ mod tests {
     use axum::http::Request;
     use axum::Json;
     use serde_json::{json, Value};
-    use std::path::PathBuf;
+
     use tower::ServiceExt;
 
     struct Harness {
@@ -574,11 +687,25 @@ mod tests {
     }
 
     fn harness_with(admin_password: Option<&str>) -> Harness {
+        harness_seeded(admin_password, true)
+    }
+
+    /// Harness without the pre-seeded environment: the single-Router gate
+    /// rejects creation while one exists, so creation-flow tests need a
+    /// world where connecting the first Router is still possible.
+    fn authed_harness_no_env() -> Harness {
+        harness_seeded(Some(TEST_PASSWORD), false)
+    }
+
+    fn harness_seeded(admin_password: Option<&str>, seed_env: bool) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Db::open_memory().expect("memory db");
         let now = util::now_millis();
         db.with(|conn| {
             seed::seed_if_empty(conn, now)?;
+            if !seed_env {
+                return Ok(());
+            }
             crate::store::insert_environment(
                 conn,
                 &crate::models::Environment {
@@ -604,7 +731,7 @@ mod tests {
         })
         .expect("seed");
         if let Some(pw) = admin_password {
-            db.with(|conn| auth::install_startup_password(conn, pw).map_err(Into::into))
+            db.with(|conn| auth::install_startup_password(conn, pw))
                 .expect("install startup password");
         }
         let config = Config {
@@ -614,6 +741,7 @@ mod tests {
             trusted_proxies: String::new(),
             client_ip_header: String::new(),
             admin_password: admin_password.unwrap_or_default().to_string(),
+            password_in_db: false,
         };
         let orch_dir = tempfile::tempdir().expect("orch tempdir");
         let orch_db = crate::db::Db::open(&orch_dir.path().join("orch.db")).expect("orch db");
@@ -623,7 +751,12 @@ mod tests {
             crate::runner::orchestrator::OrchestratorConfig::default(),
         ));
         std::mem::forget(orch_dir);
-        let state = AppState::new(db, config, orchestrator, tokio::sync::broadcast::channel(16).0);
+        let state = AppState::new(
+            db,
+            config,
+            orchestrator,
+            tokio::sync::broadcast::channel(16).0,
+        );
         let router = router(state.clone());
         Harness {
             router,
@@ -639,7 +772,11 @@ mod tests {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
-    fn get(router: &Router, path: &str, cookie: Option<&str>) -> impl std::future::Future<Output = Response> {
+    fn get(
+        router: &Router,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> impl std::future::Future<Output = Response> {
         let mut builder = Request::builder().method("GET").uri(path);
         if let Some(cookie) = cookie {
             builder = builder.header("cookie", cookie);
@@ -672,9 +809,9 @@ mod tests {
     }
 
     /// Drive the authentication story through the real middleware and
-    /// handlers with a startup password: redirect → login → forced TOTP
-    /// binding → dashboard, then spot-check every other page renders. There
-    /// is no forced password change: the operator chose the password.
+    /// handlers with a startup password: redirect → login → dashboard,
+    /// then spot-check every other page renders. There is no forced
+    /// password change: the operator chose the password.
     #[tokio::test]
     async fn zen_drawer_exposes_separate_results_and_only_previews_history() {
         let h = harness();
@@ -684,6 +821,9 @@ mod tests {
                 conn.execute_batch(
                     "
                 INSERT INTO providers(key,name,provider_type,created_at,updated_at) VALUES('test-zen','Zen','opencode_zen',0,0);
+                UPDATE agents SET enabled=1 WHERE key='codex';
+                INSERT INTO targets(environment_id,provider_id,share_id,base_url,api_key,protocols,model_responses,updated_at)
+                  SELECT 1,id,'s','https://example.test','mock','responses','test-model',0 FROM providers WHERE key='test-zen';
                 INSERT INTO runs(id,environment_id,scope,scenarios,trigger,status,created_at) VALUES
                     (40,1,'','basic','manual','done',0),(42,1,'','basic','manual','done',1);
                 INSERT INTO cell_results(id,run_id,environment_id,agent_id,provider_id,status,created_at,protocol,model,cli_mode,judgement_version)
@@ -750,71 +890,64 @@ mod tests {
         let response = get(&h.router, "/admin", None).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
             Some("/login")
         );
 
-        // 2. The login page renders.
+        // 2. A native form POST must keep a non-null same-origin Origin.
         let response = get(&h.router, "/login", None).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["referrer-policy"], "same-origin");
         let body = body_string(response).await;
-        assert!(body.contains("password"), "login form renders: {}", &body[..200.min(body.len())]);
+        assert!(
+            body.contains("password"),
+            "login form renders: {}",
+            &body[..200.min(body.len())]
+        );
 
         // 3. Wrong password is a generic 401.
         let response = post_form(&h.router, "/login", "password=wrong-password", None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        // 4. Correct startup password sets the cookie and heads for TOTP
-        //    binding (no forced password change: the operator chose it).
+        // 4. Correct startup password sets the cookie and heads straight
+        //    for the panel — password-only authentication, no second factor.
         let form = format!("password={}", urlencoding(TEST_PASSWORD));
         let response = post_form(&h.router, "/login", &form, None).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "login redirects");
         let cookie = cookie_from(&response);
         assert!(cookie.starts_with(auth::SESSION_COOKIE_NAME));
-        let location = response.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert_eq!(location, "/admin/totp");
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(location, "/admin");
 
-        // 5. The session is confined to the TOTP flow until finished.
-        let response = get(&h.router, "/admin", Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        // 5. The session reaches the panel immediately; the retired TOTP
+        //    route is gone rather than redirecting anywhere.
+        let response = get(&h.router, "/admin/matrix", Some(&cookie)).await;
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
-            Some("/admin/totp")
+            response.status(),
+            StatusCode::OK,
+            "panel reachable right after login"
         );
-
-        // 6. TOTP page renders a QR code svg.
         let response = get(&h.router, "/admin/totp", Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_string(response).await;
-        assert!(body.contains("<svg"), "qr svg renders");
-
-        // 7. Verify with the real current TOTP code.
-        let secret = h
-            .state
-            .db
-            .with(|conn| crate::store::get_setting(conn, "admin_totp_secret_pending"))
-            .expect("setting")
-            .expect("pending secret");
-        let now_secs = util::now_millis() / 1000;
-        let code = auth::totp_now(&secret, now_secs as u64);
-        let response = post_form(&h.router, "/admin/totp", &format!("code={}", code), Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "totp verify redirects: {}", response.status());
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
-            Some("/admin")
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "totp route removed"
         );
 
         // 8. Fully authenticated: every page renders. Assert status and that
         // the HTML shell actually made it out.
         let pages = [
-            "/admin",
             "/admin/matrix",
             "/admin/runs",
             "/admin/agents",
-            "/admin/agents/new",
             "/admin/providers",
-            "/admin/providers/new",
-            "/admin/targets/new",
             "/admin/environments",
             "/admin/environments/new",
             "/admin/settings",
@@ -836,12 +969,23 @@ mod tests {
         for (path, location) in [
             ("/admin/audits", "/admin/runs#audit"),
             ("/admin/targets", "/admin/providers"),
-            ("/admin/targets?provider=claude-oauth", "/admin/providers?provider=claude-oauth"),
+            (
+                "/admin/targets?provider=claude-oauth",
+                "/admin/providers?provider=claude-oauth",
+            ),
         ] {
             let response = get(&h.router, path, Some(&cookie)).await;
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{} redirects", path);
             assert_eq!(
-                response.headers().get("location").and_then(|v| v.to_str().ok()),
+                response.status(),
+                StatusCode::SEE_OTHER,
+                "{} redirects",
+                path
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok()),
                 Some(location),
                 "{} redirect target",
                 path
@@ -849,31 +993,82 @@ mod tests {
         }
 
         // 9. Edit pages render for the seeded rows.
-        let (agent_id, provider_id) = h
+        let (agent_id, _provider_id) = h
             .state
             .db
             .with(|conn| {
-                let agent = crate::store::list_agents(conn)?.into_iter().next().expect("seeded agent");
-                let provider = crate::store::list_providers(conn)?.into_iter().next().expect("seeded provider");
+                let agent = crate::store::list_agents(conn)?
+                    .into_iter()
+                    .next()
+                    .expect("seeded agent");
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .next()
+                    .expect("seeded provider");
                 Ok((agent.id, provider.id))
             })
             .expect("ids");
-        for path in [
-            format!("/admin/agents/{}", agent_id),
-            format!("/admin/providers/{}", provider_id),
-            "/admin/environments/1".to_string(),
-        ] {
+        // The agent detail route now serves the read-only fragment (editing is
+        // scan-managed), so only the environment edit page renders here.
+        for path in ["/admin/environments/1".to_string()] {
             let response = get(&h.router, &path, Some(&cookie)).await;
             assert_eq!(response.status(), StatusCode::OK, "{} renders", path);
         }
+
+        // The read-only agent fragment renders for the modal.
+        let response = get(
+            &h.router,
+            &format!("/admin/agents/{agent_id}/view"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "agent view fragment renders"
+        );
+        let body = body_string(response).await;
+        assert!(body.contains("aview-grid"), "view fragment structure");
+        assert!(body.contains("启动参数模板"), "template sections visible");
+
+        // Manual agent creation/editing is rejected outright.
+        let response = get(&h.router, "/admin/agents/new", Some(&cookie)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "agent creation forbidden"
+        );
+        let response = post_form(
+            &h.router,
+            &format!("/admin/agents/{agent_id}"),
+            "name=x",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "agent editing forbidden"
+        );
+        let body = body_string(response).await;
+        assert!(
+            body.contains("扫描自动接入"),
+            "rejection explains scan management"
+        );
 
         // 10. The cell drawer fragment and run detail render too.
         let (agent_key, provider_key) = h
             .state
             .db
             .with(|conn| {
-                let agent = crate::store::list_agents(conn)?.into_iter().next().expect("seeded agent");
-                let provider = crate::store::list_providers(conn)?.into_iter().next().expect("seeded provider");
+                let agent = crate::store::list_agents(conn)?
+                    .into_iter()
+                    .next()
+                    .expect("seeded agent");
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .next()
+                    .expect("seeded provider");
                 Ok((agent.key, provider.key))
             })
             .expect("keys");
@@ -881,7 +1076,12 @@ mod tests {
         let response = get(&h.router, &drawer_path, Some(&cookie)).await;
         let status = response.status();
         let body = body_string(response).await;
-        assert_eq!(status, StatusCode::OK, "cell drawer renders: {}", &body[..200.min(body.len())]);
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "cell drawer renders: {}",
+            &body[..200.min(body.len())]
+        );
         assert!(body.contains("drawer"), "drawer fragment markup present");
 
         let now = util::now_millis();
@@ -899,19 +1099,28 @@ mod tests {
         let response = get(&h.router, "/admin/runs/1", Some(&cookie)).await;
         let status = response.status();
         let body = body_string(response).await;
-        assert_eq!(status, StatusCode::OK, "run detail renders: {}", &body[..200.min(body.len())]);
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "run detail renders: {}",
+            &body[..200.min(body.len())]
+        );
 
         // 11. Static assets serve with the right content type.
         let response = get(&h.router, "/assets/style.css", None).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let ct = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ct = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         assert!(ct.starts_with("text/css"), "css content type: {}", ct);
         let response = get(&h.router, "/assets/htmx.min.js", None).await;
         assert_eq!(response.status(), StatusCode::OK, "htmx asset serves");
     }
 
     /// Open mode (no --admin-password): the whole panel — including POSTs —
-    /// is reachable with no cookie, no login and no Origin/Host requirements.
+    /// is reachable without a cookie. Cross-site writes are still rejected.
     #[tokio::test]
     async fn open_mode_full_access_without_credentials() {
         let h = harness();
@@ -920,30 +1129,51 @@ mod tests {
         let response = get(&h.router, "/login", None).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
             Some("/admin")
         );
 
+        // /admin lands on the matrix via redirect (the dashboard is gone).
+        let response = get(&h.router, "/admin", None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "/admin redirects to the matrix"
+        );
+
         // Every admin page renders without any cookie.
-        for path in ["/admin", "/admin/matrix", "/admin/runs", "/admin/settings", "/admin/agents"] {
+        for path in [
+            "/admin/matrix",
+            "/admin/runs",
+            "/admin/settings",
+            "/admin/agents",
+        ] {
             let response = get(&h.router, path, None).await;
             let status = response.status();
             let body = body_string(response).await;
             assert!(
                 status == StatusCode::OK,
                 "open mode {} renders 200, got {} — {}",
-                path, status, &body[..160.min(body.len())]
+                path,
+                status,
+                &body[..160.min(body.len())]
             );
         }
 
-        // POSTs sail through with no Origin header at all — and a foreign
-        // Origin makes no difference either, there is no domain restriction.
+        // Allow local clients without Origin and reject cross-origin browser writes.
         let response = post_form(&h.router, "/admin/settings",
             "concurrency=2&daily_invocation_budget=200&retry_on_error=1&retry_backoff_secs=300&s_basic=on&s_tool=on&paused=off&stale_after_days=7&keep_sandboxes=failed&artifact_retention_days=14&min_free_disk_mb=1024&public_base_url=&default_public_env=test&display_utc_offset_minutes=480&public_rate_limit_per_min=30&embed_default_lang=zh&embed_frame_ancestors=&schedule=off&version_check_interval_mins=60&webhook_url=&contract_source_url=",
             None).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "open mode settings POST works");
+        assert_eq!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "open mode settings POST works"
+        );
 
-        let mut evil = Request::builder()
+        let evil = Request::builder()
             .method("POST")
             .uri("/admin/settings")
             .header("content-type", "application/x-www-form-urlencoded")
@@ -951,13 +1181,44 @@ mod tests {
             .header("host", "anything-else:8790");
         let request = evil.body(Body::from("concurrency=3&daily_invocation_budget=200&retry_on_error=1&retry_backoff_secs=300&s_basic=on&s_tool=on&paused=off&stale_after_days=7&keep_sandboxes=failed&artifact_retention_days=14&min_free_disk_mb=1024&public_base_url=&default_public_env=test&display_utc_offset_minutes=480&public_rate_limit_per_min=30&embed_default_lang=zh&embed_frame_ancestors=&schedule=off&version_check_interval_mins=60&webhook_url=&contract_source_url=")).expect("request");
         let response = h.router.clone().oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "no origin restriction in open mode");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "reject foreign browser writes"
+        );
 
-        // The forced-flow pages are meaningless and step aside.
+        // The forced-flow pages are meaningless and step aside; the retired
+        // TOTP route does not exist at all anymore.
         let response = get(&h.router, "/admin/password", None).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let response = get(&h.router, "/admin/totp", None).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "totp route removed"
+        );
+    }
+
+    /// Regression: an open SSE stream must not pin the process. The events
+    /// stream ends when the shared shutdown token fires, so hyper's graceful
+    /// drain can complete and Ctrl+C actually exits. Without the shutdown
+    /// select in `sse_events` the body read below would hang forever.
+    #[tokio::test]
+    async fn sse_stream_ends_when_shutdown_is_cancelled() {
+        let h = harness();
+        let response = get(&h.router, "/admin/events", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        h.state.shutdown.cancel();
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            axum::body::to_bytes(response.into_body(), 1 << 20),
+        )
+        .await;
+        assert!(
+            drained.is_ok(),
+            "SSE body must complete once shutdown is requested"
+        );
     }
 
     /// `url` crate form-encoding for the password, enough for the generated
@@ -995,30 +1256,21 @@ mod tests {
         let response = get(&h.router, "/admin", Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
             Some("/login")
         );
     }
 
-    /// Login plus the forced TOTP flow, returning a cookie that reaches the
-    /// whole admin panel. Needs an authed harness.
+    /// Login, returning a cookie that reaches the whole admin panel.
+    /// Needs an authed harness.
     async fn fully_authenticated_cookie(h: &Harness) -> String {
         let form = format!("password={}", urlencoding(TEST_PASSWORD));
         let response = post_form(&h.router, "/login", &form, None).await;
-        let cookie = cookie_from(&response);
-        // The pending secret is minted lazily on the first render of the
-        // binding page, so visit it before reading the setting back.
-        get(&h.router, "/admin/totp", Some(&cookie)).await;
-        let secret = h
-            .state
-            .db
-            .with(|conn| crate::store::get_setting(conn, "admin_totp_secret_pending"))
-            .expect("setting")
-            .expect("pending secret");
-        let now_secs = util::now_millis() / 1000;
-        let code = auth::totp_now(&secret, now_secs as u64);
-        post_form(&h.router, "/admin/totp", &format!("code={}", code), Some(&cookie)).await;
-        cookie
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "login succeeds");
+        cookie_from(&response)
     }
 
     #[tokio::test]
@@ -1026,17 +1278,8 @@ mod tests {
         let h = authed_harness();
         let cookie = fully_authenticated_cookie(&h).await;
 
-        // Environment creation validates slugs and lands back on the edit page.
-        let response = post_form(
-            &h.router,
-            "/admin/environments/new",
-            "name=x&slug=BAD_SLUG&sort_order=0",
-            Some(&cookie),
-        )
-        .await;
-        let body = body_string(response).await;
-        assert!(body.contains("slug"), "invalid slug re-renders with an error");
-
+        // Single-Router product rule: with the seeded environment present,
+        // a second connection is rejected rather than created.
         let response = post_form(
             &h.router,
             "/admin/environments/new",
@@ -1044,9 +1287,25 @@ mod tests {
             Some(&cookie),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "environment created");
+        let body = body_string(response).await;
+        assert!(
+            body.contains("只支持一个 Router"),
+            "second environment rejected by the gate"
+        );
+        let env_count: i64 = h
+            .state
+            .db
+            .with(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM environments", [], |r| r.get(0))?))
+            .expect("count");
+        assert_eq!(env_count, 1, "gate keeps the single environment");
 
         // Settings round-trip: post the whole form, then the values stick.
+        // paused is matrix-owned runtime state, so set it the way the matrix
+        // would before proving the settings save leaves it alone.
+        h.state
+            .db
+            .with(|conn| crate::store::set_setting(conn, "paused", "true"))
+            .expect("seed matrix-owned paused state");
         let response = post_form(
             &h.router,
             "/admin/settings",
@@ -1060,12 +1319,33 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "settings saved");
+        // The two remaining knobs stick; everything else is pinned to its
+        // default no matter what the POST body carried.
         let stored: String = h
             .state
             .db
-            .with(|conn| Ok(crate::store::get_setting(conn, "concurrency")?.unwrap_or_default()))
+            .with(|conn| {
+                Ok(crate::store::get_setting(conn, "default_public_env")?.unwrap_or_default())
+            })
             .expect("read back");
-        assert_eq!(stored, "2");
+        assert_eq!(stored, "test", "default_public_env persists");
+        let pinned: String = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(crate::store::get_setting(conn, "artifact_retention_days")?.unwrap_or_default())
+            })
+            .expect("read back");
+        assert_eq!(pinned, "", "unrelated settings remain absent");
+        let paused_stored: String = h
+            .state
+            .db
+            .with(|conn| Ok(crate::store::get_setting(conn, "paused")?.unwrap_or_default()))
+            .expect("read back");
+        assert_eq!(
+            paused_stored, "true",
+            "paused is matrix-owned runtime state, never reset by settings saves"
+        );
 
         // Audit rows exist for everything the flow did.
         let audits: i64 = h
@@ -1076,25 +1356,43 @@ mod tests {
                 Ok(n)
             })
             .expect("audit count");
-        assert!(audits >= 2, "login + settings writes audited, got {}", audits);
+        assert!(
+            audits >= 2,
+            "login + settings writes audited, got {}",
+            audits
+        );
 
         let response = post_form(&h.router, "/admin/environments/1/sync", "", Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "failed manual sync returns to merged page");
         assert_eq!(
-            response.headers().get("location").and_then(|v| v.to_str().ok()),
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "failed manual sync returns to merged page"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
             Some("/admin/providers?sync_failed=1")
         );
         let sync_status: String = h
             .state
             .db
-            .with(|conn| Ok(crate::store::get_setting(conn, "router_last_sync_status.1")?.unwrap_or_default()))
+            .with(|conn| {
+                Ok(
+                    crate::store::get_setting(conn, "router_last_sync_status.1")?
+                        .unwrap_or_default(),
+                )
+            })
             .expect("sync status");
         assert_eq!(sync_status, "error");
         let response = get(&h.router, "/admin/providers?sync_failed=1", Some(&cookie)).await;
         let body = body_string(response).await;
-        assert!(body.contains("Router 重新获取失败"), "failure notice renders");
+        assert!(
+            body.contains("Router 重新获取失败"),
+            "failure notice renders"
+        );
     }
-
 
     async fn mock_router_register(Json(body): Json<Value>) -> Json<Value> {
         assert_eq!(body["protocolEpoch"], crate::router_client::PROTOCOL_EPOCH);
@@ -1263,7 +1561,7 @@ mod tests {
             axum::serve(listener, mock).await.unwrap();
         });
 
-        let h = authed_harness();
+        let h = authed_harness_no_env();
         let cookie = fully_authenticated_cookie(&h).await;
         let router_url = format!("http://{}", addr)
             .replace(':', "%3A")
@@ -1274,17 +1572,49 @@ mod tests {
         let response = post_form(&h.router, "/admin/environments/new", &form, Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK, "import report renders");
         let body = body_string(response).await;
-        assert!(body.contains("Router 导入结果"), "report page: {}", body.chars().take(400).collect::<String>());
+        assert!(
+            body.contains("Router 导入结果"),
+            "report page: {}",
+            body.chars().take(400).collect::<String>()
+        );
         assert!(body.contains("share-a"));
 
-        let (env_count, provider_count, target_count, card_count, api_key, read_token, device_secret, device_id, refresh_token, password_setting_hits, password_audit_hits) = h
+        let (
+            env_count,
+            provider_count,
+            target_count,
+            card_count,
+            api_key,
+            read_token,
+            device_secret,
+            device_id,
+            refresh_token,
+            password_setting_hits,
+            password_audit_hits,
+        ) = h
             .state
             .db
             .with(|conn| {
-                let env_count: i64 = conn.query_row("SELECT COUNT(*) FROM environments WHERE slug='127'", [], |r| r.get(0))?;
-                let provider_count: i64 = conn.query_row("SELECT COUNT(*) FROM providers WHERE provider_type='codex_oauth'", [], |r| r.get(0))?;
-                let target_count: i64 = conn.query_row("SELECT COUNT(*) FROM targets WHERE share_id='share-a'", [], |r| r.get(0))?;
-                let card_count: i64 = conn.query_row("SELECT COUNT(*) FROM share_cards WHERE share_id IN ('share-a','share-b')", [], |r| r.get(0))?;
+                let env_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM environments WHERE slug='127'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let provider_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM providers WHERE provider_type='codex_oauth'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let target_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM targets WHERE share_id='share-a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let card_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM share_cards WHERE share_id IN ('share-a','share-b')",
+                    [],
+                    |r| r.get(0),
+                )?;
                 let claude_card_model: String = conn.query_row(
                     "SELECT model_messages FROM share_cards WHERE share_id='share-c'",
                     [],
@@ -1299,9 +1629,12 @@ mod tests {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let device_secret = crate::store::get_setting(conn, "router_device_secret.2")?.unwrap_or_default();
-                let device_id = crate::store::get_setting(conn, "router_device_id.2")?.unwrap_or_default();
-                let refresh_token = crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default();
+                let device_secret =
+                    crate::store::get_setting(conn, "router_device_secret.1")?.unwrap_or_default();
+                let device_id =
+                    crate::store::get_setting(conn, "router_device_id.1")?.unwrap_or_default();
+                let refresh_token =
+                    crate::store::get_setting(conn, "router_refresh_token.1")?.unwrap_or_default();
                 let password_setting_hits: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM settings WHERE value LIKE '%router-secret%'",
                     [],
@@ -1312,19 +1645,41 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok((env_count, provider_count, target_count, card_count, api_key, read_token, device_secret, device_id, refresh_token, password_setting_hits, password_audit_hits))
+                Ok((
+                    env_count,
+                    provider_count,
+                    target_count,
+                    card_count,
+                    api_key,
+                    read_token,
+                    device_secret,
+                    device_id,
+                    refresh_token,
+                    password_setting_hits,
+                    password_audit_hits,
+                ))
             })
             .expect("database assertions");
         assert_eq!(env_count, 1);
-        assert_eq!(provider_count, 1, "reuses the seeded codex_oauth provider instead of duplicating it");
-        assert_eq!(target_count, 0, "import never writes targets on its own anymore");
+        assert_eq!(
+            provider_count, 1,
+            "reuses the seeded codex_oauth provider instead of duplicating it"
+        );
+        assert_eq!(
+            target_count, 0,
+            "import never writes targets on its own anymore"
+        );
         assert_eq!(card_count, 2, "every invokable codex share becomes a card");
         assert_eq!(api_key, "user-api-token");
         assert_eq!(read_token, "user-api-token");
         assert!(!device_secret.is_empty());
         assert_eq!(device_id, "device-test");
         assert_eq!(refresh_token, "refresh-test");
-        assert_eq!(password_setting_hits + password_audit_hits, 0, "Router password is never persisted or audited");
+        assert_eq!(
+            password_setting_hits + password_audit_hits,
+            0,
+            "Router password is never persisted or audited"
+        );
 
         // Before any selection the providers page offers the cards but shows
         // the provider column as unselected. The default tab is the first
@@ -1343,13 +1698,24 @@ mod tests {
             "Share C Claude",
             "claude-haiku-4-5-20251001",
         ] {
-            assert!(body.contains(expected), "providers default tab contains {expected}: missing");
+            assert!(
+                body.contains(expected),
+                "providers default tab contains {expected}: missing"
+            );
         }
-        let response = get(&h.router, "/admin/providers?provider=codex-oauth", Some(&cookie)).await;
+        let response = get(
+            &h.router,
+            "/admin/providers?provider=codex-oauth",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
         for expected in ["Share A", "Share B", "alias-model", "离线"] {
-            assert!(body.contains(expected), "codex tab contains {expected}: missing");
+            assert!(
+                body.contains(expected),
+                "codex tab contains {expected}: missing"
+            );
         }
 
         // Clicking a card is what writes the target.
@@ -1371,15 +1737,31 @@ mod tests {
             Some(&cookie),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER, "select redirects back to providers");
+        assert_eq!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "select redirects back to providers"
+        );
         let (target_count, target_model, target_key) = h
             .state
             .db
             .with(|conn| {
                 Ok((
-                    conn.query_row("SELECT COUNT(*) FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, i64>(0))?,
-                    conn.query_row("SELECT model_responses FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, String>(0))?,
-                    conn.query_row("SELECT api_key FROM targets WHERE share_id='share-a'", [], |r| r.get::<_, String>(0))?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM targets WHERE share_id='share-a'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT model_responses FROM targets WHERE share_id='share-a'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT api_key FROM targets WHERE share_id='share-a'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )?,
                 ))
             })
             .expect("post-select target assertions");
@@ -1390,66 +1772,109 @@ mod tests {
             "selected target inherits the environment key, which apply_import set to the Router user token"
         );
 
-        let response = get(&h.router, "/admin/providers?provider=codex-oauth", Some(&cookie)).await;
+        let response = get(
+            &h.router,
+            "/admin/providers?provider=codex-oauth",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
-        assert!(body.contains("测试中"), "selected card is marked as under test");
-        assert!(body.contains("1.2M / 5.0M"), "usage counters render compactly");
+        assert!(
+            body.contains("测试中"),
+            "selected card is marked as under test"
+        );
+        assert!(
+            body.contains("1.2M / 5.0M"),
+            "usage counters render compactly"
+        );
         assert!(body.contains("离线"), "offline share-b is labelled");
         assert!(body.contains("共享"), "shared access badge renders");
-        assert!(body.contains("长期"), "far-future expiry renders as long-lived");
+        assert!(
+            body.contains("长期"),
+            "far-future expiry renders as long-lived"
+        );
 
         // A later sync uses the rotating refresh session and does not need the password.
         let edit_form = format!(
             "name=&slug=&sort_order=0&allow_inference=on&router_url={router_url}&admin_email=admin%40example.com&sync_import=1"
         );
-        let response = post_form(&h.router, "/admin/environments/2", &edit_form, Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::OK, "refresh sync report renders");
+        let response = post_form(
+            &h.router,
+            "/admin/environments/1",
+            &edit_form,
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "refresh sync report renders"
+        );
         let rotated: String = h
             .state
             .db
-            .with(|conn| Ok(crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default()))
+            .with(|conn| {
+                Ok(crate::store::get_setting(conn, "router_refresh_token.1")?.unwrap_or_default())
+            })
             .expect("rotated refresh token");
         assert_eq!(rotated, "refresh-rotated");
 
-        let response = post_form(&h.router, "/admin/environments/2/sync", "", Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::OK, "manual router sync report renders");
+        let response = post_form(&h.router, "/admin/environments/1/sync", "", Some(&cookie)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "manual router sync report renders"
+        );
         let body = body_string(response).await;
-        assert!(body.contains("Router 导入结果"), "manual sync report: {}", body.chars().take(300).collect::<String>());
+        assert!(
+            body.contains("Router 导入结果"),
+            "manual sync report: {}",
+            body.chars().take(300).collect::<String>()
+        );
         let (rotated, sync_status, sync_detail) = h
             .state
             .db
             .with(|conn| {
                 Ok((
-                    crate::store::get_setting(conn, "router_refresh_token.2")?.unwrap_or_default(),
-                    crate::store::get_setting(conn, "router_last_sync_status.2")?.unwrap_or_default(),
-                    crate::store::get_setting(conn, "router_last_sync_detail.2")?.unwrap_or_default(),
+                    crate::store::get_setting(conn, "router_refresh_token.1")?.unwrap_or_default(),
+                    crate::store::get_setting(conn, "router_last_sync_status.1")?
+                        .unwrap_or_default(),
+                    crate::store::get_setting(conn, "router_last_sync_detail.1")?
+                        .unwrap_or_default(),
                 ))
             })
             .expect("manual sync state");
         assert_eq!(rotated, "refresh-rotated-2");
         assert_eq!(sync_status, "ok");
-        assert!(sync_detail.contains("读取 share"), "sync detail recorded: {sync_detail}");
+        assert!(
+            sync_detail.contains("读取 share"),
+            "sync detail recorded: {sync_detail}"
+        );
 
-        let response = post_form(&h.router, "/admin/environments/2/delete", "", Some(&cookie)).await;
+        let response =
+            post_form(&h.router, "/admin/environments/1/delete", "", Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let leftover_router_keys: i64 = h
             .state
             .db
             .with(|conn| {
                 Ok(conn.query_row(
-                    "SELECT COUNT(*) FROM settings WHERE key LIKE 'router_device_secret.2'
-                        OR key LIKE 'router_device_id.2'
-                        OR key LIKE 'router_refresh_token.2'
-                        OR key LIKE 'router_last_sync_at.2'
-                        OR key LIKE 'router_last_sync_status.2'
-                        OR key LIKE 'router_last_sync_detail.2'",
+                    "SELECT COUNT(*) FROM settings WHERE key LIKE 'router_device_secret.1'
+                        OR key LIKE 'router_device_id.1'
+                        OR key LIKE 'router_refresh_token.1'
+                        OR key LIKE 'router_last_sync_at.1'
+                        OR key LIKE 'router_last_sync_status.1'
+                        OR key LIKE 'router_last_sync_detail.1'",
                     [],
                     |r| r.get(0),
                 )?)
             })
             .expect("router cleanup count");
-        assert_eq!(leftover_router_keys, 0, "environment delete removes every scoped Router setting");
+        assert_eq!(
+            leftover_router_keys, 0,
+            "environment delete removes every scoped Router setting"
+        );
         server.abort();
     }
 
@@ -1464,7 +1889,10 @@ mod tests {
             provider_name: "OpenAI".to_string(),
             base_url: format!("https://{share_id}.example.com"),
             app_type: "codex".to_string(),
-            protocols: vec![crate::models::Protocol::Responses, crate::models::Protocol::Chat],
+            protocols: vec![
+                crate::models::Protocol::Responses,
+                crate::models::Protocol::Chat,
+            ],
             model_messages: String::new(),
             model_responses: "alias-model".to_string(),
             model_chat: "alias-model".to_string(),
@@ -1507,7 +1935,13 @@ mod tests {
             })
             .expect("insert share cards");
 
-        let response = post_form(&h.router, &format!("/admin/share-cards/{present_id}/select"), "", Some(&cookie)).await;
+        let response = post_form(
+            &h.router,
+            &format!("/admin/share-cards/{present_id}/select"),
+            "",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let location = response
             .headers()
@@ -1515,10 +1949,23 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        assert!(location.contains("/admin/providers?provider=codex-oauth"), "redirects to the provider tab: {location}");
+        assert!(
+            location.contains("/admin/providers?provider=codex-oauth"),
+            "redirects to the provider tab: {location}"
+        );
 
-        let response = post_form(&h.router, &format!("/admin/share-cards/{ghost_id}/select"), "", Some(&cookie)).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "ghosted cards cannot be selected");
+        let response = post_form(
+            &h.router,
+            &format!("/admin/share-cards/{ghost_id}/select"),
+            "",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "ghosted cards cannot be selected"
+        );
         let body = body_string(response).await;
         assert!(body.contains("不能选择"), "ghost rejection explains itself");
 
@@ -1530,14 +1977,21 @@ mod tests {
                     .into_iter()
                     .find(|p| p.provider_type == "codex_oauth")
                     .expect("codex provider");
-                let mut target = crate::store::get_target_by_pair(conn, provider.id, 1)?.expect("target after select");
+                let mut target = crate::store::get_target_by_pair(conn, provider.id, 1)?
+                    .expect("target after select");
                 target.min_interval_secs = 99;
                 crate::store::update_target(conn, &target, crate::models::KeyUpdate::Keep, now)?;
                 Ok(())
             })
             .expect("tune target");
 
-        let response = post_form(&h.router, &format!("/admin/share-cards/{second_id}/select"), "", Some(&cookie)).await;
+        let response = post_form(
+            &h.router,
+            &format!("/admin/share-cards/{second_id}/select"),
+            "",
+            Some(&cookie),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let (share_id, interval) = h
             .state
@@ -1547,11 +2001,15 @@ mod tests {
                     .into_iter()
                     .find(|p| p.provider_type == "codex_oauth")
                     .expect("codex provider");
-                let target = crate::store::get_target_by_pair(conn, provider.id, 1)?.expect("target after reselect");
+                let target = crate::store::get_target_by_pair(conn, provider.id, 1)?
+                    .expect("target after reselect");
                 Ok((target.share_id.clone(), target.min_interval_secs))
             })
             .expect("reselect assertions");
-        assert_eq!(share_id, "share-other", "reselect switches the share projection");
+        assert_eq!(
+            share_id, "share-other",
+            "reselect switches the share projection"
+        );
         assert_eq!(interval, 99, "operator tuning survives the switch");
 
         // Exactly one target exists for the pair across all three selections.
@@ -1566,7 +2024,119 @@ mod tests {
                 )?)
             })
             .expect("target count");
-        assert_eq!(target_rows, 1, "selection upserts one target per provider x environment");
+        assert_eq!(
+            target_rows, 1,
+            "selection upserts one target per provider x environment"
+        );
+    }
+
+    /// Native-pair automation semantics on the matrix: native cells render
+    /// enrolled by default and their toggle flips the effective state;
+    /// non-native cells render a disabled marker and reject the toggle.
+    #[tokio::test]
+    async fn cell_auto_toggle_follows_native_pair_semantics() {
+        let h = authed_harness();
+        let cookie = fully_authenticated_cookie(&h).await;
+        // Seeded agents start disabled (machine scan enables them); the
+        // matrix only renders enabled rows.
+        h.state
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE agents SET enabled = 1", [])?;
+                Ok(())
+            })
+            .expect("enable agents");
+
+        // The matrix renders 自动开 for a native pairing (codex × codex-oauth)
+        // without any controls row, and 非原生 for a cross-product one.
+        let body = body_string(get(&h.router, "/admin/matrix", Some(&cookie)).await).await;
+        assert!(body.contains("自动开"), "native cells default to enrolled");
+        assert!(
+            body.contains("非原生"),
+            "non-native cells show the disabled marker"
+        );
+
+        // Toggling a native cell once opts it out…
+        let response = post_form(
+            &h.router,
+            "/admin/cells/test/codex/codex-oauth/auto",
+            "",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let state: Option<bool> = h
+            .state
+            .db
+            .with(|conn| {
+                let agent = crate::store::list_agents(conn)?
+                    .into_iter()
+                    .find(|a| a.key == "codex")
+                    .expect("codex agent");
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .find(|p| p.key == "codex-oauth")
+                    .expect("codex provider");
+                Ok(crate::store::cell_auto_states(conn, 1)?
+                    .get(&(agent.id, provider.id))
+                    .copied())
+            })
+            .expect("state query");
+        assert_eq!(
+            state,
+            Some(false),
+            "first toggle writes the explicit opt-out"
+        );
+
+        // …and the matrix then renders 自动关 for that pairing.
+        let body = body_string(get(&h.router, "/admin/matrix", Some(&cookie)).await).await;
+        assert!(
+            body.contains("自动关"),
+            "opted-out native cells render as off"
+        );
+
+        // Toggling again re-enrolls.
+        let response = post_form(
+            &h.router,
+            "/admin/cells/test/codex/codex-oauth/auto",
+            "",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let state: Option<bool> = h
+            .state
+            .db
+            .with(|conn| {
+                let agent = crate::store::list_agents(conn)?
+                    .into_iter()
+                    .find(|a| a.key == "codex")
+                    .expect("codex agent");
+                let provider = crate::store::list_providers(conn)?
+                    .into_iter()
+                    .find(|p| p.key == "codex-oauth")
+                    .expect("codex provider");
+                Ok(crate::store::cell_auto_states(conn, 1)?
+                    .get(&(agent.id, provider.id))
+                    .copied())
+            })
+            .expect("state query");
+        assert_eq!(state, Some(true), "second toggle re-enrolls the cell");
+
+        // A cross-product cell (grok × codex-oauth) can never be toggled.
+        let response = post_form(
+            &h.router,
+            "/admin/cells/test/grok/codex-oauth/auto",
+            "",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_string(response).await;
+        assert!(
+            body.contains("原生 CLI"),
+            "rejection explains the native-only rule"
+        );
     }
 
     #[test]
@@ -1580,5 +2150,91 @@ mod tests {
         let html = page.render().expect("error page renders");
         assert!(html.contains("404"));
         assert!(html.contains("测试"));
+    }
+    #[tokio::test]
+    async fn environment_trimmed_form_roundtrip_without_legacy_fields() {
+        // The advanced sections (identity/inference, public matrix) were
+        // removed from the form; real submissions no longer carry those
+        // fields. The backend must still deserialize and default them.
+        let h = authed_harness_no_env();
+        let cookie = fully_authenticated_cookie(&h).await;
+
+        // Slug validation still guards creation input.
+        let invalid = post_form(
+            &h.router,
+            "/admin/environments/new",
+            "name=x&slug=BAD_SLUG&sort_order=0",
+            Some(&cookie),
+        )
+        .await;
+        let body = body_string(invalid).await;
+        assert!(
+            body.contains("slug"),
+            "invalid slug re-renders with an error"
+        );
+
+        let create = post_form(
+            &h.router,
+            "/admin/environments/new",
+            "router_url=https%3A%2F%2Frouter.demo.example.com",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::SEE_OTHER, "create redirects");
+
+        let (name, slug, public, allow_inference): (String, String, i64, i64) = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT name, slug, public, allow_inference FROM environments WHERE slug='demo'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            name, "router.demo.example.com",
+            "name derives from the router host"
+        );
+        assert_eq!(slug, "demo");
+        assert_eq!(public, 0, "new environments are private");
+        assert_eq!(allow_inference, 0, "inference requires explicit opt in");
+
+        let id: i64 = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(
+                    conn.query_row("SELECT id FROM environments WHERE slug='demo'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        let update = post_form(
+            &h.router,
+            &format!("/admin/environments/{id}"),
+            "notes=trimmed+update",
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(update.status(), StatusCode::SEE_OTHER, "update redirects");
+        let (name_after, notes): (String, String) = h
+            .state
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT name, notes FROM environments WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            name_after, "router.demo.example.com",
+            "update preserves the stored name"
+        );
+        assert_eq!(notes, "trimmed update");
     }
 }

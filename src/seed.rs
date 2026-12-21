@@ -390,21 +390,14 @@ fn provider_presets() -> Vec<ProviderPreset> {
     ]
 }
 
-/// Write presets when the agents and providers tables are both empty.
-/// Environments are never seeded, per §8.1.
-pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
-    let agent_count: i64 = conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
-    let provider_count: i64 = conn.query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))?;
-    if agent_count > 0 || provider_count > 0 {
-        return Ok(false);
-    }
-    let tx = conn.unchecked_transaction()?;
+pub(crate) fn insert_missing_agents(tx: &Connection, now: i64) -> Result<usize> {
+    let mut count = 0;
     for a in agent_presets() {
-        tx.execute(
+        count+=tx.execute(
             "INSERT INTO agents (key, name, client_family, router_agent_key, protocol, preset_key,
               binary_path, args_template, continue_template, env_template, files_template,
               output_format, sort_order, enabled, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?14)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?14) ON CONFLICT(key) DO NOTHING",
             rusqlite::params![
                 a.key,
                 a.name,
@@ -423,6 +416,19 @@ pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
             ],
         )?;
     }
+    Ok(count)
+}
+
+/// Write presets when the agents and providers tables are both empty.
+/// Environments are never seeded, per §8.1.
+pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
+    let agent_count: i64 = conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+    let provider_count: i64 = conn.query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))?;
+    if agent_count > 0 || provider_count > 0 {
+        return Ok(false);
+    }
+    let tx = conn.unchecked_transaction()?;
+    insert_missing_agents(&tx, now)?;
     for p in provider_presets() {
         tx.execute(
             "INSERT INTO providers (key, name, name_en, provider_type, family_id, icon, sort_order, created_at, updated_at)
@@ -434,7 +440,6 @@ pub fn seed_if_empty(conn: &Connection, now: i64) -> Result<bool> {
     Ok(true)
 }
 
-
 /// Materialize default settings rows when the settings table is empty.
 /// Scheduler and other background modules rely on being able to update rows in place.
 pub fn seed_settings_if_empty(conn: &Connection) -> Result<bool> {
@@ -445,31 +450,68 @@ pub fn seed_settings_if_empty(conn: &Connection) -> Result<bool> {
     let d = crate::models::Settings::default();
     let rows: Vec<(String, String)> = vec![
         ("concurrency".into(), d.concurrency.to_string()),
-        ("default_scenarios".into(), d.default_scenarios.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
+        (
+            "default_scenarios".into(),
+            d.default_scenarios
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
         ("retry_on_error".into(), d.retry_on_error.to_string()),
-        ("retry_backoff_secs".into(), d.retry_backoff_secs.to_string()),
-        ("daily_invocation_budget".into(), d.daily_invocation_budget.to_string()),
+        (
+            "retry_backoff_secs".into(),
+            d.retry_backoff_secs.to_string(),
+        ),
+        (
+            "daily_invocation_budget".into(),
+            d.daily_invocation_budget.to_string(),
+        ),
         ("paused".into(), d.paused.to_string()),
         ("stale_after_days".into(), d.stale_after_days.to_string()),
         ("keep_sandboxes".into(), d.keep_sandboxes.clone()),
-        ("artifact_retention_days".into(), d.artifact_retention_days.to_string()),
+        (
+            "artifact_retention_days".into(),
+            d.artifact_retention_days.to_string(),
+        ),
         ("min_free_disk_mb".into(), d.min_free_disk_mb.to_string()),
         ("public_base_url".into(), d.public_base_url.clone()),
         ("default_public_env".into(), d.default_public_env.clone()),
-        ("public_show_models".into(), d.public_show_models.to_string()),
-        ("display_utc_offset_minutes".into(), d.display_utc_offset_minutes.to_string()),
+        (
+            "public_show_models".into(),
+            d.public_show_models.to_string(),
+        ),
+        (
+            "display_utc_offset_minutes".into(),
+            d.display_utc_offset_minutes.to_string(),
+        ),
         ("embed_default_lang".into(), d.embed_default_lang.clone()),
-        ("embed_frame_ancestors".into(), d.embed_frame_ancestors.clone()),
-        ("public_rate_limit_per_min".into(), d.public_rate_limit_per_min.to_string()),
+        (
+            "embed_frame_ancestors".into(),
+            d.embed_frame_ancestors.clone(),
+        ),
+        (
+            "public_rate_limit_per_min".into(),
+            d.public_rate_limit_per_min.to_string(),
+        ),
         ("schedule".into(), d.schedule.clone()),
-        ("auto_run_on_version_change".into(), d.auto_run_on_version_change.to_string()),
-        ("version_check_interval_mins".into(), d.version_check_interval_mins.to_string()),
+        (
+            "auto_run_on_version_change".into(),
+            d.auto_run_on_version_change.to_string(),
+        ),
+        (
+            "version_check_interval_mins".into(),
+            d.version_check_interval_mins.to_string(),
+        ),
         ("webhook_url".into(), d.webhook_url.clone()),
         ("contract_source_url".into(), d.contract_source_url.clone()),
     ];
     let tx = conn.unchecked_transaction()?;
     for (k, v) in rows {
-        tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", rusqlite::params![k, v])?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![k, v],
+        )?;
     }
     tx.commit()?;
     Ok(true)

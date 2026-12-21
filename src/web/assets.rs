@@ -3,28 +3,14 @@
 //! stamp `?v={crate-version}` onto URLs, so responses carry an aggressive
 //! cache lifetime plus a content-hash ETag for correctness.
 
-use std::sync::OnceLock;
-
 use axum::{
     extract::Path,
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 
-fn content_hash(bytes: &[u8]) -> &'static str {
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut map) = cache.lock() {
-        if let Some(hit) = map.get(bytes) {
-            // Leak the small string once: it is bounded by the handful of
-            // embedded assets in the binary.
-            return Box::leak(hit.clone().into_boxed_str());
-        }
-        let hash = crate::util::sha256_hex(bytes).chars().take(16).collect::<String>();
-        map.insert(bytes.to_vec(), hash.clone());
-        return Box::leak(hash.into_boxed_str());
-    }
-    ""
+fn content_hash(bytes: &[u8]) -> String {
+    crate::util::sha256_hex(bytes)[..16].to_string()
 }
 
 struct Asset {
@@ -73,7 +59,10 @@ fn lookup(path: &str) -> Option<Asset> {
         ),
         _ => return None,
     };
-    Some(Asset { bytes, content_type })
+    Some(Asset {
+        bytes,
+        content_type,
+    })
 }
 
 fn asset_response(asset: Asset, request_headers: &HeaderMap) -> Response {
@@ -91,7 +80,10 @@ fn asset_response(asset: Asset, request_headers: &HeaderMap) -> Response {
     if not_modified {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         for (k, v) in headers {
-            if let (Ok(name), Ok(value)) = (header::HeaderName::try_from(k.as_str()), HeaderValue::from_str(&v)) {
+            if let (Ok(name), Ok(value)) = (
+                header::HeaderName::try_from(k.as_str()),
+                HeaderValue::from_str(&v),
+            ) {
                 response.headers_mut().insert(name, value);
             }
         }
@@ -99,7 +91,10 @@ fn asset_response(asset: Asset, request_headers: &HeaderMap) -> Response {
     }
     let mut response = asset.bytes.into_response();
     for (k, v) in headers.drain(..) {
-        if let (Ok(name), Ok(value)) = (header::HeaderName::try_from(k.as_str()), HeaderValue::from_str(&v)) {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::try_from(k.as_str()),
+            HeaderValue::from_str(&v),
+        ) {
             response.headers_mut().insert(name, value);
         }
     }

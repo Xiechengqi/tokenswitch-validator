@@ -106,9 +106,36 @@ pub fn format_date(millis: i64, offset_minutes: i64) -> String {
     }
 }
 
+/// Derive an absolute base URL from the request when nothing is configured:
+/// the visitor reached the service through this very host, so URLs derived
+/// from it are correct for the same audience. `x-forwarded-proto` carries the
+/// public scheme through a TLS-terminating proxy.
+pub fn host_derived_base(headers: &axum::http::HeaderMap) -> String {
+    use axum::http::header;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if host.is_empty() || host.len() > 255 || host.bytes().any(|b| b < 0x21 || b == b'/') {
+        return String::new();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let scheme = if proto.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue};
 
     #[test]
     fn excerpt_small_is_identity() {
@@ -128,5 +155,44 @@ mod tests {
         assert_eq!(random_hex(16).len(), 16);
         assert_eq!(random_digits(6).len(), 6);
         assert!(!random_digits(6).starts_with('0'));
+    }
+
+    fn headers_with(host: &str, forwarded_proto: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+        if let Some(proto) = forwarded_proto {
+            headers.insert("x-forwarded-proto", HeaderValue::from_str(proto).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn bare_ip_and_port_derive_http_base() {
+        let headers = headers_with("192.0.2.10:8790", None);
+        assert_eq!(host_derived_base(&headers), "http://192.0.2.10:8790");
+    }
+
+    #[test]
+    fn forwarded_proto_promotes_scheme_to_https() {
+        let headers = headers_with("status.example.com", Some("https"));
+        assert_eq!(host_derived_base(&headers), "https://status.example.com");
+    }
+
+    #[test]
+    fn missing_or_unusable_host_yields_empty() {
+        assert_eq!(host_derived_base(&HeaderMap::new()), "");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(host_derived_base(&headers), "");
+    }
+
+    #[test]
+    fn hostile_host_bytes_are_rejected() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str("evil.example/path").unwrap(),
+        );
+        assert_eq!(host_derived_base(&headers), "");
     }
 }
