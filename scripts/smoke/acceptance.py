@@ -43,6 +43,36 @@ def credentials(restart):
         browser.close()
         print("password modal and sessions OK", "after restart" if restart else "before restart")
 
+def service_errors(page):
+    # Intercept every service write. Never upgrade the test runner or fetch a release.
+    calls=[]
+    def intercept(route):
+        if route.request.url.endswith('/version-info'):
+            return route.continue_()
+        calls.append(route.request.url)
+        if len(calls)==1:
+            return route.fulfill(status=400,content_type='text/html; charset=utf-8',
+                body='<!DOCTYPE html><html><head>'+(' '*400)+'</head><body><p data-error-message>等待任务结束</p></body></html>')
+        if len(calls)==2:
+            return route.fulfill(status=400,json={'error':'正在同步资源'})
+        if len(calls)==3:
+            return route.fulfill(status=502,content_type='text/html',body='<html>proxy error</html>')
+        if route.request.method=='POST':
+            return route.fulfill(json={'job':'fake'})
+        return route.fulfill(json={'done':True,'error':'校验失败'})
+    page.route('**/admin/service/**',intercept)
+    upgrade=page.locator('[data-service-action=upgrade] button')
+    restart=page.locator('[data-service-action=restart] button')
+    for button,expected in [(upgrade,'等待任务结束'),(restart,'正在同步资源'),(upgrade,'HTTP 502'),(upgrade,'校验失败')]:
+        button.click()
+        page.click('#confirm-ok')
+        status=page.locator('#service-progress-status',has_text=expected)
+        status.wait_for()
+        assert '<' not in status.inner_text()
+        assert upgrade.is_enabled() and restart.is_enabled()
+    assert len(calls)==5,calls
+
+
 def check(db):
     db.executescript("""
     INSERT INTO environments(slug,name,public,allow_inference,created_at,updated_at) VALUES('demo','演示环境',1,0,1,1);
@@ -117,6 +147,8 @@ def check(db):
                 p=new_page(width)
                 r=p.goto(base+'/admin/'+path)
                 assert r.status==200,(path,r.status)
+                if path=='settings' and width==1366:
+                    service_errors(p)
                 if path=='api':
                     p.wait_for_selector('#ac-list .ac-op')
                     assert p.request.get(base+'/admin/api/session').json()['login'] is False

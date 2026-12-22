@@ -497,8 +497,8 @@ struct ErrorPage {
     message: String,
 }
 
-impl IntoResponse for WebError {
-    fn into_response(self) -> Response {
+impl WebError {
+    fn details(self) -> (StatusCode, String, String) {
         let (status, heading, detail, log) = match self {
             WebError::NotFound(m) => (
                 StatusCode::NOT_FOUND,
@@ -523,6 +523,13 @@ impl IntoResponse for WebError {
         if let Some(e) = log {
             tracing::error!(error = %e, "web handler failed");
         }
+        (status, heading, detail)
+    }
+}
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        let (status, heading, detail) = self.details();
         let page = ErrorPage {
             asset_version: ASSET_VERSION,
             status: status.as_u16(),
@@ -818,6 +825,29 @@ mod tests {
         }
         let request = builder.body(Body::from(form.to_string())).expect("request");
         router.clone().oneshot(request).await.expect("response")
+    }
+
+    #[tokio::test]
+    async fn service_actions_return_json_when_maintenance_is_blocked() {
+        let h = harness();
+        let import = h.state.import_lock.lock().await;
+        for action in ["upgrade", "restart", "rollback"] {
+            let res = post_form(&h.router, &format!("/admin/service/{action}"), "", None).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(res.headers()["content-type"], "application/json");
+            let body: Value = serde_json::from_str(&body_string(res).await).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("同步"));
+        }
+        drop(import);
+        h.state
+            .service_action
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = post_form(&h.router, "/admin/service/upgrade", "", None).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(body_string(res).await.contains("已有服务操作"));
+        let res = get(&h.router, "/admin/service/upgrade-jobs/missing", None).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.headers()["content-type"], "application/json");
     }
 
     fn cookie_from(response: &Response) -> String {

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -212,6 +213,7 @@ pub(crate) async fn service_version_info(State(state): State<WebState>) -> Json<
     Json(json!({
         "version": su::build_version(),
         "commit": su::build_commit(),
+        "startedAt": state.app.started_at,
         "uptimeSecs": (util::now_millis() - state.app.started_at) / 1000,
     }))
 }
@@ -219,6 +221,22 @@ pub(crate) async fn service_version_info(State(state): State<WebState>) -> Json<
 // ---------------------------------------------------------------------------
 // Restart and rollback
 // ---------------------------------------------------------------------------
+
+/// Service controls always speak JSON, including on admission failures.
+pub(crate) struct ActionError(WebError);
+
+impl From<WebError> for ActionError {
+    fn from(err: WebError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for ActionError {
+    fn into_response(self) -> Response {
+        let (status, _, detail) = self.0.details();
+        (status, Json(json!({"error":detail}))).into_response()
+    }
+}
 
 /// Serialize service actions: restart, rollback and at most one upgrade may
 /// be in flight at a time, because every one of them ends this process.
@@ -244,13 +262,18 @@ pub(super) fn try_acquire(state: &WebState) -> Result<Maintenance, WebError> {
     {
         return Err(WebError::bad_request("已有服务操作在进行中，请稍后"));
     }
-    if state.app.orchestrator.busy() || state.app.import_lock.try_lock().is_err() {
-        state.app.service_action.store(false, Ordering::SeqCst);
+    let guard = Maintenance(Some(state.app.service_action.clone()));
+    if state.app.orchestrator.busy() {
         return Err(WebError::bad_request(
-            "请暂停调度，等待运行和排队任务结束后操作",
+            "有测试正在运行或排队。请在兼容矩阵中停用自动调度，等待任务结束后重试。",
         ));
     }
-    Ok(Maintenance(Some(state.app.service_action.clone())))
+    if state.app.import_lock.try_lock().is_err() {
+        return Err(WebError::bad_request(
+            "正在同步资源或更新配置，请等待操作完成后重试。",
+        ));
+    }
+    Ok(guard)
 }
 
 fn restart_spec_and_log(state: &WebState) -> Result<(su::RestartSpec, PathBuf), WebError> {
@@ -275,7 +298,7 @@ fn schedule(state: &WebState) -> Result<String, WebError> {
 pub(crate) async fn service_restart(
     State(state): State<WebState>,
     ip: ClientIp,
-) -> Result<Json<Value>, WebError> {
+) -> Result<Json<Value>, ActionError> {
     let guard = try_acquire(&state)?;
     let strategy = schedule(&state)?;
     guard.until_exit();
@@ -294,7 +317,7 @@ pub(crate) async fn service_restart(
 pub(crate) async fn service_rollback(
     State(state): State<WebState>,
     ip: ClientIp,
-) -> Result<Json<Value>, WebError> {
+) -> Result<Json<Value>, ActionError> {
     let guard = try_acquire(&state)?;
     let strategy = rollback_inner(&state).await?;
     guard.until_exit();
@@ -348,10 +371,10 @@ async fn rollback_inner(state: &WebState) -> Result<String, WebError> {
 pub(crate) async fn service_upgrade(
     State(state): State<WebState>,
     ip: ClientIp,
-) -> Result<Json<Value>, WebError> {
+) -> Result<Json<Value>, ActionError> {
     let guard = try_acquire(&state)?;
     let Some(spec) = state.app.restart_spec.clone() else {
-        return Err(WebError::bad_request("进程启动参数不可用，无法安全升级"));
+        return Err(WebError::bad_request("进程启动参数不可用，无法安全升级").into());
     };
     let job_id = format!("svcup-{}", util::now_millis());
     state
@@ -383,10 +406,10 @@ pub(crate) async fn service_upgrade(
 pub(crate) async fn service_upgrade_poll(
     State(state): State<WebState>,
     Path(job_id): Path<String>,
-) -> Result<Json<Value>, WebError> {
+) -> Result<Json<Value>, ActionError> {
     let jobs = state.app.service_jobs.lock().await;
     let Some(job) = jobs.get(&job_id) else {
-        return Err(WebError::not_found("升级任务不存在或已清理"));
+        return Err(WebError::not_found("升级任务不存在或已清理").into());
     };
     Ok(Json(json!({
         "phase": job.phase,

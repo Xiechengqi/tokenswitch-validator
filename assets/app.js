@@ -92,6 +92,29 @@
     mask.classList.remove("open");
   }
 
+  // Older builds return the shared HTML error page. Only display its message.
+  async function actionResponse(response) {
+    var type = response.headers.get("content-type") || "";
+    var status = response.status;
+    var message;
+    if (response.redirected && new URL(response.url).pathname === "/login") {
+      status = 401;
+    } else if (type.includes("application/json")) {
+      var data = await response.json().catch(function () { return null; });
+      if (response.ok && data && typeof data === "object") return data;
+      if (data && typeof data.error === "string") message = data.error;
+    } else if (type.includes("text/html")) {
+      var doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      var node = doc.querySelector("[data-error-message]");
+      if (node) message = node.textContent.trim();
+    }
+    if (status === 401) message = "登录已失效，请刷新页面重新登录。";
+    if (!message && status === 403) message = "请求被拒绝，请检查登录状态和反向代理的同源配置。";
+    var err = new Error(message || "服务响应异常（HTTP " + status + "），请检查服务状态。");
+    err.status = status;
+    throw err;
+  }
+
   /* ---- agent view / upgrade modals ---- */
   function agentModal() {
     return {
@@ -148,10 +171,7 @@
         p2.status.textContent = "正在启动升级…";
         openAgentModal(p2);
         fetch(upBtn.getAttribute("data-agent-upgrade"), { method: "POST", credentials: "same-origin" })
-          .then(function (r) {
-            if (!r.ok) return r.text().then(function (tx) { throw new Error(tx.slice(0, 300)); });
-            return r.json();
-          })
+          .then(actionResponse)
           .then(function (data) {
             var job = data.job;
             var timer = window.setInterval(function () {
@@ -429,86 +449,103 @@
       logEl.textContent += text + "\n";
       logEl.scrollTop = logEl.scrollHeight;
     }
+    var locked = null;
     function lockButtons() {
-      document.querySelectorAll("[data-service-action] button[type=submit]").forEach(function (b) {
-        b.disabled = true;
-      });
+      locked = document.querySelectorAll("[data-service-action] button[type=submit]:enabled");
+      locked.forEach(function (b) { b.disabled = true; });
+    }
+    function fail(message) {
+      setStatus(message, true);
+      if (locked) locked.forEach(function (b) { b.disabled = false; });
+      locked = null;
     }
 
-    function baselineUptime() {
-      return fetch("/admin/service/version-info", { credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
-        .then(function (info) { return typeof info.uptimeSecs === "number" ? info.uptimeSecs : null; })
-        .catch(function () { return null; });
+    function versionInfo() {
+      return fetch("/admin/service/version-info", { credentials: "same-origin", cache: "no-store" })
+        .then(actionResponse);
     }
 
-    /* uptime shrinks only across a process boundary: uptimeSecs < baseline
-       is airtight proof the answering process is younger than the click. */
     function watchRestartAndReload(baseline) {
       setStatus("服务重启中，等待恢复…");
       logLine("等待服务重新上线…");
-      var attempts = 0;
-      var timer = window.setInterval(function () {
-        attempts += 1;
-        if (attempts > 90) {
-          window.clearInterval(timer);
-          setStatus("等待超时（3 分钟）。服务可能未能自动拉起，请检查服务器。", true);
+      var until = Date.now() + 180000;
+      async function check() {
+        if (Date.now() >= until) {
+          fail("等待超时（3 分钟）。请检查服务器状态后再操作。");
           return;
         }
-        fetch("/admin/service/version-info", { credentials: "same-origin" })
-          .then(function (r) { return r.json(); })
-          .then(function (info) {
-            var up = info.uptimeSecs;
-            var restarted = baseline !== null ? up < baseline : up < 15;
-            if (restarted) {
-              window.clearInterval(timer);
-              setStatus("服务已恢复，正在刷新页面…");
-              window.setTimeout(function () { window.location.reload(); }, 700);
-            }
-          })
-          .catch(function () { /* mid-restart refusal: keep waiting */ });
-      }, 2000);
+        try {
+          var info = await versionInfo();
+          var restarted = info.startedAt != null && baseline.startedAt != null
+            ? info.startedAt !== baseline.startedAt : info.uptimeSecs < baseline.uptimeSecs;
+          if (restarted) {
+            setStatus("服务已恢复，正在刷新页面…");
+            window.setTimeout(function () { window.location.reload(); }, 700);
+            return;
+          }
+        } catch (err) {
+          // A new process has no access to the old in-memory login session.
+          if (err.status === 401) {
+            window.location.reload();
+            return;
+          }
+        }
+        window.setTimeout(check, 2000);
+      }
+      window.setTimeout(check, 2000);
     }
 
     function pollUpgradeJob(job, baseline) {
       var failures = 0;
-      var timer = window.setInterval(function () {
-        fetch("/admin/service/upgrade-jobs/" + encodeURIComponent(job), { credentials: "same-origin" })
-          .then(function (r) {
-            if (!r.ok) throw new Error("status " + r.status);
-            return r.json();
-          })
-          .then(function (st) {
-            failures = 0;
-            if (typeof st.log === "string") {
-              logEl.textContent = st.log;
-              logEl.scrollTop = logEl.scrollHeight;
-            }
-            if (st.done) {
-              window.clearInterval(timer);
-              if (st.error) {
-                setStatus("升级失败：" + st.error, true);
-              } else if (st.restarting) {
-                setStatus("安装完成，服务重启中…");
-                watchRestartAndReload(baseline);
+      async function poll() {
+        try {
+          var response = await fetch("/admin/service/upgrade-jobs/" + encodeURIComponent(job),
+            { credentials: "same-origin", cache: "no-store" });
+          var st = await actionResponse(response);
+          failures = 0;
+          if (typeof st.log === "string") {
+            logEl.textContent = st.log;
+            logEl.scrollTop = logEl.scrollHeight;
+          }
+          if (st.done) {
+            if (st.error) fail("升级失败：" + st.error);
+            else if (st.restarting) watchRestartAndReload(baseline);
+            else fail("升级任务已结束，请刷新页面核对版本。");
+            return;
+          }
+          var names = { downloading: "下载中", verifying: "校验中", installing: "安装中", starting: "启动中" };
+          setStatus("升级" + (names[st.phase] || "进行中") + "…");
+        } catch (err) {
+          if (err.status === 401) {
+            window.location.reload();
+            return;
+          }
+          if (err.status === 404) {
+            // A successful restart discards the in-memory job registry.
+            try {
+              var current = await versionInfo();
+              if (current.startedAt != null && current.startedAt !== baseline.startedAt) {
+                window.location.reload();
+                return;
               }
-            } else {
-              var names = { downloading: "下载中", verifying: "校验中", installing: "安装中", starting: "启动中" };
-              setStatus("升级" + (names[st.phase] || "进行中") + "…");
-            }
-          })
-          .catch(function () {
-            failures += 1;
-            if (failures >= 3) {
-              window.clearInterval(timer);
-              logLine("连接中断——升级重启大概率已开始");
-              watchRestartAndReload(baseline);
-            }
-          });
-      }, 1000);
+            } catch (_) { /* report the original job error */ }
+          }
+          if (err.status >= 400 && err.status < 500) {
+            fail("无法查询升级进度：" + err.message);
+            return;
+          }
+          if (++failures >= 3) {
+            logLine("升级进度连接中断，正在核对服务状态。");
+            watchRestartAndReload(baseline);
+            return;
+          }
+        }
+        window.setTimeout(poll, 1000);
+      }
+      window.setTimeout(poll, 1000);
     }
 
-    document.addEventListener("submit", function (ev) {
+    document.addEventListener("submit", async function (ev) {
       var form = ev.target;
       if (!(form instanceof HTMLFormElement)) return;
       var action = form.getAttribute("data-service-action");
@@ -516,38 +553,34 @@
       if (form.getAttribute("data-confirm") && form.dataset.confirmed !== "1") return;
       ev.preventDefault();
       ev.stopPropagation();
+      delete form.dataset.confirmed;
+      if (locked) return;
 
       panel.hidden = false;
       logEl.textContent = "";
       lockButtons();
       setStatus("正在执行…");
-
-      baselineUptime().then(function (baseline) {
-        fetch(form.action, { method: "POST", credentials: "same-origin" })
-          .then(function (r) {
-            if (!r.ok) return r.text().then(function (tx) { throw new Error(tx.slice(0, 300) || ("HTTP " + r.status)); });
-            return r.json();
-          })
-          .then(function (data) {
-            if (action === "upgrade" && data.job) {
-              logLine("升级任务已启动");
-              pollUpgradeJob(data.job, baseline);
-            } else {
-              logLine((action === "rollback" ? "回滚" : "重启") + "已调度");
-              watchRestartAndReload(baseline);
-            }
-          })
-          .catch(function (err) {
-            // A connection reset here can also mean the restart fired before
-            // the response made it back — that is still success, so keep
-            // watching instead of failing noisily.
-            if (action !== "upgrade") {
-              watchRestartAndReload(baseline);
-              return;
-            }
-            setStatus("操作失败：" + (err && err.message ? err.message : "请求失败"), true);
-          });
-      });
+      var baseline;
+      try {
+        baseline = await versionInfo();
+        var response = await fetch(form.action, { method: "POST", credentials: "same-origin" });
+        var data = await actionResponse(response);
+        if (action === "upgrade") {
+          if (!data.job) return fail("未收到升级任务编号，请刷新页面核对服务状态。");
+          logLine("升级任务已启动");
+          pollUpgradeJob(data.job, baseline);
+        } else {
+          logLine((action === "rollback" ? "回滚" : "重启") + "已调度");
+          watchRestartAndReload(baseline);
+        }
+      } catch (err) {
+        // A transport reset after dispatch may mean the process already exited.
+        if (baseline && !err.status && action !== "upgrade") {
+          watchRestartAndReload(baseline);
+          return;
+        }
+        fail("操作失败：" + (err.message || "请求失败"));
+      }
     });
   }
 
