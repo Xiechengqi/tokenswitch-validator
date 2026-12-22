@@ -5,6 +5,10 @@ use std::{fs, path::Path};
 
 pub fn sweep(db: &Db, root: &Path, now: i64) -> Result<()> {
     let cutoff = db.with(|c| {
+        c.execute(
+            "UPDATE ops_artifacts SET content=NULL WHERE content IS NOT NULL AND expires<=?1",
+            [now],
+        )?;
         let last = store::get_setting(c, "artifact_sweep_at")?.and_then(|s| s.parse::<i64>().ok());
         if last.is_some_and(|t| now.saturating_sub(t) < 86_400_000) {
             return Ok(None);

@@ -950,7 +950,7 @@ pub(crate) async fn cell_drawer(
 
             let mut stmt = conn.prepare(
                 "SELECT run_id,status,created_at FROM cell_results \
-                 WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3 AND cli_mode=?4 \
+                 WHERE environment_id = ?1 AND agent_id = ?2 AND provider_id = ?3 AND purpose='matrix' AND cli_mode=?4 \
                  ORDER BY id DESC LIMIT 20",
             )?;
             let rows = stmt.query_map(rusqlite::params![env.id, agent.id, provider.id, mode], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)))?;
@@ -1239,8 +1239,8 @@ fn load_runs(
                 r.completed, r.router_version, r.note, r.created_at, r.started_at, r.finished_at,
                 e.name
          FROM runs r JOIN environments e ON e.id = r.environment_id
-         WHERE ?3='' OR instr(lower(e.name||' '||r.scope||' '||r.trigger||' '||r.status||' '||datetime(r.created_at/1000,'unixepoch')),lower(?3))>0
-         OR EXISTS (SELECT 1 FROM cell_results c LEFT JOIN scenario_results s ON s.cell_result_id=c.id WHERE c.run_id=r.id AND instr(lower(c.status||' '||c.tested_agent_key||' '||c.tested_family||' '||c.share_id||' '||c.model||' '||c.reconcile_status||' '||coalesce(s.reason_code,'')),lower(?3))>0)
+         WHERE r.purpose='matrix' AND (?3='' OR instr(lower(e.name||' '||r.scope||' '||r.trigger||' '||r.status||' '||datetime(r.created_at/1000,'unixepoch')),lower(?3))>0
+         OR EXISTS (SELECT 1 FROM cell_results c LEFT JOIN scenario_results s ON s.cell_result_id=c.id WHERE c.run_id=r.id AND instr(lower(c.status||' '||c.tested_agent_key||' '||c.tested_family||' '||c.share_id||' '||c.model||' '||c.reconcile_status||' '||coalesce(s.reason_code,'')),lower(?3))>0))
          ORDER BY r.id DESC LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt.query_map(rusqlite::params![limit, offset, search], |row| {
@@ -1479,7 +1479,7 @@ pub(crate) async fn run_detail(
                             r.total, r.completed, r.router_version, r.note, r.created_at,
                             r.started_at, r.finished_at, e.name
                      FROM runs r JOIN environments e ON e.id = r.environment_id
-                     WHERE r.id = ?1",
+                     WHERE r.purpose='matrix' AND r.id = ?1",
                     [id],
                     |row| {
                         Ok((
@@ -1959,11 +1959,7 @@ pub(crate) async fn cell_run(
             }
             let target = store::get_target_by_pair(conn, provider.id, env.id)?;
             anyhow::ensure!(
-                env.allow_inference
-                    && agent.enabled
-                    && provider.enabled
-                    && crate::matrix::cell_availability(&env, &agent, target.as_ref())
-                        .is_runnable(),
+                crate::matrix::submission_block(&env, &agent, &provider, target.as_ref()).is_none(),
                 "当前组合未允许推理、未配置或不支持此协议"
             );
             Ok((env.id, agent.id, provider.id, context))

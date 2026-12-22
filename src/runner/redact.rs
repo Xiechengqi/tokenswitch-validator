@@ -117,7 +117,7 @@ fn credential_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-[A-Za-z0-9_-]{8,}|\bccrt_[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}",
+            r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-[A-Za-z0-9_-]{8,}|\b(?:ccrt|ccsk|tsdiag|tsvops)_[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}",
         )
         .expect("credential redaction regex must compile")
     })

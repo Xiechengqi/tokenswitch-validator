@@ -21,6 +21,7 @@ const ERROR_EXCERPT_BYTES: usize = 4096;
 
 #[derive(Clone)]
 pub struct TapTarget {
+    pub attempt: Option<String>,
     pub base_url: String,
     pub protocol: String,
     pub scenario_result_id: i64,
@@ -151,12 +152,13 @@ impl Tap {
     }
 
     /// Register an attempt. Returns the token to embed in the rendered base URL.
-    pub async fn register(&self, target: TapTarget) -> String {
+    pub async fn register(&self, mut target: TapTarget) -> String {
         use rand::RngCore;
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         let mut registry = self.state.lock().await;
+        target.secrets.push(token.clone());
         registry.targets.insert(token.clone(), target);
         token
     }
@@ -205,9 +207,9 @@ async fn forward(
     // original query on the outbound request, never in persisted paths.
     match forward_inner(state, token, rest, query, method, headers, body).await {
         Ok(resp) => resp,
-        Err(error) => Response::builder()
+        Err(_) => Response::builder()
             .status(502)
-            .body(Body::from(format!("tap forward error: {error}")))
+            .body(Body::from("tap forward error"))
             .unwrap(),
     }
 }
@@ -264,12 +266,20 @@ async fn forward_inner(
             req = req.header(name.as_str(), value.as_bytes());
         }
     }
+    let request_model = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("model")?.as_str().map(|m| {
+                crate::runner::redact::redact_text(m, &target.secrets)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            })
+        })
+        .unwrap_or_default();
     req = req.body(body_bytes);
 
-    // Extract model name from the request body when it is JSON.
-    let request_model = String::new();
-
-    let upstream = req.send().await.context("upstream send")?;
+    let mut upstream = req.send().await.context("upstream send")?;
     let ttfb = crate::util::now_millis() - started;
     let status = upstream.status().as_u16() as i64;
     let resp_headers = upstream.headers().clone();
@@ -297,6 +307,10 @@ async fn forward_inner(
         .unwrap_or("")
         .to_string();
 
+    let error_code_header = crate::runner::redact::redact_text(&error_code_header, &target.secrets)
+        .chars()
+        .take(128)
+        .collect::<String>();
     let is_stream = resp_headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -305,7 +319,14 @@ async fn forward_inner(
 
     // Buffer the response for analysis; tap trades memory for observability and
     // bodies here are small inference payloads.
-    let resp_bytes_vec = upstream.bytes().await.context("upstream body")?.to_vec();
+    let mut resp_bytes_vec = Vec::new();
+    while let Some(chunk) = upstream.chunk().await.context("upstream body")? {
+        anyhow::ensure!(
+            resp_bytes_vec.len() + chunk.len() <= MAX_BODY_BYTES,
+            "response exceeds tap limit"
+        );
+        resp_bytes_vec.extend_from_slice(&chunk);
+    }
     let finished = crate::util::now_millis();
     let resp_bytes = resp_bytes_vec.len() as i64;
 
@@ -327,12 +348,24 @@ async fn forward_inner(
     let mut error_excerpt = String::new();
     if !(200..300).contains(&status) {
         let text = String::from_utf8_lossy(&resp_bytes_vec);
-        let mut excerpt: String = text.chars().take(ERROR_EXCERPT_BYTES).collect();
-        excerpt = crate::runner::redact::redact_text(&excerpt, &target.secrets);
+        let excerpt: String = crate::runner::redact::redact_text(&text, &target.secrets)
+            .chars()
+            .take(ERROR_EXCERPT_BYTES)
+            .collect();
         error_excerpt = excerpt;
     }
 
-    let path = format!("/{rest}");
+    let path = crate::runner::redact::redact_text(&format!("/{rest}"), &target.secrets);
+    let safe_header = |key: &str| {
+        resp_headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 128)
+            .map(|v| crate::runner::redact::redact_text(v, &target.secrets))
+    };
+    let ingress = safe_header("x-tokenswitch-ingress-request-id");
+    let retry = safe_header("retry-after");
+    let turn_id = target.attempt.map(|a| format!("{a}-{turn}"));
 
     let db = state.db.clone();
     let sid = target.scenario_result_id;
@@ -361,11 +394,11 @@ async fn forward_inner(
             conn.execute(
                 "INSERT INTO http_exchanges (scenario_result_id, turn, seq, method, path, status,
                    request_model, is_stream, stream_completed, sse_events, error_code, error_excerpt,
-                   request_id, ttfb_ms, duration_ms, req_bytes, resp_bytes, started_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                   request_id, ttfb_ms, duration_ms, req_bytes, resp_bytes, started_at,turn_id,ingress_id,retry_after)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 rusqlite::params![
                     row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
-                    row.10, row.11, row.12, row.13, row.14, row.15, row.16, row.17
+                    row.10, row.11, row.12, row.13, row.14, row.15, row.16, row.17,turn_id,ingress,retry
                 ],
             )?;
             Ok(())
@@ -417,6 +450,7 @@ mod tests {
         assert!(tap.port() > 0);
         let token = tap
             .register(TapTarget {
+                attempt: None,
                 base_url: "https://example.com".into(),
                 protocol: "chat".into(),
                 scenario_result_id: 1,
@@ -473,6 +507,7 @@ mod tests {
         let (tap, _handle) = Tap::start(db.clone()).await.unwrap();
         let token = tap
             .register(TapTarget {
+                attempt: None,
                 base_url: format!("http://127.0.0.1:{upstream_port}"),
                 protocol: "chat".into(),
                 scenario_result_id: 1,

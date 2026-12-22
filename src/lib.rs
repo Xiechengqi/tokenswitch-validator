@@ -6,6 +6,7 @@ pub mod embed;
 pub mod machines;
 pub mod matrix;
 pub mod models;
+pub mod ops;
 mod provider_icons;
 pub mod reconcile;
 mod retention;
@@ -196,7 +197,7 @@ async fn healthz(
     let (active, last) = state
         .db(|c| {
             Ok(c.query_row(
-                "SELECT count(*) FILTER(WHERE status='running'),max(finished_at) FROM runs",
+                "SELECT count(*) FILTER(WHERE status='running'),max(finished_at) FROM runs WHERE purpose='matrix'",
                 [],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
             )?)
@@ -272,6 +273,8 @@ pub async fn start(mut config: Config, addr: SocketAddr) -> Result<Runtime> {
         let tx=c.unchecked_transaction()?;
         let now=util::now_millis();
         tx.execute("UPDATE scenario_results SET status='error',reason_code='interrupted',finished_at=?1 WHERE status IN ('running','queued')",[now])?;
+        tx.execute("UPDATE ops_jobs SET state='interrupted',reason='restart',updated=?1,version=version+1 WHERE state IN ('queued','starting','running','cancelling')",[now])?;
+        tx.execute("UPDATE cell_results SET status='cancelled',summary='服务重启中断',finished_at=?1 WHERE purpose='diagnostic' AND status IN ('running','queued')",[now])?;
         if tx.execute("UPDATE cell_results SET status='cancelled',summary='服务重启中断',finished_at=?1 WHERE status IN ('running','queued')",[now])?>0 {store::bump_all_revisions(&tx)?;}
         tx.execute("UPDATE runs SET status='cancelled',finished_at=?1 WHERE status IN ('running','queued')",[now])?;
         tx.commit()?; Ok(())

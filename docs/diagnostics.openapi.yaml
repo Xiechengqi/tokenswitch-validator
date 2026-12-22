@@ -1,0 +1,288 @@
+openapi: 3.1.0
+info: {title: TokenSwitch Validator private diagnostics, version: 1.0.0}
+servers:
+  - url: http://127.0.0.1:8791/api/ops/v1
+security: [{ops: []}]
+paths:
+  /cells:
+    get:
+      operationId: listCells
+      description: Requires read
+      responses:
+        '200':
+          description: Authorized cells
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Cell'}}
+        default: {$ref: '#/components/responses/Error'}
+  /cells/{env}/{agent}/{provider}:
+    get:
+      operationId: preflight
+      description: Requires read
+      parameters:
+        - {in: path, name: env, required: true, schema: {type: string}}
+        - {in: path, name: agent, required: true, schema: {type: string}}
+        - {in: path, name: provider, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Context and blockers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cell'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs:
+    post:
+      operationId: submit
+      description: Requires execute plus publish for matrix or temporary for delegation
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Submission'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}:
+    get:
+      operationId: status
+      description: Requires read
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+        - {in: query, name: wait_seconds, schema: {type: integer, minimum: 0, maximum: 20}}
+      responses:
+        '200':
+          description: Job state and progress
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/report:
+    get:
+      operationId: report
+      description: Requires read
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+      responses:
+        '200':
+          description: Redacted evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Report'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/events:
+    get:
+      operationId: events
+      description: Requires read
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+      responses:
+        '200':
+          description: Job snapshots for up to 20 seconds
+          content:
+            text/event-stream:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/artifacts/{artifact}:
+    get:
+      operationId: artifact
+      description: Requires artifacts
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+        - {in: path, name: artifact, required: true, schema: {type: string, format: uuid}}
+        - {in: query, name: offset, schema: {type: integer, minimum: 0}}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 1048576, default: 262144}}
+      responses:
+        '200':
+          description: Redacted byte range
+          content:
+            application/octet-stream: {}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/bundle:
+    get:
+      operationId: bundle
+      description: Requires read and artifacts
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+      responses:
+        '200':
+          description: Report and available artifacts
+          content:
+            application/zip: {}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/compare/{other}:
+    get:
+      operationId: compare
+      description: Requires read for both jobs
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+        - {in: path, name: other, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Differences in context and results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  changes: {type: array, items: {type: object}}
+                  scenarios: {type: array, items: {type: array, items: {$ref: '#/components/schemas/Scenario'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/cancel:
+    post:
+      operationId: cancel
+      description: Requires cancel
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+      responses:
+        '204': {description: Cancellation requested or already terminal}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}/replay:
+    post:
+      operationId: replay
+      description: Requires read and the original submission scopes
+      parameters:
+        - {$ref: '#/components/parameters/Job'}
+        - {$ref: '#/components/parameters/Key'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /runs/{run}/report:
+    get:
+      operationId: history
+      description: Requires read plus history for non-API runs
+      parameters:
+        - {in: path, name: run, required: true, schema: {type: integer}}
+      responses:
+        '200':
+          description: API report or limited matrix history
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: '#/components/schemas/Report'}
+                  - {type: object, required: [historical, scenarios, evidence_gaps]}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    ops: {type: http, scheme: bearer}
+  parameters:
+    Job: {in: path, name: id, required: true, schema: {type: string, format: uuid}}
+    Key: {in: header, name: Idempotency-Key, required: true, schema: {type: string, minLength: 1, maxLength: 128}}
+  responses:
+    Error:
+      description: Request denied or service error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: {type: string}
+    Accepted:
+      description: New or previously accepted job
+      headers:
+        Location: {schema: {type: string}}
+        Retry-After: {schema: {type: string}}
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              job_id: {type: string, format: uuid}
+              location: {type: string}
+  schemas:
+    Cell:
+      type: object
+      properties:
+        environment: {type: string}
+        agent: {type: string}
+        provider: {type: string}
+        expected_context: {type: string}
+        expected_share_id: {type: string}
+        blocked: {type: [string, 'null']}
+        protocol: {type: string}
+        model: {type: [string, 'null']}
+        reserved: {type: integer}
+        modes: {type: array, items: {type: string}}
+        temporary_supported: {type: boolean}
+    Submission:
+      type: object
+      additionalProperties: false
+      required: [environment, agent, provider, expected_context, expected_share_id]
+      properties:
+        environment: {type: string}
+        agent: {type: string}
+        provider: {type: string}
+        expected_context: {type: string}
+        expected_share_id: {type: string}
+        purpose: {enum: [diagnostic, matrix], default: diagnostic}
+        mode: {enum: [default, recommended], default: default}
+        temporary: {type: boolean, default: false}
+        scenarios:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          items: {enum: [basic, tool, multi_turn]}
+    Job:
+      type: object
+      properties:
+        job_id: {type: string, format: uuid}
+        state: {enum: [queued, starting, running, cancelling, cancelled, completed, interrupted, rejected]}
+        run_id: {type: [integer, 'null']}
+        report_version: {type: integer}
+        verdict: {type: [string, 'null']}
+        completed_turns: {type: integer}
+        debited: {type: integer}
+        reserved: {type: integer}
+    Report:
+      allOf:
+        - {$ref: '#/components/schemas/Job'}
+        - type: object
+          properties:
+            request: {$ref: '#/components/schemas/Submission'}
+            agent: {type: object}
+            target: {type: object}
+            timeline: {type: array, items: {type: object}}
+            reconciliation: {type: object}
+            scenarios: {type: array, items: {$ref: '#/components/schemas/Scenario'}}
+            evidence_gaps: {type: array, items: {type: string}}
+            suggestions: {type: array, items: {type: object}}
+    Scenario:
+      type: object
+      properties:
+        name: {type: string}
+        verdict: {type: string}
+        reason: {type: [string, 'null']}
+        attempts:
+          type: array
+          items:
+            type: object
+            properties:
+              number: {type: integer}
+              turns: {type: array, items: {$ref: '#/components/schemas/Turn'}}
+    Turn:
+      type: object
+      properties:
+        turn: {type: integer}
+        argv: {type: array, items: {type: string}}
+        exit_code: {type: integer}
+        duration_ms: {type: integer}
+        capture: {type: string}
+        http: {type: array, items: {type: object}}
+        events: {type: array, items: {type: object}}
+        stdout: {$ref: '#/components/schemas/Output'}
+        stderr: {$ref: '#/components/schemas/Output'}
+    Output:
+      type: object
+      properties:
+        artifact_id: {type: string, format: uuid}
+        excerpt: {type: string}
+        state: {type: string}
+        captured_bytes: {type: integer}
+        export_bytes: {type: integer}
+        total_bytes: {type: integer}
+        truncated: {type: boolean}
+        redacted: {type: boolean}

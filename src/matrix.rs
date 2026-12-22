@@ -438,6 +438,22 @@ pub fn cell_availability(
     CellAvailability::Runnable
 }
 
+/// Shared by the Web submit action and the private jobs API.
+pub(crate) fn submission_block(
+    env: &Environment,
+    agent: &Agent,
+    provider: &Provider,
+    target: Option<&Target>,
+) -> Option<(u16, &'static str)> {
+    if !env.allow_inference || !agent.enabled || !provider.enabled {
+        Some((403, "disabled"))
+    } else if !cell_availability(env, agent, target).is_runnable() {
+        Some((422, "unsupported_or_unconfigured"))
+    } else {
+        None
+    }
+}
+
 enum BaseUrlResolution {
     Resolved,
     MissingAgentKey,

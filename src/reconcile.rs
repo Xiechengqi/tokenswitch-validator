@@ -373,6 +373,10 @@ fn persist_verdict(
         }
     }
     for receipt in confirmations {
+        tx.execute("UPDATE http_exchanges SET receipt_status=?1 WHERE request_id=?2 AND scenario_result_id IN (SELECT id FROM scenario_results WHERE cell_result_id=?3)",rusqlite::params![receipt.status,receipt.request_id,job.cell_result_id])?;
+        if receipt.status < 400 {
+            continue;
+        }
         let updated = tx.execute("UPDATE scenario_results SET router_http_status=?1 WHERE cell_result_id=?2 AND terminal_request_id=?3", rusqlite::params![receipt.status, job.cell_result_id, receipt.request_id])?;
         if let Some(hint) = receipt
             .hint
@@ -395,9 +399,24 @@ fn persist_verdict(
                 .min(job.finished_at + NOT_FOUND_AFTER_SECS * 1000)
         ],
     )?;
+    let strength = match verdict {
+        ReconcileVerdict::Matched { .. } if job.request_ids.is_empty() => "window",
+        ReconcileVerdict::Matched { request_count }
+            if *request_count as usize > job.request_ids.len() =>
+        {
+            "mixed"
+        }
+        ReconcileVerdict::Matched { .. } => "exact",
+        ReconcileVerdict::Mismatch { .. } => "conflict",
+        _ => "unknown",
+    };
     tx.execute(
-        "UPDATE environments SET revision = revision + 1 WHERE id = ?1",
-        [job.environment_id],
+        "UPDATE ops_jobs SET version=version+1,updated=?1,receipt_match=?3
+        WHERE run_id=(SELECT run_id FROM cell_results WHERE id=?2)",
+        rusqlite::params![now, job.cell_result_id, strength],
+    )?;
+    tx.execute("UPDATE environments SET revision = revision + 1 WHERE id = ?1 AND EXISTS(SELECT 1 FROM cell_results WHERE id=?2 AND purpose='matrix')",
+        [job.environment_id,job.cell_result_id],
     )?;
     tx.execute(
         "INSERT INTO audit_log (at, actor_ip, action, detail) VALUES (?1, '', 'reconcile', ?2)",
@@ -534,7 +553,7 @@ pub(crate) async fn review_logs(
             .iter()
             .filter(|e| eligible(e, job) && job.request_ids.contains_key(&e.request_id))
         {
-            if let Some(status @ 400..=599) = e.status_code {
+            if let Some(status @ 100..=599) = e.status_code {
                 confirmations.push(Confirmation {
                     request_id: e.request_id.clone(),
                     status,

@@ -151,6 +151,8 @@ pub struct CellRunRequest {
     pub scenarios: Vec<Scenario>,
     pub trigger: Trigger,
     pub recommended: bool,
+    pub(crate) ops_id: Option<String>,
+    pub(crate) diagnostic: bool,
     reserved: i64,
     expected_context: Option<String>,
 }
@@ -170,6 +172,8 @@ impl CellRunRequest {
             trigger: Trigger::Manual,
             recommended: false,
             reserved: 0,
+            ops_id: None,
+            diagnostic: false,
             expected_context: None,
         }
     }
@@ -440,9 +444,21 @@ impl Orchestrator {
             ensure!(expected == &context, "测试目标已改变");
         }
         job.expected_context = Some(context);
+        let private = job.diagnostic;
         queue.push_back(job);
         drop(queue);
-        self.emit_cell_event("run_queued", environment_id, agent_id, provider_id, None);
+        if !private {
+            self.emit_cell_event("run_queued", environment_id, agent_id, provider_id, None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_ops(&self, id: &str) -> Result<()> {
+        let mut q = self.queue.lock().map_err(|_| anyhow!("queue"))?;
+        if let Some(index) = q.iter().position(|j| j.ops_id.as_deref() == Some(id)) {
+            self.db.with(|c| crate::ops::finish(c, id, "cancelled"))?;
+            q.remove(index);
+        }
         Ok(())
     }
 
@@ -474,11 +490,15 @@ impl Orchestrator {
                 .lock()
                 .map_err(|_| anyhow!("orchestrator queue lock poisoned"))?;
             let before = queue.len();
-            queue.retain(|job| {
-                !(job.environment_id == environment_id
-                    && job.agent_id == agent_id
-                    && job.provider_id == provider_id)
-            });
+            if let Some(index) = queue.iter().position(|j| {
+                (j.environment_id, j.agent_id, j.provider_id)
+                    == (environment_id, agent_id, provider_id)
+            }) {
+                if let Some(id) = &queue[index].ops_id {
+                    self.db.with(|c| crate::ops::finish(c, id, "cancelled"))?;
+                }
+                queue.remove(index);
+            }
             before - queue.len()
         };
         if removed > 0 {
@@ -607,10 +627,46 @@ impl Orchestrator {
                     child.cancel();
                 })
             };
+            // Each observer owns only this worker's per-job cancellation token.
+            let monitor = job.ops_id.clone().map(|id| {
+                let token = cell_token.clone();
+                let db = self.db.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let allowed = db.with(|c| {
+                            let mut stmt=c.prepare_cached(
+                                "SELECT 1 FROM ops_jobs WHERE id=?1 AND state IN ('queued','starting','running')"
+                            )?;
+                            Ok(stmt.exists([&id])?)
+                        }).unwrap_or(false);
+                        if !allowed {
+                            token.cancel();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+            });
             let result = self
-                .run_cell_impl(job.clone(), cell_token, Some(guards))
+                .run_cell_impl(job.clone(), cell_token.clone(), Some(guards))
                 .await;
             link.abort();
+            if let Some(task) = monitor {
+                task.abort();
+            }
+            if let Some(id) = &job.ops_id {
+                if let Err(e) = &result {
+                    let reason = if cell_token.is_cancelled() {
+                        "cancelled"
+                    } else if e.to_string().contains("binary_changed") {
+                        "binary_changed"
+                    } else {
+                        crate::ops::failure_reason(e)
+                    };
+                    self.db.with(|c| crate::ops::finish(c, id, reason))?;
+                }
+                continue;
+            }
             if let Err(error) = &result {
                 if error.downcast_ref::<CellAlreadyRunning>().is_some() {
                     tracing::debug!("duplicate queued request superseded by active run");
@@ -749,6 +805,8 @@ impl Orchestrator {
             trigger,
             recommended,
             expected_context,
+            ops_id,
+            diagnostic,
             reserved,
         } = job;
         let scenarios = dedupe_scenarios(scenarios);
@@ -774,6 +832,17 @@ impl Orchestrator {
             .await
             .context("acquire orchestrator concurrency permit")?;
 
+        if let Some(id) = &ops_id {
+            self.db.with(|c| {
+                crate::ops::verify(c, id)?;
+                c.execute(
+                    "UPDATE ops_jobs SET state='starting',updated=?1,version=version+1
+                           WHERE id=?2 AND state='queued'",
+                    params![util::now_millis(), id],
+                )?;
+                Ok(())
+            })?;
+        }
         let assembly = self
             .load_cell_assembly(environment_id, agent_id, provider_id)
             .await?;
@@ -837,11 +906,28 @@ impl Orchestrator {
         }
         self.db_call(move |c| check_share(c, environment_id, provider_id, util::now_millis()))
             .await?;
+        let temporary = if let Some(id) = &ops_id {
+            self.db.with(|c| crate::ops::verify(c, id))?
+        } else {
+            false
+        };
         let mut detected_version = None;
         let mut version_error = None;
         match detect_agent_version(&assembly.agent, assembly.machine.as_ref()).await {
             Ok(detected) => {
-                self.persist_detected_version(&assembly, &detected).await?;
+                if let Some(id) = &ops_id {
+                    self.db.with(|c| {
+                        crate::ops::verify_binary(
+                            c,
+                            id,
+                            &assembly.agent.last_binary_sha256,
+                            &detected.binary_sha256,
+                            &detected.version,
+                        )
+                    })?;
+                } else {
+                    self.persist_detected_version(&assembly, &detected).await?;
+                }
                 detected_version = Some(detected);
             }
             Err(error) => {
@@ -851,16 +937,22 @@ impl Orchestrator {
 
         let mut snapshot = CellSnapshot::from_assembly(&assembly, detected_version.as_ref());
         snapshot.recommended = recommended;
+        snapshot.ops_id = ops_id;
+        snapshot.diagnostic = diagnostic;
+        snapshot.temporary = temporary;
+        ensure!(!cancellation.is_cancelled(), "cancelled");
         let initial = self
             .insert_initial_rows(&assembly, &snapshot, &scenarios, trigger)
             .await?;
-        self.emit_cell_event(
-            "run_started",
-            environment_id,
-            agent_id,
-            provider_id,
-            Some(initial.run_id),
-        );
+        if !diagnostic {
+            self.emit_cell_event(
+                "run_started",
+                environment_id,
+                agent_id,
+                provider_id,
+                Some(initial.run_id),
+            );
+        }
         let run_started_at = util::now_millis();
         let mut execution_error = version_error.clone();
 
@@ -912,6 +1004,11 @@ impl Orchestrator {
                 execution_error,
             )
             .await?;
+        if !diagnostic && snapshot.ops_id.is_some() {
+            if let Some(detected) = detected_version {
+                self.persist_detected_version(&assembly, &detected).await?;
+            }
+        }
         Ok(report)
     }
 
@@ -984,7 +1081,7 @@ impl Orchestrator {
         let detected = detected.clone();
         let now = util::now_millis();
         self.db_call(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             ensure!(store::execution_context(&tx,env,agent_id,provider)?==expected,"执行配置已变化");let (current_version, current_sha): (String, String) = tx.query_row(
                 "SELECT last_version, last_binary_sha256 FROM agents WHERE id = ?1",
                 [agent_id],
@@ -1030,6 +1127,31 @@ impl Orchestrator {
             format!("cell:{agent_id}:{provider_id}")
         };
         let expected = assembly.context.clone();
+        let a = &assembly.agent;
+        let template_digest = crate::ops::digest(serde_json::to_vec(&(
+            &a.args_template,
+            &a.continue_template,
+            &a.env_template,
+            &a.files_template,
+        ))?);
+        let mut info = json!({
+            "validator_version":env!("CARGO_PKG_VERSION"),"judgement_version":2,
+            "agent":{"version":snapshot.agent_version,"binary_sha256":snapshot.binary_sha256,
+                "binary":a.binary_path,"backend":if assembly.machine.is_some(){"ssh"}else{"local"},
+                "machine_ref":assembly.machine.as_ref().map(|m|m.id),
+                "template_sha256":template_digest,"parser":a.output_format.as_str()},
+            "target":{"share_id":snapshot.share_id,"protocol":snapshot.protocol,
+                "configured_model":snapshot.model,"rendered_base_url":crate::ops::evidence::endpoint(&snapshot.base_url),
+                "router":crate::ops::evidence::endpoint(&assembly.environment.router_url),
+                "revision":assembly.context,"reconciliation_configured":!assembly.environment.read_token.is_empty()&&!assembly.environment.router_url.is_empty(),
+                "credential":{"source":if assembly.target.as_ref().is_some_and(|t|!t.api_key.trim().is_empty()){"target"}else{"environment_default"},
+                    "scope":if snapshot.temporary{"share_model"}else{"unknown"},"temporary":snapshot.temporary}}
+        });
+        let purpose = if snapshot.diagnostic {
+            "diagnostic"
+        } else {
+            "matrix"
+        };
         let scenario_csv = Scenario::list_to_csv(scenarios);
         let trigger = trigger.as_str().to_string();
         let snapshot = snapshot.clone();
@@ -1040,20 +1162,20 @@ impl Orchestrator {
             .collect::<Vec<_>>();
 
         self.db_call(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             ensure!(store::execution_context(&tx,environment_id,agent_id,provider_id)?==expected,"测试配置已变更");
             tx.execute(
                 "INSERT INTO runs (
                    environment_id, scope, scenarios, trigger, status, total, completed,
-                   router_version, note, created_at, started_at
-                 ) VALUES (?1,?2,?3,?4,?5,1,0,'','',?6,?6)",
+                   router_version, note, created_at, started_at,purpose
+                 ) VALUES (?1,?2,?3,?4,?5,1,0,'','',?6,?6,?7)",
                 params![
                     environment_id,
                     scope,
                     scenario_csv,
                     trigger,
                     RunStatus::Running.as_str(),
-                    now,
+                    now,purpose,
                 ],
             )?;
             let run_id = tx.last_insert_rowid();
@@ -1061,8 +1183,8 @@ impl Orchestrator {
                 "INSERT INTO cell_results (
                    run_id, environment_id, agent_id, provider_id, status, summary,
                    agent_version, binary_sha256, protocol, model, base_host, share_id,
-                   router_version, started_at, created_at, cli_mode, judgement_version
-                 ) VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,'',?12,?12,?13,2)",
+                   router_version, started_at, created_at, cli_mode, judgement_version,purpose
+                 ) VALUES (?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,'',?12,?12,?13,2,?14)",
                 params![
                     run_id,
                     environment_id,
@@ -1076,11 +1198,17 @@ impl Orchestrator {
                     snapshot.base_host,
                     snapshot.share_id,
                     now,
-                    if snapshot.recommended { "recommended" } else { "default" },
+                    if snapshot.recommended { "recommended" } else { "default" },purpose,
                 ],
             )?;
             let cell_result_id = tx.last_insert_rowid();
-            store::bump_revision(&tx, environment_id)?;
+            if let Some(id)=&snapshot.ops_id{
+                crate::ops::verify(&tx,id)?;
+                info["target"]["credential"]["ref"]=json!(crate::ops::evidence::fingerprint(&tx,&snapshot.api_key)?);
+                info["target"]["provider_type"]=json!(store::get_provider(&tx,provider_id)?.context("provider")?.provider_type);
+                tx.execute("UPDATE ops_jobs SET run_id=?1,state='running',snapshot=?2,updated=?3,version=version+1 WHERE id=?4",params![run_id,info.to_string(),now,id])?;
+            }
+            if !snapshot.diagnostic{store::bump_revision(&tx, environment_id)?;}
             let detail = json!({
                 "run_id": run_id,
                 "cell_result_id": cell_result_id,
@@ -1258,13 +1386,17 @@ impl Orchestrator {
                         out.push(result);
                     }
                     Err(error) => {
-                        let text = error.to_string();
+                        let text = redact_text(&error.to_string(), &secrets);
                         if execution_error.is_none() {
                             *execution_error = Some(redact_text(&text, &secrets));
                         }
                         out.push(ScenarioEvidence::error_before_start(
                             scenario,
-                            "interrupted",
+                            if text.contains("diagnostic lease denied") {
+                                "lease_denied"
+                            } else {
+                                "interrupted"
+                            },
                             format!("orchestrator error: {text}"),
                         ));
                     }
@@ -1337,22 +1469,26 @@ impl Orchestrator {
             agent_id: assembly.agent.id,
             provider_id: snapshot.provider_id,
         };
+        let ops = snapshot.ops_id.clone();
         let scenario_result_id = self.db_call(move |conn| {
             use crate::scheduler::Clock;
-            let tx=conn.unchecked_transaction()?;
+            let tx=rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             let now=util::now_millis();
             check_share(&tx,key.environment_id,key.provider_id,now)?;
             let day=crate::scheduler::SystemClock.local_day_start_millis(now);
             let used:i64=tx.query_row("SELECT coalesce(sum(units),0) FROM invocation_debits WHERE at>=?1",[day],|r|r.get(0))?;
             let budget=store::load_settings(&tx)?.daily_invocation_budget;
             ensure!(used+if scenario==Scenario::MultiTurn {2}else{1}<=budget,"今日调用预算不足");
-            ensure!(tx.prepare("SELECT 1 FROM current_results c JOIN environments e ON e.id=c.environment_id JOIN agents a ON a.id=c.agent_id JOIN providers p ON p.id=c.provider_id WHERE c.id=?1 AND e.allow_inference AND a.enabled AND p.enabled")?.exists([cell_result_id])?,"配置已变更，停止后续探测");
+            ensure!(tx.prepare("SELECT 1 FROM bound_results c JOIN environments e ON e.id=c.environment_id JOIN agents a ON a.id=c.agent_id JOIN providers p ON p.id=c.provider_id WHERE c.id=?1 AND e.allow_inference AND a.enabled AND p.enabled")?.exists([cell_result_id])?,"配置已变更，停止后续探测");
             let id=if tx.execute("UPDATE scenario_results SET attempts=attempts+1,expected=?3 WHERE cell_result_id=?1 AND scenario=?2 AND status='running'",params![cell_result_id,scenario_name,expected_for_insert])?>0 {
                 tx.query_row("SELECT id FROM scenario_results WHERE cell_result_id=?1 AND scenario=?2 AND status='running'",params![cell_result_id,scenario_name],|r|r.get::<_,i64>(0))?
             } else {
                 tx.execute("INSERT INTO scenario_results(cell_result_id,scenario,status,expected,created_at) VALUES(?1,?2,'running',?3,?4)",params![cell_result_id,scenario_name,expected_for_insert,now])?;
                 tx.last_insert_rowid()
             };
+            if let Some(job)=ops{crate::ops::verify(&tx,&job)?;
+                tx.execute("INSERT INTO ops_attempts(id,scenario_id,started) VALUES(?1,?2,?3)",params![attempt_id.to_string(),id,now])?;
+            }
             tx.commit()?;
             if let Some(left)=reservations.lock().map_err(|_|anyhow!("reservations"))?.get_mut(&key) {
                 *left=(*left-if scenario==Scenario::MultiTurn{2}else{1}).max(0);
@@ -1362,20 +1498,72 @@ impl Orchestrator {
 
         let mut context = base_context.clone();
         context.prompt = spec.first_prompt.clone();
+        let lease = if snapshot.temporary {
+            ensure!(
+                snapshot.api_key == assembly.environment.default_api_key,
+                "unsupported credential"
+            );
+            let lease = crate::ops::lease::Lease::issue(
+                &assembly.environment.router_url,
+                &snapshot.share_id,
+                &snapshot.api_key,
+                &snapshot.protocol,
+                &snapshot.model,
+            )
+            .await
+            .map_err(|_| anyhow!("diagnostic lease denied"))?;
+            context.api_key = lease.token.clone();
+            secrets.push(lease.token.clone());
+            Some(lease)
+        } else {
+            None
+        };
         let mut tap_token = None;
-        if assembly.machine.is_none() && assembly.agent.use_tap {
+        let mut tunnel = None;
+        let mut capture = "disabled";
+        if (assembly.machine.is_none() && assembly.agent.use_tap) || snapshot.diagnostic {
+            if let Some(machine) = &assembly.machine {
+                capture = "unavailable_remote";
+                if std::env::var("TSV_OPS_SSH_TAP").as_deref() == Ok("1") {
+                    if let Some(tap) = &self.tap {
+                        tunnel = super::ssh::reverse_tap(machine, tap.port()).await.ok();
+                    }
+                }
+            }
+        }
+        if (assembly.machine.is_none() && (assembly.agent.use_tap || snapshot.diagnostic))
+            || tunnel.is_some()
+        {
             if let Some(tap) = &self.tap {
                 let token = tap
                     .register(crate::runner::tap::TapTarget {
-                        base_url: base_context.base_url.clone(),
+                        base_url: if snapshot.diagnostic
+                            && assembly.agent.protocol.as_str() == "chat"
+                        {
+                            base_context
+                                .base_url
+                                .trim_end_matches('/')
+                                .strip_suffix("/v1")
+                                .unwrap_or(&base_context.base_url)
+                                .to_string()
+                        } else {
+                            base_context.base_url.clone()
+                        },
                         protocol: snapshot.protocol.clone(),
                         scenario_result_id,
+                        attempt: snapshot.ops_id.as_ref().map(|_| attempt_id.to_string()),
                         limited_until: limited_until.clone(),
                         turn: tap_turn.clone(),
                         secrets: secrets.clone(),
                     })
                     .await;
-                context.base_url = format!("http://127.0.0.1:{}/{}", tap.port(), token);
+                let port = tunnel.as_ref().map_or(tap.port(), |v| v.0);
+                capture = if tunnel.is_some() {
+                    "ssh_tap"
+                } else {
+                    "local_tap"
+                };
+                context.base_url = format!("http://127.0.0.1:{port}/{token}");
                 secrets.push(token.clone());
                 tap_token = Some((tap.clone(), token));
             }
@@ -1395,7 +1583,23 @@ impl Orchestrator {
             cancel: Some(cancellation.receiver()),
             machine: assembly.machine.clone(),
         };
-        let run = self.executor.run_scenario(request).await;
+        let recorder = snapshot
+            .ops_id
+            .as_ref()
+            .map(|job| crate::ops::evidence::Recorder {
+                job: job.clone(),
+                db: self.db.clone(),
+                binary: assembly.agent.binary_path.clone(),
+                attempt: attempt_id.to_string(),
+                secrets: secrets.clone(),
+                capture,
+                timeout: timeout.as_millis() as u64,
+            });
+        let run = self.executor.run_recorded(request, recorder.as_ref()).await;
+        drop(tunnel);
+        if let Some(lease) = lease {
+            lease.revoke().await;
+        }
         if let Some((tap, token)) = &tap_token {
             tap.unregister(token).await;
         }
@@ -1403,6 +1607,9 @@ impl Orchestrator {
 
         let mut artifact_paths = std::collections::HashMap::new();
         for outcome in scenario_outcomes(&run) {
+            if recorder.is_some() {
+                continue;
+            }
             let artifact_key = format!(
                 "{}-{}-{attempt_id}-turn{}",
                 cell_result_id,
@@ -1435,6 +1642,9 @@ impl Orchestrator {
         }
         if judgement.reason_code == "rate_limited" {
             for outcome in scenario_outcomes(&run) {
+                if recorder.is_some() {
+                    continue;
+                }
                 for text in [outcome.stderr_text(), outcome.stdout_text()] {
                     for line in text.lines() {
                         if let Some((key, value)) = line.split_once(':') {
@@ -1455,6 +1665,9 @@ impl Orchestrator {
                 }).await?;
             }
         }
+        if recorder.is_some() {
+            self.db.with(|c|{c.execute("UPDATE ops_attempts SET finished=?1,verdict=?2,reason=?3,continuation=?4 WHERE id=?5",params![util::now_millis(),judgement.status.as_str(),judgement.reason_code,format!("{:?}",run.turn2_disposition),attempt_id.to_string()])?;Ok(())})?;
+        }
         let outcome_status = judgement.status;
         let evidence = ScenarioEvidence::from_execution(
             scenario,
@@ -1471,7 +1684,9 @@ impl Orchestrator {
         // so apply the configured retention policy here. Cleanup is
         // best-effort: a filesystem cleanup problem must not rewrite an
         // otherwise valid validation outcome.
-        if !should_keep_sandbox(&assembly.settings.keep_sandboxes, outcome_status) {
+        if recorder.is_some()
+            || !should_keep_sandbox(&assembly.settings.keep_sandboxes, outcome_status)
+        {
             if let Some(machine) = &assembly.machine {
                 if let Err(error) = crate::runner::ssh::remove_remote_dir(
                     machine,
@@ -1543,9 +1758,10 @@ impl Orchestrator {
         let snapshot = snapshot.clone();
         let summary_for_db = summary.clone();
         let report_error_for_db = report_error.clone();
+        let diagnostic = snapshot.diagnostic;
 
         self.db_call(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE cell_results SET
                    status = ?2, summary = ?3, agent_version = ?4, binary_sha256 = ?5,
@@ -1635,7 +1851,8 @@ impl Orchestrator {
                 "UPDATE runs SET status = ?2, completed = 1, finished_at = ?3 WHERE id = ?1",
                 params![run_id, run_status.as_str(), finished_at],
             )?;
-            store::bump_revision(&tx, environment_id)?;
+            if !diagnostic{store::bump_revision(&tx, environment_id)?;}
+            tx.execute("UPDATE ops_jobs SET state=CASE WHEN ?1='cancelled' THEN 'cancelled' ELSE 'completed' END,updated=?2,version=version+1 WHERE run_id=?3",params![conclusion.as_str(),finished_at,run_id])?;
             let detail = json!({
                 "run_id": run_id,
                 "cell_result_id": cell_result_id,
@@ -1655,7 +1872,7 @@ impl Orchestrator {
         })
         .await?;
 
-        if let Some(events) = &self.config.events {
+        if let Some(events) = self.config.events.as_ref().filter(|_| !diagnostic) {
             let payload = serde_json::json!({
                 "type": "run_finished",
                 "run_id": run_id,
@@ -1711,7 +1928,12 @@ struct CellAssembly {
     availability: CellAvailability,
 }
 
-fn check_share(c: &rusqlite::Connection, env: i64, provider: i64, now: i64) -> Result<()> {
+pub(crate) fn check_share(
+    c: &rusqlite::Connection,
+    env: i64,
+    provider: i64,
+    now: i64,
+) -> Result<()> {
     ensure!(!c.prepare_cached("SELECT 1 FROM targets t JOIN share_cooldowns s ON s.environment_id=t.environment_id AND s.share_id=t.share_id WHERE t.environment_id=?1 AND t.provider_id=?2 AND s.until_ms>?3")?.exists(params![env,provider,now])?,"上游限流，请等待 Retry-After 结束");
     // Manually configured legacy targets may have no corresponding directory row.
     let mut stmt=c.prepare_cached("SELECT s.present AND s.can_invoke AND (s.share_status='' OR s.share_status='active'),s.expires_at FROM targets t JOIN providers p ON p.id=t.provider_id JOIN share_cards s ON s.environment_id=t.environment_id AND s.share_id=t.share_id AND s.provider_type=p.provider_type WHERE t.environment_id=?1 AND t.provider_id=?2")?;
@@ -1746,6 +1968,9 @@ fn validate_assembly(assembly: &CellAssembly, respect_paused: bool) -> Result<()
 
 #[derive(Clone)]
 struct CellSnapshot {
+    ops_id: Option<String>,
+    diagnostic: bool,
+    temporary: bool,
     recommended: bool,
     provider_id: i64,
     base_url: String,
@@ -1773,6 +1998,9 @@ impl CellSnapshot {
         let model = target.model_for(assembly.agent.protocol).trim().to_string();
         Self {
             recommended: false,
+            ops_id: None,
+            diagnostic: false,
+            temporary: false,
             provider_id: target.provider_id,
             base_host: base_host(&base_url),
             base_url,
@@ -1872,6 +2100,7 @@ fn base_host(base_url: &str) -> String {
 fn collect_configured_secrets(assembly: &CellAssembly) -> Vec<String> {
     let mut secrets = Vec::new();
     push_secret(&mut secrets, &assembly.environment.default_api_key);
+    push_secret(&mut secrets, &assembly.environment.read_token);
     if let Some(target) = &assembly.target {
         push_secret(&mut secrets, &target.api_key);
         push_secret(

@@ -3,6 +3,7 @@ set -euo pipefail
 export TSV_OFFLINE=1
 binary="${1:?pass the built amd64 binary}"
 python3 scripts/smoke/regression.py "$binary"
+python3 scripts/smoke/diagnostics.py "$binary"
 python3 scripts/smoke/recovery.py "$binary"
 for mode in chromium webkit auth capacity; do
     browser=""

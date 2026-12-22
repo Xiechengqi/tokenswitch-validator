@@ -9,7 +9,7 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const INIT_SQL: &str = include_str!("../migrations/init.sql");
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_zen_cli.sql"),
     include_str!("../migrations/0008_evidence.sql"),
     include_str!("../migrations/0009_identity.sql"),
+    include_str!("../migrations/0010_diagnostics.sql"),
 ];
 
 fn verify_schema(conn: &Connection, version: i64) -> Result<()> {
@@ -231,16 +232,16 @@ mod tests {
 
     #[test]
     fn upgrades_all_historical_shapes() {
-        for v in 1..=9 {
+        for v in 1..=10 {
             let c = Connection::open_in_memory().unwrap();
-            if v == 9 {
+            if v == 10 {
                 c.execute_batch(INIT_SQL).unwrap();
             } else {
                 for sql in &MIGRATIONS[..v] {
                     c.execute_batch(sql).unwrap();
                 }
             }
-            c.pragma_update(None, "user_version", if v == 9 { 1 } else { v })
+            c.pragma_update(None, "user_version", if v == 10 { 1 } else { v })
                 .unwrap();
             let db = Db {
                 conn: Mutex::new(c),
@@ -253,7 +254,7 @@ mod tests {
     #[test]
     fn refuses_future_and_rolls_back_incomplete_schema() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        for v in [7, 10] {
+        for v in [7, 11] {
             let path = temp.path().join(format!("case-{v}.db"));
             let c = Connection::open(&path)?;
             c.execute_batch(INIT_SQL)?;

@@ -428,6 +428,13 @@ impl Executor {
     /// first outcome is copied into [`ScenarioRun::first_session_ref`] but not
     /// interpreted here.
     pub async fn run_scenario(&self, request: ScenarioRunRequest) -> Result<ScenarioRun> {
+        self.run_recorded(request, None).await
+    }
+    pub(crate) async fn run_recorded(
+        &self,
+        request: ScenarioRunRequest,
+        recorder: Option<&crate::ops::evidence::Recorder>,
+    ) -> Result<ScenarioRun> {
         let started = Instant::now();
         let sandbox = self.scenario_sandbox_paths_for(
             request.run_id,
@@ -440,6 +447,9 @@ impl Executor {
         let mut first_context = base_context.clone();
         apply_sandbox_to_context(&mut first_context, &sandbox);
         let first_rendered = request.templates.render(&first_context)?;
+        if let Some(r) = recorder {
+            r.start(1, &first_rendered, &first_rendered.argv)?;
+        }
         let turn1 = self
             .execute_rendered(
                 1,
@@ -453,6 +463,9 @@ impl Executor {
                 request.machine.as_ref(),
             )
             .await?;
+        if let Some(r) = recorder {
+            r.end(&turn1)?;
+        }
         let first_session_ref = turn1.session_ref.clone();
 
         let mut turn2 = None;
@@ -485,6 +498,9 @@ impl Executor {
                 second_context.prompt = prompt;
                 let second_rendered = request.templates.render(&second_context)?;
                 if let Some(continue_argv) = second_rendered.continue_argv.clone() {
+                    if let Some(r) = recorder {
+                        r.start(2, &second_rendered, &continue_argv)?;
+                    }
                     let outcome = self
                         .execute_rendered(
                             2,
@@ -498,6 +514,9 @@ impl Executor {
                             request.machine.as_ref(),
                         )
                         .await?;
+                    if let Some(r) = recorder {
+                        r.end(&outcome)?;
+                    }
                     turn2 = Some(outcome);
                     turn2_disposition = Turn2Disposition::Ran;
                 } else {

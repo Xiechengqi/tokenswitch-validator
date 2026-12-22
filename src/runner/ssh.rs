@@ -97,6 +97,51 @@ fn ssh_program() -> std::ffi::OsString {
     "ssh".into()
 }
 
+/// Keep the forwarding connection alive only for this attempt. Refuse servers
+/// which override the loopback bind (GatewayPorts=yes).
+pub(crate) async fn reverse_tap(
+    machine: &Machine,
+    local: u16,
+) -> anyhow::Result<(u16, tokio::process::Child)> {
+    use tokio::io::AsyncReadExt;
+    let port = rand::Rng::gen_range(&mut rand::thread_rng(), 30000..60000u16);
+    let probe=format!("test \"$(ss -Hlnpt 'sport = :{port}' | awk '{{print $4}}')\" = 127.0.0.1:{port} && printf ready && cat >/dev/null");
+    let mut child = tokio::process::Command::new(ssh_program())
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ControlMaster=no",
+            "-S",
+            "none",
+            "-R",
+        ])
+        .arg(format!("127.0.0.1:{port}:127.0.0.1:{local}"))
+        .arg("-p")
+        .arg(machine.ssh_port.to_string())
+        .arg(machine.ssh_destination())
+        .arg(probe)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut buf = [0; 5];
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        child.stdout.as_mut().context("ssh")?.read_exact(&mut buf),
+    )
+    .await??;
+    anyhow::ensure!(&buf == b"ready", "tap forward unavailable");
+    Ok((port, child))
+}
+
 /// Non-interactive ssh invocation of `remote_command` with keep-alives.
 pub fn ssh_command(machine: &Machine, remote_command: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(ssh_program());
@@ -387,6 +432,10 @@ for arg in "$@"; do
   cur="$arg"
 done
 case "$prev" in
+  *forward.invalid*) case "$*" in
+    *ExitOnForwardFailure=yes*"127.0.0.1:"*":127.0.0.1:12345"*) printf ready; exec cat >/dev/null ;;
+    *) exit 1 ;;
+  esac ;;
   *unreachable*) echo "ssh: connect to host unreachable port 22: Connection refused" >&2; exit 255 ;;
 esac
 exec /bin/sh -c "$cur"
@@ -416,6 +465,21 @@ exec /bin/sh -c "$cur"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reverse_forward_requires_confirmed_loopback_binding() {
+        test_support::install_fake_ssh();
+        let (port, mut ssh) = reverse_tap(&test_support::machine("forward.invalid"), 12345)
+            .await
+            .unwrap();
+        assert!((30000..60000).contains(&port));
+        ssh.kill().await.unwrap();
+        assert!(
+            reverse_tap(&test_support::machine("unreachable.invalid"), 12345)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn quotes_shell_words() {

@@ -36,6 +36,7 @@ async fn main() -> Result<()> {
     spawn_shutdown_watchdog(state.shutdown.clone());
 
     let drain_on = state.shutdown.clone();
+    tokenswitch_validator::ops::listen(state.clone()).await?;
     let app = build_router(state);
 
     info!(%addr, "tokenswitch-validator listening");

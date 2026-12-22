@@ -1098,7 +1098,7 @@ pub fn cell_result_in_mode(
     let sql = format!(
         "SELECT {CELL_COLUMNS} FROM cell_results
          WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3
-           AND cli_mode=?4 AND (run_id=?5 OR (?5 IS NULL AND status NOT IN ('running','queued','cancelled') AND id IN (SELECT id FROM current_results WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3)))
+           AND purpose='matrix' AND cli_mode=?4 AND (run_id=?5 OR (?5 IS NULL AND status NOT IN ('running','queued','cancelled') AND id IN (SELECT id FROM current_results WHERE environment_id=?1 AND agent_id=?2 AND provider_id=?3)))
          ORDER BY id DESC LIMIT 1"
     );
     Ok(conn
@@ -1121,7 +1121,7 @@ fn latest_cell_results_in_mode(
            WHERE x.environment_id=?1 AND c.id=(
                SELECT r.id FROM cell_results r WHERE r.environment_id=x.environment_id
                AND r.agent_id=x.agent_id AND r.provider_id=x.provider_id
-               AND r.cli_mode=?2 AND r.execution_context=x.context AND r.status!='cancelled'
+               AND r.purpose='matrix' AND r.cli_mode=?2 AND r.execution_context=x.context AND r.status!='cancelled'
                ORDER BY r.id DESC LIMIT 1)
           ORDER BY c.agent_id, c.provider_id",
         cols = CELL_COLUMNS
