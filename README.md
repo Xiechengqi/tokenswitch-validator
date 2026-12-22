@@ -66,7 +66,7 @@ sudo mv tokenswitch-validator-linux-amd64 /usr/local/bin/tokenswitch-validator
 - **信息**：当前版本/commit/构建时间、运行时长、二进制路径、服务方式（systemd 或 nohup）、上次升级结果
 - **检查更新**：对 GitHub `latest` release 的 `tokenswitch-validator-linux-<arch>` 资产做 HEAD 检查；后台每 30 分钟自动刷新
 - **升级**：下载发布二进制 + `.sha256` 校验文件，校验通过后备份当前二进制为 `<二进制>.bak`、原子替换、自动重启。全程页内实时日志，重启后页面自动恢复。因此发布 release 时**必须同时上传 `.sha256` 同名侧车文件**（`build.sh` 已自动产出）
-- **重启**：systemd 部署走 `systemctl restart`；手工（nohup）部署由脚本按原命令行参数和原工作目录重新拉起，输出追加到 `<data-dir>/service.log`
+- **重启**：Linux 下通过 `exec` 原位重新加载安装路径的二进制，保留 PID、启动参数、工作目录、环境变量和日志输出。通过运行时长、构建提交和上次升级结果核验。若修改了 systemd 单元或环境文件，请使用服务管理器重启。
 - **回滚**仅替换程序。涉及数据库版本变化时先按恢复手册停服并还原配套备份。
 
 升级过程跨进程：重启前的进度写入 `<data-dir>/self-upgrade.json`，新进程启动时核对二进制 sha256 并把结果写入 `<data-dir>/self-upgrade-outcome.json` 展示在卡片上。注意**重启会清空内存会话**，所有管理员需要重新登录。

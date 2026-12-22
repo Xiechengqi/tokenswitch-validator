@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Exercise startup, interrupted jobs and binary rollback entirely in a throwaway directory."""
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import sqlite3
 import subprocess
@@ -34,9 +32,7 @@ def rollback():
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
-    # Only allow the local-process restart strategy in this test.
-    for program in ("bash", "setsid", "seq", "sleep", "nohup"):
-        (root / program).symlink_to(shutil.which(program))
+    # No shell, systemctl or nohup is available on PATH.
     exe = root / "validator"
     backup = root / "validator.bak"
     data = root / ".tokenswitch-validator"
@@ -83,9 +79,22 @@ with tempfile.TemporaryDirectory() as temp:
                     VALUES(1,'basic','running',1);
             """)
         shutil.copy2(sys.argv[1], backup)
+        def version():
+            with request.open(url + "/admin/service/version-info", timeout=2) as response:
+                return json.load(response)
+        previous = version()["startedAt"]
         response = rollback()
-        assert response["ok"] and response["strategy"] == "nohup", response
-        original.wait(timeout=20)
+        assert response["ok"] and response["strategy"] == "exec", response
+        for _ in range(200):
+            assert original.poll() is None
+            try:
+                if version()["startedAt"] != previous:
+                    break
+            except OSError:
+                pass
+            time.sleep(.1)
+        else:
+            raise AssertionError("rollback did not load the backup")
         ready()
         with sqlite3.connect(data / "validator.db") as db:
             assert db.execute("SELECT status FROM runs").fetchone() == ("cancelled",)
@@ -93,15 +102,8 @@ with tempfile.TemporaryDirectory() as temp:
             assert db.execute("SELECT reason_code FROM scenario_results").fetchone() == ("interrupted",)
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        print("OK: directory lock, invalid candidate, isolated preflight, nohup rollback, interrupted run and database checks")
+        print("OK: directory lock, invalid candidate, isolated preflight, in-place rollback, interrupted run and database checks")
     finally:
         if original.poll() is None:
             original.terminate()
             original.wait(timeout=20)
-        # Restrict cleanup to a process using this test's temporary executable.
-        for proc in Path("/proc").glob("[0-9]*/exe"):
-            try:
-                if proc.readlink() == exe:
-                    os.kill(int(proc.parent.name), signal.SIGTERM)
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                pass

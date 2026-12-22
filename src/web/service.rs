@@ -214,6 +214,7 @@ pub(crate) async fn service_version_info(State(state): State<WebState>) -> Json<
         "version": su::build_version(),
         "commit": su::build_commit(),
         "startedAt": state.app.started_at,
+        "restartError": *state.app.restart_error.read().await,
         "uptimeSecs": (util::now_millis() - state.app.started_at) / 1000,
     }))
 }
@@ -240,17 +241,10 @@ impl IntoResponse for ActionError {
 
 /// Serialize service actions: restart, rollback and at most one upgrade may
 /// be in flight at a time, because every one of them ends this process.
-pub(super) struct Maintenance(Option<Arc<AtomicBool>>);
-impl Maintenance {
-    fn until_exit(mut self) {
-        self.0.take();
-    }
-}
+pub(super) struct Maintenance(Arc<AtomicBool>);
 impl Drop for Maintenance {
     fn drop(&mut self) {
-        if let Some(flag) = self.0.take() {
-            flag.store(false, Ordering::SeqCst);
-        }
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 pub(super) fn try_acquire(state: &WebState) -> Result<Maintenance, WebError> {
@@ -262,7 +256,7 @@ pub(super) fn try_acquire(state: &WebState) -> Result<Maintenance, WebError> {
     {
         return Err(WebError::bad_request("已有服务操作在进行中，请稍后"));
     }
-    let guard = Maintenance(Some(state.app.service_action.clone()));
+    let guard = Maintenance(state.app.service_action.clone());
     if state.app.orchestrator.busy() {
         return Err(WebError::bad_request(
             "有测试正在运行或排队。请在兼容矩阵中停用自动调度，等待任务结束后重试。",
@@ -276,23 +270,38 @@ pub(super) fn try_acquire(state: &WebState) -> Result<Maintenance, WebError> {
     Ok(guard)
 }
 
-fn restart_spec_and_log(state: &WebState) -> Result<(su::RestartSpec, PathBuf), WebError> {
-    let spec = state
+fn restart_spec(state: &WebState) -> Result<su::RestartSpec, WebError> {
+    state
         .app
         .restart_spec
         .clone()
-        .ok_or_else(|| WebError::bad_request("进程启动参数不可用，无法安全重启"))?;
-    let log = su::service_log_path(&state.app.config.data_dir);
-    Ok((spec, log))
+        .ok_or_else(|| WebError::bad_request("进程启动参数不可用，无法安全重启"))
 }
 
-fn schedule(state: &WebState) -> Result<String, WebError> {
-    let (spec, log) = restart_spec_and_log(state)?;
-    let status = su::detect_service_status();
-    let strategy = su::RestartStrategy::from_manager(status.manager);
-    let script = su::render_restart_script(strategy, &spec, &log);
-    su::schedule_restart(&script).map_err(|e| WebError::internal(anyhow::anyhow!("{e:#}")))?;
-    Ok(strategy.label().to_string())
+async fn schedule(
+    state: &WebState,
+    spec: su::RestartSpec,
+    guard: Maintenance,
+    job: Option<String>,
+) {
+    let app = state.app.clone();
+    *app.restart_error.write().await = None;
+    tokio::spawn(async move {
+        // Give the response time to flush. Maintenance stays exclusive up to
+        // exec, and the main DB mutex waits out any outstanding transaction.
+        let _guard = guard;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if app.shutdown.is_cancelled() {
+            return;
+        }
+        if let Err(err) = app.db(move |_| spec.reexec()).await {
+            tracing::error!(error = %err, "service restart failed");
+            *app.restart_error.write().await = Some(format!("{err:#}"));
+            if let Some(id) = job {
+                job_fail(&app.service_jobs, &id, err).await;
+            }
+        }
+    });
 }
 
 pub(crate) async fn service_restart(
@@ -300,18 +309,10 @@ pub(crate) async fn service_restart(
     ip: ClientIp,
 ) -> Result<Json<Value>, ActionError> {
     let guard = try_acquire(&state)?;
-    let strategy = schedule(&state)?;
-    guard.until_exit();
-    audit(
-        &state,
-        ip,
-        "service_restart_scheduled",
-        &format!("restart via {strategy}"),
-    )
-    .await;
-    // The guard deliberately stays raised: the process is about to die and
-    // a second action in the remaining second would only muddy the water.
-    Ok(Json(json!({ "ok": true, "strategy": strategy })))
+    let spec = restart_spec(&state)?;
+    audit(&state, ip, "service_restart_scheduled", "restart via exec").await;
+    schedule(&state, spec, guard, None).await;
+    Ok(Json(json!({ "ok": true, "strategy": "exec" })))
 }
 
 pub(crate) async fn service_rollback(
@@ -319,21 +320,21 @@ pub(crate) async fn service_rollback(
     ip: ClientIp,
 ) -> Result<Json<Value>, ActionError> {
     let guard = try_acquire(&state)?;
-    let strategy = rollback_inner(&state).await?;
-    guard.until_exit();
+    let spec = restart_spec(&state)?;
+    rollback_inner(&spec.exe).await?;
     audit(
         &state,
         ip,
         "service_rollback_scheduled",
-        &format!("rollback via {strategy}"),
+        "rollback via exec",
     )
     .await;
-    Ok(Json(json!({ "ok": true, "strategy": strategy })))
+    schedule(&state, spec, guard, None).await;
+    Ok(Json(json!({ "ok": true, "strategy": "exec" })))
 }
 
-async fn rollback_inner(state: &WebState) -> Result<String, WebError> {
-    let exe = su::current_exe_path().map_err(|e| WebError::internal(anyhow::anyhow!("{e:#}")))?;
-    let backup = su::backup_path_for(&exe);
+async fn rollback_inner(exe: &std::path::Path) -> Result<(), WebError> {
+    let backup = su::backup_path_for(exe);
     if !backup.is_file() {
         return Err(WebError::bad_request("没有可回滚的备份二进制"));
     }
@@ -343,7 +344,7 @@ async fn rollback_inner(state: &WebState) -> Result<String, WebError> {
     let bytes = tokio::fs::read(&backup)
         .await
         .map_err(|e| WebError::internal(anyhow::anyhow!("读取备份失败：{e}")))?;
-    let stage = su::next_path_for(&exe);
+    let stage = su::next_path_for(exe);
     tokio::fs::write(&stage, &bytes)
         .await
         .map_err(|e| WebError::internal(anyhow::anyhow!("写入回滚暂存失败：{e}")))?;
@@ -358,10 +359,10 @@ async fn rollback_inner(state: &WebState) -> Result<String, WebError> {
             "回滚备份自检失败，已放弃：{err:#}"
         )));
     }
-    tokio::fs::rename(&stage, &exe)
+    tokio::fs::rename(&stage, exe)
         .await
         .map_err(|e| WebError::internal(anyhow::anyhow!("替换二进制失败：{e}")))?;
-    schedule(state)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +437,7 @@ async fn job_fail(jobs: &ServiceJobs, job_id: &str, err: anyhow::Error) {
     if let Some(job) = jobs.lock().await.get_mut(job_id) {
         job.line(format!("错误：{err:#}"));
         job.error = format!("{err:#}");
+        job.restarting = false;
         job.phase = "failed".to_string();
         job.done = true;
         job.finished_at = util::now_millis();
@@ -455,10 +457,8 @@ async fn run_upgrade_job(
     if let Err(err) = result {
         job_fail(&jobs, &job_id, err).await;
     } else {
-        guard.until_exit();
+        schedule(&state, spec, guard, Some(job_id)).await;
     }
-    // Success leaves the guard raised on purpose: the restart is seconds
-    // away and no other service action may squeeze in.
 }
 
 async fn upgrade_steps(
@@ -597,20 +597,7 @@ async fn upgrade_steps(
     job_line(jobs, job_id, "新版本已安装").await;
 
     job_phase(jobs, job_id, "restarting").await;
-    let status = su::detect_service_status();
-    let strategy = su::RestartStrategy::from_manager(status.manager);
-    let log = su::service_log_path(data_dir);
-    let script = su::render_restart_script(strategy, spec, &log);
-    su::schedule_restart(&script).context("重启调度失败")?;
-    job_line(
-        jobs,
-        job_id,
-        format!(
-            "重启已调度（{label}），服务将在数秒内切换",
-            label = strategy.label()
-        ),
-    )
-    .await;
+    job_line(jobs, job_id, "已安排原位重启，服务将在数秒内切换").await;
     if let Some(job) = jobs.lock().await.get_mut(job_id) {
         job.done = true;
         job.restarting = true;

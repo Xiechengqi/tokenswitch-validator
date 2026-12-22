@@ -9,11 +9,8 @@
 //!   `<exe>.bak`, atomically rename the newcomer over the install path,
 //!   then restart. The running process is unaffected by the replace because
 //!   Linux keeps the original inode alive until exit.
-//! - Restart either delegates to systemd (when the unit exists and is
-//!   active) or re-executes the binary through a detached shell script that
-//!   preserves the exact command line and working directory — the service
-//!   takes all its configuration from CLI flags, so losing argv would mean
-//!   losing the deployment.
+//! - Unix re-executes the installed image in the existing process. This
+//!   preserves the supervisor's main PID, environment and log descriptors.
 //! - Because the process dies mid-upgrade, progress survives in a journal
 //!   file inside the data directory. The next boot resolves the journal
 //!   into an outcome file the settings page can display.
@@ -95,14 +92,11 @@ fn with_suffix(exe: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
-/// Everything a nohup restart needs to re-create the exact process: binary,
-/// original arguments and the working directory relative paths resolve
-/// against. Captured once at startup — argv is immutable afterwards.
-#[derive(Debug, Clone)]
+/// Absolute installation path and arguments captured before replacement.
+#[derive(Clone)]
 pub struct RestartSpec {
     pub exe: PathBuf,
     pub args: Vec<String>,
-    pub cwd: PathBuf,
 }
 
 impl RestartSpec {
@@ -110,15 +104,8 @@ impl RestartSpec {
         Ok(Self {
             exe: current_exe_path()?,
             args: std::env::args().skip(1).collect(),
-            cwd: std::env::current_dir().context("current_dir")?,
         })
     }
-}
-
-/// Minimal shell quoting: wrap in single quotes, escape embedded quotes.
-/// Sufficient for every path/argument this service can legitimately carry.
-pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 // ---------------------------------------------------------------------------
@@ -191,92 +178,21 @@ pub fn detect_service_status() -> ServiceStatus {
 // Restart
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestartStrategy {
-    Systemd,
-    Nohup,
-}
-
-impl RestartStrategy {
-    pub fn from_manager(manager: ServiceManager) -> Self {
-        match manager {
-            ServiceManager::Systemd => RestartStrategy::Systemd,
-            ServiceManager::Nohup => RestartStrategy::Nohup,
-        }
+impl RestartSpec {
+    /// Only returns on failure. Keep the existing process alive in that case.
+    /// Rust sockets, the installation lock and SQLite handles close on exec.
+    #[cfg(unix)]
+    pub fn reexec(&self) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(&self.exe)
+            .args(&self.args)
+            .exec();
+        Err(error).context("无法执行已安装的 Validator")
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            RestartStrategy::Systemd => "systemd",
-            RestartStrategy::Nohup => "nohup",
-        }
-    }
-}
-
-/// Build the detached restart script. The systemd path is a one-liner; the
-/// nohup path terminates this process politely, escalates after a minute,
-/// and re-executes the binary with its original arguments in its original
-/// working directory, appending stdout to the data-dir service log so a
-/// failed start leaves evidence.
-pub fn render_restart_script(
-    strategy: RestartStrategy,
-    spec: &RestartSpec,
-    log_path: &Path,
-) -> String {
-    match strategy {
-        RestartStrategy::Systemd => format!("sleep 1; /bin/systemctl restart {SERVICE_UNIT}"),
-        RestartStrategy::Nohup => {
-            let pid = std::process::id();
-            let args = spec
-                .args
-                .iter()
-                .map(|a| shell_quote(a))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                "sleep 1; \
-                 kill -TERM {pid} 2>/dev/null; \
-                 for i in $(seq 1 240); do \
-                     if ! kill -0 {pid} 2>/dev/null; then break; fi; \
-                     sleep 0.25; \
-                 done; \
-                 if kill -0 {pid} 2>/dev/null; then kill -KILL {pid} 2>/dev/null || true; fi; \
-                 cd {cwd} && nohup {exe}{sep}{args} >> {log} 2>&1 &",
-                pid = pid,
-                cwd = shell_quote(&spec.cwd.to_string_lossy()),
-                exe = shell_quote(&spec.exe.to_string_lossy()),
-                sep = if args.is_empty() { "" } else { " " },
-                args = args,
-                log = shell_quote(&log_path.to_string_lossy()),
-            )
-        }
-    }
-}
-
-/// Spawn the restart script detached from this process's lifetime: setsid
-/// leaves the controlling terminal, stdio is null, and the one-second delay
-/// inside the script lets the HTTP response that triggered the restart
-/// reach its client first.
-pub fn schedule_restart(script: &str) -> Result<()> {
-    let result = std::process::Command::new("setsid")
-        .args(["-f", "bash", "-c", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match result {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::process::Command::new("bash")
-                .args(["-c", &format!("({script}) </dev/null >/dev/null 2>&1 &")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map(|_| ())
-                .context("spawn restart child failed")
-        }
-        Err(err) => Err(err).context("spawn setsid restart child failed"),
+    #[cfg(not(unix))]
+    pub fn reexec(&self) -> Result<()> {
+        bail!("当前平台不支持原位重启")
     }
 }
 
@@ -363,10 +279,6 @@ pub fn journal_path(data_dir: &Path) -> PathBuf {
 
 pub fn outcome_path(data_dir: &Path) -> PathBuf {
     data_dir.join("self-upgrade-outcome.json")
-}
-
-pub fn service_log_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("service.log")
 }
 
 pub fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -479,6 +391,9 @@ pub async fn sanity_check_binary(path: &Path) -> Result<()> {
     let mut child = tokio::process::Command::new(path)
         .kill_on_drop(true)
         .env("TSV_OFFLINE", "1")
+        // The real process still owns its private listener during preflight.
+        .env_remove("TSV_OPS_LISTEN")
+        .env_remove("TSV_OPS_GRANTS")
         .env_remove("TSV_ADMIN_PASSWORD")
         .arg("--listen")
         .arg(address.to_string())
@@ -532,63 +447,6 @@ mod tests {
         );
         assert!(parse_sha256_sidecar("not a digest").is_err());
         assert!(parse_sha256_sidecar("").is_err());
-    }
-
-    #[test]
-    fn shell_quote_roundtrips_spaces_and_quotes() {
-        assert_eq!(shell_quote("plain"), "'plain'");
-        assert_eq!(shell_quote("with space"), "'with space'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
-    }
-
-    #[test]
-    fn nohup_script_preserves_argv_and_cwd() {
-        let spec = RestartSpec {
-            exe: PathBuf::from("/usr/local/bin/tokenswitch-validator"),
-            args: vec![
-                "--listen".to_string(),
-                "0.0.0.0:8790".to_string(),
-                "--data-dir".to_string(),
-                "./data dir".to_string(),
-            ],
-            cwd: PathBuf::from("/opt/validator"),
-        };
-        let script = render_restart_script(
-            RestartStrategy::Nohup,
-            &spec,
-            Path::new("/opt/validator/data/service.log"),
-        );
-        assert!(
-            script.contains("kill -TERM"),
-            "terminates the current process: {script}"
-        );
-        assert!(
-            script.contains("cd '/opt/validator'"),
-            "returns to the original cwd: {script}"
-        );
-        assert!(
-            script.contains("nohup '/usr/local/bin/tokenswitch-validator' '--listen' '0.0.0.0:8790' '--data-dir' './data dir'"),
-            "re-executes with the exact argv: {script}"
-        );
-        assert!(
-            script.contains(">> '/opt/validator/data/service.log'"),
-            "appends to the service log: {script}"
-        );
-        assert!(
-            script.contains("kill -KILL"),
-            "escalates when termination stalls: {script}"
-        );
-    }
-
-    #[test]
-    fn systemd_script_restarts_the_unit() {
-        let spec = RestartSpec {
-            exe: PathBuf::from("/usr/local/bin/tokenswitch-validator"),
-            args: vec![],
-            cwd: PathBuf::from("/"),
-        };
-        let script = render_restart_script(RestartStrategy::Systemd, &spec, Path::new("/tmp/x"));
-        assert!(script.contains("systemctl restart tokenswitch-validator.service"));
     }
 
     #[test]

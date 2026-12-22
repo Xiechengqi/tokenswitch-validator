@@ -476,6 +476,10 @@
         }
         try {
           var info = await versionInfo();
+          if (info.restartError && info.startedAt === baseline.startedAt) {
+            fail("服务重启失败：" + info.restartError);
+            return;
+          }
           var restarted = info.startedAt != null && baseline.startedAt != null
             ? info.startedAt !== baseline.startedAt : info.uptimeSecs < baseline.uptimeSecs;
           if (restarted) {

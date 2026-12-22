@@ -66,7 +66,7 @@ The "Settings → Version" card provides service self-management (modeled on the
 - **Info**: current version/commit/build time, uptime, binary path, service mode (systemd or nohup), last upgrade outcome
 - **Check for updates**: HEAD check against the `tokenswitch-validator-linux-<arch>` asset of the GitHub `latest` release; the cache refreshes automatically every 30 minutes in the background
 - **Upgrade**: downloads the release binary plus its `.sha256` checksum file, and after verification backs up the current binary as `<binary>.bak`, atomically replaces it, and restarts. Live progress logs in the page; the page recovers automatically after the restart. Therefore every release **must also upload the `.sha256` sidecar** (`build.sh` already produces it)
-- **Restart**: systemd deployments use `systemctl restart`; manual (nohup) deployments are re-launched by a script with the original command-line arguments and working directory, appending output to `<data-dir>/service.log`
+- **Restart**: Linux uses `exec` to reload the installed executable while preserving the PID, arguments, working directory, environment and log output. Verify uptime, build commit and upgrade outcome. Restart through the service manager to pick up unit or environment file changes.
 - **Rollback** replaces the binary only. Restore a matching database backup offline when changing schema versions.
 
 Upgrades span processes: pre-restart progress is written to `<data-dir>/self-upgrade.json`, the new process verifies the binary sha256 at boot and writes the outcome to `<data-dir>/self-upgrade-outcome.json` for display on the card. Note that **restarting clears in-memory sessions** — all administrators must log in again.

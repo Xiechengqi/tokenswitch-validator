@@ -128,8 +128,9 @@ pub struct AppState {
     /// Cached release metadata for the settings version card; refreshed at
     /// startup, periodically, and on demand.
     pub release_meta: RwLock<Option<selfupgrade::ReleaseMeta>>,
-    /// argv/cwd/exe captured at startup so a nohup restart can re-create
-    /// this exact process. `None` only when /proc is unreadable.
+    /// Set if a requested exec fails and this process remains online.
+    pub(crate) restart_error: RwLock<Option<String>>,
+    /// Original executable path and arguments used for in-place restart.
     pub restart_spec: Option<selfupgrade::RestartSpec>,
     /// Shared HTTP client for outbound control-plane calls.
     pub http_client: reqwest::Client,
@@ -171,6 +172,7 @@ impl AppState {
             import_lock: tokio::sync::Mutex::new(()),
             service_action: orchestrator.maintenance.clone(),
             release_meta: RwLock::new(None),
+            restart_error: RwLock::new(None),
             restart_spec: selfupgrade::RestartSpec::capture().ok(),
             http_client: reqwest::Client::builder()
                 .user_agent(concat!("tokenswitch-validator/", env!("CARGO_PKG_VERSION")))

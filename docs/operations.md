@@ -32,10 +32,17 @@
 ## 灰度与恢复
 
 1. 旧版先暂停自动调度和资源同步，排空队列、停止手工操作，记录公开范围、目标、历史数、SQLite user_version 和当前程序校验和。停服后完整备份数据目录和原程序。运行中备份应使用 SQLite backup API，避免单独复制活动中的主库。
-2. 在隔离副本上升级。空库以合并 v7 建库后应用 v8 和 v9。历史 v1–v8 顺序补迁移，合并 v1 通过结构识别。升级前生成 `validator.db.v<版本>.<UUID>.bak`。遇到超前版本、缺列或外键错误，停止升级并核查，不手改版本号。
-3. 自升级先校验 SHA-256，使用临时库启动候选程序并检查 HTTP。安装前另存 `validator.db.pre-upgrade.<UUID>.bak` 并做 quick_check。程序备份为相邻的 .bak。重启后检查 /healthz、服务日志、self-upgrade-outcome.json 和管理登录。
+2. 在隔离副本上升级。空库以合并 v7 建库后应用 v8 至 v11。历史 v1–v10 顺序补迁移，合并 v1 通过结构识别。升级前生成 `validator.db.v<版本>.<UUID>.bak`。遇到超前版本、缺列或外键错误，停止升级并核查，不手改版本号。
+3. 自升级先校验 SHA-256，使用临时库和独立的回环 Web 端口启动候选程序并检查 HTTP。自检进程禁用私有监听，正式重启会保留私有监听配置。安装前另存 `validator.db.pre-upgrade.<UUID>.bak` 并做 quick_check。程序备份为相邻的 .bak。重启后检查 /healthz、服务日志、self-upgrade-outcome.json 和管理登录。
 4. 对照目录、设置、历史行数、公开样本以及 `PRAGMA integrity_check` 和 `PRAGMA foreign_key_check`。先恢复资源同步，再手动首测，最后只启用少量原生格。观察至少一个本地日界的预算、任务中断、对账积压、磁盘增长和 SSE 重连。
 5. 发现误公开、错目标、历史丢失或重复消费，立即撤下公开入口并停测。保全现场后停服。只有旧程序兼容新库时才能直接使用程序回滚按钮。跨版本恢复时，在新目录中还原匹配的程序和数据库，勿混用故障库的 WAL/SHM。核对备份后的新增数据和已轮换会话，必要时在 Router 重新登录。按第 4 步复验。
+
+## Web 重启排障
+
+- Linux 下，升级、回滚和手动重启都通过 `exec` 重新加载安装路径的可执行文件。PID、进程管理方式、工作目录、环境变量和标准输出保持不变。需要重新读取 systemd 配置或环境文件时，使用服务管理器重启。
+- 管理会话在重新加载后失效。重新登录后核对「设置 → 版本」中的运行时长、提交和升级结果，也可查看 `/admin/service/version-info` 的 `startedAt`。PID 保持不变是正常现象。
+- 若操作系统拒绝执行新文件，原服务仍在运行。检查页面提示、安装路径、执行权限和文件系统挂载选项，修复后重试重启。若新程序已接管但启动失败，检查原服务日志和端口占用，按上文的备份恢复步骤处理。
+- 旧版可能在自检时占用同一私有端口，或重启脚本未能切换进程。首次应用修复时，先核对磁盘文件与目标发布包的 SHA-256。若磁盘已是目标版本，通过部署工具重启一次即可。若仍是旧版，按上文流程备份后手工安装经校验的发布包，再按原服务方式启动。无需授予服务账户额外的 systemctl 权限。
 
 ## 可重复检查
 
@@ -48,6 +55,7 @@ TSV_OFFLINE=1 CARGO_NET_OFFLINE=true bash build.sh --arch arm64
 sha256sum -c dist/*.sha256
 python3 scripts/smoke/regression.py dist/tokenswitch-validator-linux-amd64
 python3 scripts/smoke/recovery.py dist/tokenswitch-validator-linux-amd64
+python3 scripts/smoke/self_upgrade.py dist/tokenswitch-validator-linux-amd64
 for mode in chromium webkit auth capacity
 do
   python3 scripts/smoke/acceptance.py dist/tokenswitch-validator-linux-amd64 "$mode"
