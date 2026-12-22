@@ -148,6 +148,10 @@ Attempt counts, process counts, and Router log entries are computed separately. 
 - While a cell is running or queued, hovering offers "Stop": unstarted queue items are removed outright, executing CLIs receive cooperative cancellation
 - With auto mode on, the scheduler keeps its original daily schedule, stale re-verification, version-change re-verification, 24h cooldown, budget, and disk guardrails
 
+## API console
+
+Open [API](docs/api-console.md) in the admin sidebar (`/admin/api`) to query the public matrix, preview embeds and download OpenAPI definitions. Sign in and bind a [diagnostic token](docs/diagnostics.md) to check targets, run a cell, follow progress and review redacted evidence within the granted scopes.
+
 ## Embedding badges
 
 The landing page (`/`) provides three copy-paste embed snippets. Markdown example:

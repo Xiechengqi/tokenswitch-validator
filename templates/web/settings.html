@@ -6,6 +6,8 @@
   <span class="page-sub">公开地址与嵌入设置 · 调度参数在兼容矩阵中调整</span>
 </div>
 
+<div class="toolbar mt18"><a class="btn" href="/admin/api">API Console</a>
+<span class="small muted">OpenAPI 3.1 · 管理认证{% if crate::web::auth_enabled() %}已开启{% else %}未开启{% endif %} · 私有接口{% if ops_online %}已启用{% else %}未启用{% endif %} · 调试需要登录及独立 Bearer 授权</span></div>
 {% if !error.is_empty() %}
 <div class="alert alert-err mt10" role="alert">{{ error }}</div>
 {% endif %}

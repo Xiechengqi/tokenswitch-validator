@@ -16,4 +16,7 @@ for mode in chromium webkit auth capacity; do
     else
         python3 scripts/smoke/acceptance.py "$binary" "$mode"
     fi
+    if [[ "$mode" == chromium || "$mode" == webkit ]]; then
+        BROWSER_BIN="$browser" python3 scripts/smoke/api_console.py "$binary" "$mode"
+    fi
 done

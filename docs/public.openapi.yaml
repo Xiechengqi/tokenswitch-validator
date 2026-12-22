@@ -1,0 +1,99 @@
+openapi: 3.1.0
+info: {title: TokenSwitch Validator public API, version: 1.0.0}
+servers: [{url: /}]
+paths:
+  /healthz:
+    get:
+      operationId: health
+      tags: [Public]
+      summary: 服务健康检查
+      description: 查看服务版本、活跃运行数和最近完成时间。
+      responses:
+        '200':
+          description: 服务正常
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Health'}
+        '503': {description: 数据库不可用}
+  /api/v1/status:
+    get:
+      operationId: publicStatus
+      tags: [Public]
+      summary: 公开运行状态
+      description: 统计公开环境及可见的矩阵运行记录。
+      responses:
+        '200':
+          description: 公开统计
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Health'}
+                  - type: object
+                    properties:
+                      started_at: {type: integer}
+                      public_environment_count: {type: integer}
+                      environment_count: {type: integer}
+  /api/v1/matrix:
+    get:
+      operationId: matrix
+      tags: [Public]
+      summary: 兼容性矩阵
+      description: 查询公开环境中的 Agent、供应商和逐格测试结论。
+      parameters: [{$ref: '#/components/parameters/Environment'}]
+      responses:
+        '200':
+          description: 公开矩阵
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schema: {type: string}
+                  environment: {type: object}
+                  agents: {type: array, items: {type: object}}
+                  providers: {type: array, items: {type: object}}
+                  cells: {type: array, items: {type: object}}
+                  counts: {type: object}
+        '304': {description: 内容未改变}
+        '404': {description: 环境不可见}
+  /embed/matrix.svg:
+    get:
+      operationId: matrixSvg
+      tags: [Embed]
+      summary: 矩阵图片
+      description: 预览官网与 README 嵌入的 SVG。
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {name: theme, in: query, schema: {type: string, enum: [light, dark, auto], default: light}}
+      responses:
+        '200': {description: SVG, content: {image/svg+xml: {schema: {type: string}}}}
+  /embed/matrix.md:
+    get:
+      operationId: matrixMarkdown
+      tags: [Embed]
+      summary: 矩阵 Markdown
+      description: 获取兼容矩阵的 Markdown 表格。
+      parameters: [{$ref: '#/components/parameters/Environment'}]
+      responses:
+        '200': {description: Markdown, content: {text/markdown: {schema: {type: string}}}}
+  /embed/failures.md:
+    get:
+      operationId: failures
+      tags: [Embed]
+      summary: 异常 Markdown
+      description: 获取公开异常清单。
+      parameters: [{$ref: '#/components/parameters/Environment'}]
+      responses:
+        '200': {description: Markdown, content: {text/markdown: {schema: {type: string}}}}
+components:
+  parameters:
+    Environment: {name: env, in: query, description: 公开环境标识，留空使用默认环境, schema: {type: string}}
+  schemas:
+    Health:
+      type: object
+      properties:
+        ok: {type: boolean}
+        version: {type: string}
+        active_runs: {type: integer}
+        last_run_finished_at: {type: [integer, 'null']}

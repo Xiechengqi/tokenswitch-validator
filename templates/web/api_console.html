@@ -1,0 +1,33 @@
+{% extends "web/layout.html" %}
+{% block title %}API{% endblock %}
+{% block content %}
+<section id="console" hx-history="false" hx-disable>
+  <header class="page-head"><h1 class="page-title">API</h1><span class="page-sub">Console · 接口文档与在线调试</span>
+    <div class="ac-row ac-end"><a href="/admin/api/openapi.json" download="validator.openapi.json">OpenAPI 3.1 JSON</a><a href="/admin/api/openapi.yaml">YAML</a></div>
+  </header>
+  <div class="ac-summary ac-row"><div id="ac-state" class="ac-row" aria-live="polite">正在读取服务状态…</div>
+    <div class="ac-row ac-end"><button class="btn" id="ac-quick">快速诊断</button><button class="btn" id="ac-auth">授权</button></div>
+  </div>
+  <div id="ac-notice" role="alert"></div>
+  <section id="ac-job" hidden></section>
+  <div class="ac-row ac-tools">
+    <div id="ac-tabs" class="ac-row"></div>
+    <input class="input" type="search" placeholder="搜索路径、方法或功能" id="ac-search" aria-label="搜索接口">
+    <select class="input" id="ac-method" aria-label="请求方法"><option value="">全部方法</option><option>GET</option><option>POST</option></select>
+    <label><input type="checkbox" id="ac-allowed"> 仅可用</label>
+    <button class="btn btn-sm" id="ac-expand">全部展开</button>
+  </div>
+  <section id="ac-list"></section>
+  <section id="ac-history" hidden></section>
+  <dialog id="ac-dialog" aria-labelledby="ac-auth-title">
+    <div class="ac-row"><h2 id="ac-auth-title">API 授权</h2><button class="btn btn-sm ac-end" id="ac-close">关闭</button></div>
+    <div id="ac-grant"></div>
+    <form id="ac-login" autocomplete="off">
+      <label>Bearer Token<input class="input" type="password" required autocomplete="off" id="ac-token"></label>
+      <p class="muted">仅绑定当前登录会话，最长 30 分钟。请使用独立的 Validator 操作令牌。</p>
+      <button class="btn">验证并授权</button>
+    </form>
+    <p id="ac-auth-error" role="alert"></p>
+  </dialog>
+</section>
+{% endblock %}

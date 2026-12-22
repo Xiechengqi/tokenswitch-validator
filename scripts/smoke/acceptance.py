@@ -111,12 +111,16 @@ def check(db):
             return page
 
         for width in [320,375,768,1024,1366,1440]:
-            for path in ['matrix','providers','agents','runs','settings','environments/1','../']:
+            for path in ['matrix','providers','agents','runs','api','settings','environments/1','../']:
                 # Offline emulation affects the whole context, including WebKit's
                 # network process. Never reuse that context for later navigation.
                 p=new_page(width)
                 r=p.goto(base+'/admin/'+path)
                 assert r.status==200,(path,r.status)
+                if path=='api':
+                    p.wait_for_selector('#ac-list .ac-op')
+                    assert p.request.get(base+'/admin/api/session').json()['login'] is False
+                    assert p.request.get(base+'/admin/api/ops/v1/cells').status==403
                 ow=p.evaluate("document.documentElement.scrollWidth")
                 assert ow<=width,(width,path,ow)
                 if path=='matrix' and width in [375,1366]:

@@ -7,6 +7,9 @@ paths:
   /cells:
     get:
       operationId: listCells
+      tags: [Cells]
+      summary: 查询授权组合
+      x-required-scopes: [read]
       description: Requires read
       responses:
         '200':
@@ -18,6 +21,9 @@ paths:
   /cells/{env}/{agent}/{provider}:
     get:
       operationId: preflight
+      tags: [Cells]
+      summary: 单格执行预检
+      x-required-scopes: [read]
       description: Requires read
       parameters:
         - {in: path, name: env, required: true, schema: {type: string}}
@@ -33,6 +39,13 @@ paths:
   /jobs:
     post:
       operationId: submit
+      tags: [Jobs]
+      summary: 创建测试任务
+      x-required-scopes: [execute]
+      x-consumes-budget: true
+      x-conditional-scopes: {matrix: publish, temporary: temporary}
+      x-result-operation: report
+      x-preflight-operation: preflight
       description: Requires execute plus publish for matrix or temporary for delegation
       parameters:
         - {$ref: '#/components/parameters/Key'}
@@ -47,6 +60,9 @@ paths:
   /jobs/{id}:
     get:
       operationId: status
+      tags: [Jobs]
+      summary: 查询任务进度
+      x-required-scopes: [read]
       description: Requires read
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -61,6 +77,9 @@ paths:
   /jobs/{id}/report:
     get:
       operationId: report
+      tags: [Reports]
+      summary: 获取诊断报告
+      x-required-scopes: [read]
       description: Requires read
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -74,6 +93,9 @@ paths:
   /jobs/{id}/events:
     get:
       operationId: events
+      tags: [Jobs]
+      summary: 实时任务事件
+      x-required-scopes: [read]
       description: Requires read
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -87,6 +109,9 @@ paths:
   /jobs/{id}/artifacts/{artifact}:
     get:
       operationId: artifact
+      tags: [Artifacts]
+      summary: 分段读取产物
+      x-required-scopes: [artifacts]
       description: Requires artifacts
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -103,6 +128,9 @@ paths:
   /jobs/{id}/bundle:
     get:
       operationId: bundle
+      tags: [Artifacts]
+      summary: 下载诊断包
+      x-required-scopes: [read,artifacts]
       description: Requires read and artifacts
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -115,6 +143,9 @@ paths:
   /jobs/{id}/compare/{other}:
     get:
       operationId: compare
+      tags: [Reports]
+      summary: 对比两次执行
+      x-required-scopes: [read]
       description: Requires read for both jobs
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -133,6 +164,9 @@ paths:
   /jobs/{id}/cancel:
     post:
       operationId: cancel
+      tags: [Jobs]
+      summary: 取消任务
+      x-required-scopes: [cancel]
       description: Requires cancel
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -142,6 +176,12 @@ paths:
   /jobs/{id}/replay:
     post:
       operationId: replay
+      tags: [Jobs]
+      summary: 重新执行
+      x-required-scopes: [read,execute]
+      x-consumes-budget: true
+      x-conditional-scopes: {matrix: publish, temporary: temporary}
+      x-result-operation: report
       description: Requires read and the original submission scopes
       parameters:
         - {$ref: '#/components/parameters/Job'}
@@ -152,6 +192,9 @@ paths:
   /runs/{run}/report:
     get:
       operationId: history
+      tags: [Reports]
+      summary: 查询历史报告
+      x-required-scopes: [read]
       description: Requires read plus history for non-API runs
       parameters:
         - {in: path, name: run, required: true, schema: {type: integer}}
@@ -169,7 +212,7 @@ components:
   securitySchemes:
     ops: {type: http, scheme: bearer}
   parameters:
-    Job: {in: path, name: id, required: true, schema: {type: string, format: uuid}}
+    Job: {in: path, name: id, description: 创建任务返回的 job_id, required: true, schema: {type: string, format: uuid}}
     Key: {in: header, name: Idempotency-Key, required: true, schema: {type: string, minLength: 1, maxLength: 128}}
   responses:
     Error:
@@ -199,24 +242,42 @@ components:
         environment: {type: string}
         agent: {type: string}
         provider: {type: string}
-        expected_context: {type: string}
-        expected_share_id: {type: string}
+        expected_context: {type: string, description: 以最新预检为准}
+        expected_share_id: {type: string, description: 与授权目标一致}
         blocked: {type: [string, 'null']}
         protocol: {type: string}
         model: {type: [string, 'null']}
         reserved: {type: integer}
         modes: {type: array, items: {type: string}}
         temporary_supported: {type: boolean}
+        budget_remaining: {type: integer, description: 今日预算减去已扣量，排队预留在提交时核算}
+        cooldown_until: {type: [integer, 'null']}
+        credential_source: {type: string}
+        machine_label: {type: string}
+        version: {type: string}
+        binary_sha256: {type: string}
+        checked_at: {type: [integer, 'null']}
+        scenarios: {type: array, items: {type: string}}
     Submission:
       type: object
+      example:
+        environment: demo
+        agent: opencode
+        provider: opencode-zen
+        expected_share_id: share-demo
+        expected_context: replace-with-preflight-context
+        purpose: diagnostic
+        mode: default
+        scenarios: [basic, tool, multi_turn]
+        temporary: false
       additionalProperties: false
       required: [environment, agent, provider, expected_context, expected_share_id]
       properties:
         environment: {type: string}
         agent: {type: string}
         provider: {type: string}
-        expected_context: {type: string}
-        expected_share_id: {type: string}
+        expected_context: {type: string, description: 以最新预检为准}
+        expected_share_id: {type: string, description: 与授权目标一致}
         purpose: {enum: [diagnostic, matrix], default: diagnostic}
         mode: {enum: [default, recommended], default: default}
         temporary: {type: boolean, default: false}
@@ -228,13 +289,29 @@ components:
           items: {enum: [basic, tool, multi_turn]}
     Job:
       type: object
+      example: {job_id: '11111111-2222-4333-8444-555555555555', state: running, run_id: 11, requested_scenarios: 3, completed_turns: 1}
       properties:
         job_id: {type: string, format: uuid}
         state: {enum: [queued, starting, running, cancelling, cancelled, completed, interrupted, rejected]}
         run_id: {type: [integer, 'null']}
         report_version: {type: integer}
         verdict: {type: [string, 'null']}
+        report: {type: string}
+        created: {type: integer}
+        updated: {type: integer}
+        reason: {type: string}
+        requested_scenarios: {type: integer}
+        finished_scenarios: {type: integer}
         completed_turns: {type: integer}
+        scenario_progress:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              status: {type: string}
+              attempts: {type: integer}
+              last_attempt: {type: [string, 'null']}
         debited: {type: integer}
         reserved: {type: integer}
     Report:

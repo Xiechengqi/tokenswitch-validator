@@ -1,6 +1,8 @@
 # 私有矩阵诊断 API
 
-Validator 数据库 v10，接口 v1。[OpenAPI](diagnostics.openapi.yaml) 列出请求和权限。正式部署前按[运维手册](operations.md)停服备份程序和完整数据目录。旧版程序回退时需同时恢复旧库。
+Validator 数据库 v11，接口 v1。[OpenAPI](diagnostics.openapi.yaml) 列出请求和权限。正式部署前按[运维手册](operations.md)停服备份程序和完整数据目录。旧版程序回退时需同时恢复旧库。
+
+网页调试见 [管理页 API](api-console.md)。网页使用登录会话和独立令牌授权的同源入口，下面的回环地址和 Origin 限制适用于外部调用。
 
 ## 开通
 

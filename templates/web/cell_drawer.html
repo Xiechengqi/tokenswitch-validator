@@ -63,6 +63,7 @@
 
 {% if !historical %}
 <div class="form-actions mt18">
+<a class="btn" href="/admin/api?env={{ env_slug }}&amp;agent={{ agent_key }}&amp;provider={{ provider_key }}#submit">API 调试</a>
 {% if active %}
 <button type="button" class="btn btn-danger" hx-post="/admin/cells/{{ env_slug }}/{{ agent_key }}/{{ provider_key }}/stop" hx-swap="none">停止或取消排队</button>
 {% else if can_run %}

@@ -2212,6 +2212,7 @@ struct EnvSlugOption {
 #[derive(Template)]
 #[template(path = "web/settings.html")]
 struct SettingsPage {
+    ops_online: bool,
     nav: &'static str,
     asset_version: &'static str,
     toast: String,
@@ -2246,6 +2247,10 @@ pub(crate) async fn settings_page(
         .await?;
     let vp = crate::web::service::version_panel_data(&state).await;
     let page = SettingsPage {
+        ops_online: state
+            .app
+            .ops_online
+            .load(std::sync::atomic::Ordering::Acquire),
         nav: "settings",
         asset_version: ASSET_VERSION,
         toast: flash.toast("已保存"),

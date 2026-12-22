@@ -74,6 +74,7 @@
             </form>
           </td>
           <td class="nowrap">
+            <a class="btn btn-sm" href="/admin/api?agent={{ a.key }}#submit">API 调试</a>
             <button type="button" class="btn btn-sm" data-agent-view="/admin/agents/{{ a.id }}/view" data-agent-name="{{ a.name }}">查看</button>
             <button type="button" class="btn btn-sm" data-agent-upgrade="/admin/agents/{{ a.id }}/upgrade" data-agent-name="{{ a.name }}" {% if a.machine_ip.is_empty() %}disabled title="未分配执行机器，无法升级"{% endif %}>升级</button>
             <form method="post" action="/admin/agents/{{ a.id }}/delete" class="nav-form" style="display:inline;" data-confirm="停用并解绑「{{ a.name }}」会保留历史。恢复时请重新扫描机器并手动启用。确定继续？">

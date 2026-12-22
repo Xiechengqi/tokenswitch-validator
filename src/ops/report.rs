@@ -40,6 +40,13 @@ fn summary(c: &Connection, id: &str) -> Result<Value> {
  (SELECT count(*) FROM ops_turns t JOIN ops_attempts a ON t.attempt=a.id JOIN scenario_results s ON s.id=a.scenario_id WHERE s.cell_result_id=c.id AND json_extract(t.evidence,'$.stage')='finished') completed_turns,
  (SELECT coalesce(sum(CASE WHEN s.scenario='multi_turn' THEN 2 ELSE 1 END),0) FROM ops_attempts a JOIN scenario_results s ON s.id=a.scenario_id WHERE s.cell_result_id=c.id) debited
  FROM ops_jobs j LEFT JOIN cell_results c ON c.run_id=j.run_id WHERE j.id=?1",id)?.pop().context("job")?;
+    if let Some(run) = info["run_id"].as_i64() {
+        info["scenario_progress"] = Value::Array(rows(c,
+            "SELECT s.scenario AS name, s.status, s.attempts,
+             (SELECT a.verdict FROM ops_attempts a WHERE a.scenario_id=s.id ORDER BY a.rowid DESC LIMIT 1) AS last_attempt
+             FROM scenario_results s JOIN cell_results c ON c.id=s.cell_result_id WHERE c.run_id=?1 ORDER BY s.id",
+            run)?);
+    }
     info["schema_version"] = json!(1);
     info["report"] = json!(format!("/api/ops/v1/jobs/{id}/report"));
     Ok(info)
@@ -180,7 +187,17 @@ pub(super) struct Wait {
     #[serde(default)]
     wait_seconds: u64,
 }
-async fn poll(app: &Arc<AppState>, g: &Grant, id: &str) -> Result<Option<Value>> {
+async fn poll(
+    app: &Arc<AppState>,
+    g: &Grant,
+    id: &str,
+    session: &Option<Extension<crate::web::SessionToken>>,
+) -> Result<Option<Value>> {
+    if let Some(Extension(crate::web::SessionToken(key))) = session {
+        if !console::live(app, key, g).await {
+            return Ok(None);
+        }
+    }
     let id = id.to_string();
     let owner = g.clone();
     app.db(move |c| {
@@ -196,12 +213,13 @@ async fn poll(app: &Arc<AppState>, g: &Grant, id: &str) -> Result<Option<Value>>
 pub(super) async fn status(
     State(app): State<Arc<AppState>>,
     Extension(g): Extension<Grant>,
+    session: Option<Extension<crate::web::SessionToken>>,
     Path(id): Path<String>,
     Query(w): Query<Wait>,
 ) -> Response {
     let start = Instant::now();
     loop {
-        match poll(&app, &g, &id).await {
+        match poll(&app, &g, &id, &session).await {
             Ok(Some(v))
                 if terminal(&v)
                     || start.elapsed().as_secs() >= w.wait_seconds.min(20)
@@ -218,25 +236,26 @@ pub(super) async fn status(
 pub(super) async fn events(
     State(app): State<Arc<AppState>>,
     Extension(g): Extension<Grant>,
+    session: Option<Extension<crate::web::SessionToken>>,
     Path(id): Path<String>,
 ) -> Response {
-    if !matches!(poll(&app, &g, &id).await, Ok(Some(_))) {
+    if !matches!(poll(&app, &g, &id, &session).await, Ok(Some(_))) {
         return error(404, "job");
     }
     Sse::new(futures_util::stream::unfold(
-        (app, g, id, 0),
-        |(app, g, id, n)| async move {
+        (app, g, id, 0, session),
+        |(app, g, id, n, session)| async move {
             if n >= 20 || app.shutdown.is_cancelled() {
                 return None;
             }
             if n > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let v = poll(&app, &g, &id).await.ok()??;
+            let v = poll(&app, &g, &id, &session).await.ok()??;
             let next = if terminal(&v) { 20 } else { n + 1 };
             Some((
                 Ok::<_, std::convert::Infallible>(Event::default().data(v.to_string())),
-                (app, g, id, next),
+                (app, g, id, next, session),
             ))
         },
     ))

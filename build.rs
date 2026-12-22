@@ -6,6 +6,7 @@
 use std::process::Command;
 
 fn main() {
+    build_api();
     let git = |args: &[&str]| {
         Command::new("git")
             .args(args)
@@ -49,4 +50,100 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=templates");
+}
+
+// Compile only repository-owned OpenAPI files. The browser never loads a remote spec.
+fn build_api() {
+    use serde_json::{json, Value};
+    let read = |name: &str| -> Value {
+        let path = format!("docs/{name}.openapi.yaml");
+        println!("cargo:rerun-if-changed={path}");
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let mut spec = read("public");
+    let ops = read("diagnostics");
+    spec["info"]["title"] = json!("TokenSwitch Validator");
+    for (kind, entries) in ops["components"].as_object().unwrap() {
+        for (key, v) in entries.as_object().unwrap() {
+            assert!(spec["components"][kind][key].is_null());
+            spec["components"][kind][key] = v.clone();
+        }
+    }
+    for (path, methods) in ops["paths"].as_object().unwrap() {
+        for (method, op) in methods.as_object().unwrap() {
+            let mut op = op.clone();
+            op["security"] = ops["security"].clone();
+            op["servers"] =
+                json!([{"url":"http://127.0.0.1:8791","description":"Example private listener"}]);
+            for (code, description) in [
+                ("401", "授权无效"),
+                ("403", "权限不足"),
+                ("404", "对象不可见"),
+                ("409", "目标、任务或幂等键冲突"),
+                ("422", "请求参数不支持"),
+                ("429", "调用频率、预算或冷却限制"),
+                ("503", "维护中或队列已满"),
+            ] {
+                op["responses"][code] = json!({"description":description,"content":ops["components"]["responses"]["Error"]["content"]});
+            }
+            spec["paths"][format!("/api/ops/v1{path}")][method] = op;
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (path, methods) in spec["paths"].as_object().unwrap() {
+        assert!(path.starts_with('/') && !path.contains("//") && !path.contains(".."));
+        for (method, op) in methods.as_object().unwrap() {
+            assert!(matches!(method.as_str(), "get" | "post"));
+            let mut slots = path
+                .split('/')
+                .filter(|v| v.starts_with('{'))
+                .collect::<std::collections::HashSet<_>>();
+            for param in op["parameters"].as_array().into_iter().flatten() {
+                let param = param["$ref"]
+                    .as_str()
+                    .map(|r| spec.pointer(&r[1..]).unwrap())
+                    .unwrap_or(param);
+                if param["in"] == "path" {
+                    let slot = format!("{{{}}}", param["name"].as_str().unwrap());
+                    assert!(
+                        param["required"] == true && slots.remove(slot.as_str()),
+                        "unexpected {slot} in {path}"
+                    );
+                }
+            }
+            assert!(slots.is_empty(), "missing path parameters for {path}");
+            assert!(ids.insert(op["operationId"].as_str().unwrap()));
+            assert!(op["summary"].is_string() && op["tags"][0].is_string());
+        }
+    }
+    fn validate(root: &Value, node: &Value) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k == "$ref" {
+                        assert!(
+                            root.pointer(v.as_str().unwrap().strip_prefix('#').unwrap())
+                                .is_some(),
+                            "missing {v}"
+                        );
+                    }
+                    validate(root, v)
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| validate(root, v)),
+            _ => {}
+        }
+    }
+    validate(&spec, &spec);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(
+        out.join("console.json"),
+        serde_json::to_vec_pretty(&spec).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out.join("console.yaml"),
+        serde_yaml::to_string(&spec).unwrap(),
+    )
+    .unwrap();
 }

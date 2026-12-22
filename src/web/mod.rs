@@ -76,6 +76,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Authenticated admin area. `route_layer` is scoped to exactly these
     // routes; everything merged in later stays public.
     let admin = Router::new()
+        .merge(crate::ops::console::routes(web.app.clone()))
         .route("/admin", get(pages::admin_index))
         .route("/admin/matrix", get(pages::matrix))
         .route(
@@ -252,6 +253,18 @@ async fn admin_auth_mw(
     }
 
     let htmx = request.headers().contains_key("hx-request");
+    let api = request.uri().path().starts_with("/admin/api/");
+    let denied = || {
+        if api {
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({"error":"login_required"})),
+            )
+                .into_response()
+        } else {
+            login_redirect(htmx)
+        }
+    };
     let token = cookie_value(request.headers(), auth::SESSION_COOKIE_NAME).map(str::to_owned);
     let now_secs = util::now_millis() / 1000;
 
@@ -265,16 +278,19 @@ async fn admin_auth_mw(
     };
 
     let Some((token, created_at, must_change_password)) = snapshot else {
-        return login_redirect(htmx);
+        return denied();
     };
 
     if auth::session_expired(created_at, now_secs) {
         state.app.sessions.write().await.remove(&token);
-        return login_redirect(htmx);
+        return denied();
     }
 
     let path = request.uri().path().to_string();
     if must_change_password && !path.starts_with("/admin/password") {
+        if api {
+            return denied();
+        }
         return redirect_or_hx(htmx, "/admin/password");
     }
 
@@ -309,7 +325,13 @@ async fn security_headers_mw(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
+    let console = request.uri().path().starts_with("/admin/api");
     let mut response = next.run(request).await;
+    if console {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    }
     response
         .headers_mut()
         .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());

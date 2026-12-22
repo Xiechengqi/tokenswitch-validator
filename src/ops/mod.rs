@@ -1,4 +1,5 @@
-//! Private diagnostic control plane. Never merged into the public or Web router.
+//! Shared diagnostics handlers behind separate bearer and Web session gates.
+pub(crate) mod console;
 pub(crate) mod evidence;
 pub(crate) mod lease;
 mod report;
@@ -91,7 +92,32 @@ pub async fn listen(app: Arc<AppState>) -> Result<()> {
     grants().map_err(|_| anyhow::anyhow!("invalid TSV_OPS_GRANTS"))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let stop = app.shutdown.clone();
+    let router = operations();
     let router = Router::new()
+        .nest("/api/ops/v1", router)
+        .layer(DefaultBodyLimit::max(16384))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .with_state(app.clone());
+    let app_online = app.clone();
+    app_online
+        .ops_online
+        .store(true, std::sync::atomic::Ordering::Release);
+    tokio::spawn(async move {
+        if axum::serve(listener, router)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .is_err()
+        {
+            app_online
+                .ops_online
+                .store(false, std::sync::atomic::Ordering::Release);
+            tracing::error!("ops listener failed");
+        }
+    });
+    Ok(())
+}
+fn operations() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/cells", get(cells))
         .route("/cells/{env}/{agent}/{provider}", get(cell))
         .route("/jobs", post(submit))
@@ -103,26 +129,14 @@ pub async fn listen(app: Arc<AppState>) -> Result<()> {
         .route("/jobs/{id}/artifacts/{artifact}", get(report::artifact))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/replay", post(replay))
-        .route("/runs/{run}/report", get(report::history));
-    let router = Router::new()
-        .nest("/api/ops/v1", router)
-        .layer(DefaultBodyLimit::max(16384))
-        .layer(middleware::from_fn_with_state(app.clone(), auth))
-        .with_state(app);
-    tokio::spawn(async move {
-        if axum::serve(listener, router)
-            .with_graceful_shutdown(async move { stop.cancelled().await })
-            .await
-            .is_err()
-        {
-            tracing::error!("ops listener failed");
-        }
-    });
-    Ok(())
+        .route("/runs/{run}/report", get(report::history))
 }
+#[derive(Clone)]
+struct ApiError(String);
 fn error(code: u16, reason: &str) -> Response {
     (
         StatusCode::from_u16(code).unwrap(),
+        Extension(ApiError(reason.to_owned())),
         Json(json!({"error":reason})),
     )
         .into_response()
@@ -130,7 +144,7 @@ fn error(code: u16, reason: &str) -> Response {
 fn internal(_: anyhow::Error) -> Response {
     error(500, "storage_error")
 }
-async fn auth(State(app): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+async fn auth(State(app): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let hash = req
         .headers()
         .get("authorization")
@@ -142,7 +156,21 @@ async fn auth(State(app): State<Arc<AppState>>, mut req: Request, next: Next) ->
         .await
         .ok()
         .flatten();
-    let mut result = if let Some(g) = grant.filter(|_| !req.headers().contains_key("origin")) {
+    let foreign = req.headers().contains_key("origin");
+    dispatch(app, req, next, grant.filter(|_| !foreign), "external").await
+}
+async fn dispatch(
+    app: Arc<AppState>,
+    mut req: Request,
+    next: Next,
+    grant: Option<Grant>,
+    source: &'static str,
+) -> Response {
+    use axum::body::HttpBody;
+    let mut result = if let Some(g) = grant {
+        let started = std::time::Instant::now();
+        let rid = uuid::Uuid::new_v4().to_string();
+        let request_id = rid.clone();
         let principal = g.principal.clone();
         let operation = format!(
             "{} {}",
@@ -152,13 +180,15 @@ async fn auth(State(app): State<Arc<AppState>>, mut req: Request, next: Next) ->
                 .map(|p| p.as_str())
                 .unwrap_or("unknown")
         );
+        let operation_id = console::operation_id(&operation);
         let object = req
             .uri()
             .path()
-            .split('/')
-            .nth(5)
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-            .map(|u| u.to_string());
+            .split_once("/jobs/")
+            .and_then(|(_, path)| path.split('/').next())
+            .and_then(|v| uuid::Uuid::parse_str(v).ok())
+            .map(|v| v.to_string());
+        let job = object.clone();
         let limit = g.per_minute;
         let audit = app
             .db(move |c| {
@@ -172,8 +202,8 @@ async fn auth(State(app): State<Arc<AppState>>, mut req: Request, next: Next) ->
                     return Ok(None);
                 }
                 c.execute(
-                    "INSERT INTO ops_audit(at,principal,operation,object) VALUES(?1,?2,?3,?4)",
-                    params![t, principal, operation, object],
+                    "INSERT INTO ops_audit(at,principal,operation,object,source,request_id,operation_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![t, principal, operation, object,source,request_id,operation_id],
                 )?;
                 Ok(Some(c.last_insert_rowid()))
             })
@@ -181,13 +211,27 @@ async fn auth(State(app): State<Arc<AppState>>, mut req: Request, next: Next) ->
         match audit {
             Ok(Some(id)) => {
                 req.extensions_mut().insert(g);
-                let response = next.run(req).await;
+                let mut response = next.run(req).await;
+                let duration = started.elapsed().as_millis() as i64;
+                let size = response.body().size_hint().exact();
+                let reason = response.extensions().get::<ApiError>().map(|e| e.0.clone());
+                let job = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .map(|v| v.to_string())
+                    .or(job);
+                response
+                    .headers_mut()
+                    .insert("x-request-id", rid.parse().unwrap());
                 let code = response.status().as_u16();
                 let _ = app
                     .db(move |c| {
                         c.execute(
-                            "UPDATE ops_audit SET status=?1 WHERE rowid=?2",
-                            params![code, id],
+                            "UPDATE ops_audit SET status=?1,duration_ms=?3,response_bytes=?4,job_id=?5,error_code=?6 WHERE rowid=?2",
+                            params![code, id,duration,size,job,reason],
                         )?;
                         Ok(())
                     })
@@ -309,12 +353,31 @@ fn resolve(c: &Connection, g: &Grant, e: &str, a: &str, p: &str) -> Result<Optio
         && t.as_ref()
             .is_some_and(|v| v.effective_api_key(&env) == env.default_api_key)
         && matches!(agent.protocol.as_str(), "messages" | "chat" | "responses");
+    use crate::scheduler::Clock;
+    let day = crate::scheduler::SystemClock.local_day_start_millis(now());
+    let used: i64 = c.query_row(
+        "SELECT coalesce(sum(units),0) FROM invocation_debits WHERE at>=?1",
+        [day],
+        |r| r.get(0),
+    )?;
+    let cooldown: Option<i64> = c
+        .query_row(
+            "SELECT until_ms FROM share_cooldowns
+         WHERE environment_id=?1 AND share_id=?2 AND until_ms>?3",
+            params![env.id, share, now()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let machine = store::machine_for_agent(c, agent.id)?;
     let info = json!({
+        "budget_remaining":(settings.daily_invocation_budget-used).max(0),"cooldown_until":cooldown,
+        "credential_source":if t.as_ref().is_some_and(|v|!v.api_key.trim().is_empty()){"target"}else{"environment_default"},
+        "machine_label":machine.as_ref().map_or_else(||"本机".to_string(),|m|format!("SSH #{}",m.id)),
         "temporary_supported":can_delegate,"environment":e,"agent":a,"provider":p,
         "provider_type":provider.provider_type,"expected_context":binding,"expected_share_id":share,
         "model":model,"protocol":agent.protocol.as_str(),"modes":modes,
         "version":agent.last_version,"binary_sha256":agent.last_binary_sha256,
-        "checked_at":agent.version_checked_at,"machine":store::machine_for_agent(c,agent.id)?.map(|v|v.id),
+        "checked_at":agent.version_checked_at,"machine":machine.map(|v|v.id),
         "scenarios":all(),"reserved":crate::scheduler::estimate_cell_invocations(&Scenario::ALL,settings.retry_on_error),
         "blocked":blocked.map(|v|v.1)
     });

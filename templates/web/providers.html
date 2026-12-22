@@ -94,6 +94,7 @@
       {% if !p.name_en.is_empty() %}<span class="small faint">{{ p.name_en }}</span>{% endif %}
       <div class="mono small muted">{{ p.key }} · {{ p.provider_type }}{% if !p.public %} · 私有{% endif %}</div>
     </div>
+    <a class="btn btn-sm" href="/admin/api?provider={{ p.key }}#preflight">API 预检</a>
     <form method="post" action="/admin/providers/{{ p.id }}/toggle-enabled" class="nav-form">
       <label class="switch" aria-label="启用开关" title="停用后矩阵整列不再调度">
         <input type="checkbox" {% if p.enabled %}checked{% endif %} data-autosubmit>

@@ -21,6 +21,14 @@ struct Asset {
 fn lookup(path: &str) -> Option<Asset> {
     let path = path.trim_start_matches('/');
     let (bytes, content_type): (&[u8], &str) = match path {
+        "api-console.css" => (
+            include_bytes!("../../assets/api-console.css").as_slice(),
+            "text/css; charset=utf-8",
+        ),
+        "api-console.js" => (
+            include_bytes!("../../assets/api-console.js").as_slice(),
+            "text/javascript; charset=utf-8",
+        ),
         "style.css" => (
             include_bytes!("../../assets/style.css").as_slice(),
             "text/css; charset=utf-8",

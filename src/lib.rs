@@ -104,6 +104,7 @@ impl Config {
 }
 
 pub struct AppState {
+    pub(crate) ops_online: std::sync::atomic::AtomicBool,
     pub(crate) evidence_cache: Arc<std::sync::Mutex<Option<api::data::EvidenceCache>>>,
     pub db: Arc<db::Db>,
     pub config: Config,
@@ -156,6 +157,7 @@ impl AppState {
     ) -> Arc<Self> {
         let tx = events;
         Arc::new(AppState {
+            ops_online: Default::default(),
             evidence_cache: Default::default(),
             db: Arc::new(db),
             config,

@@ -315,8 +315,10 @@ pub fn now_secs() -> i64 {
 
 /// In-memory admin session, per §12: a 32-byte random id, 7 day expiry, lost
 /// on restart. `created_at` is unix **seconds**, see [`now_secs`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionInfo {
+    pub(crate) csrf: String,
+    pub(crate) console: Option<crate::ops::console::Binding>,
     pub created_at: i64,
     /// True while the session authenticated with the initial password and has
     /// not chosen a new one yet; the middleware only lets it reach the
@@ -331,6 +333,8 @@ pub async fn create_session(state: &AppState, must_change_password: bool) -> Str
         token.clone(),
         SessionInfo {
             created_at: now_secs(),
+            csrf: new_session(),
+            console: None,
             must_change_password,
         },
     );

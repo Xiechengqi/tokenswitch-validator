@@ -116,6 +116,8 @@ pub(crate) async fn login_post(
             token.clone(),
             SessionInfo {
                 created_at: now_secs,
+                csrf: auth::new_session(),
+                console: None,
                 must_change_password,
             },
         );
@@ -281,6 +283,8 @@ async fn apply_password_change(
     }
     if let Some(s) = sessions.get_mut(token) {
         s.must_change_password = false;
+        s.console = None;
+        s.csrf = auth::new_session();
         s.created_at = util::now_millis() / 1000;
     }
     Ok(())

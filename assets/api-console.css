@@ -1,0 +1,362 @@
+#console {
+  max-width: 1320px;
+  margin: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#console [hidden] {
+  display: none !important;
+}
+#console :where(h2, h3, h4, p) {
+  margin: 0;
+}
+#console h2 {
+  font-size: 16px;
+}
+#console h3 {
+  font-size: 14px;
+}
+#console h4 {
+  font-size: 13px;
+}
+#console :where(button, input, select, textarea, pre, code, div, section, details, summary, label) {
+  min-width: 0;
+  max-width: 100%;
+}
+#console :where(summary, button):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+#console summary {
+  cursor: pointer;
+}
+#console .ac-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#console .ac-end {
+  margin-left: auto;
+}
+#console .ac-stack {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+#console .ac-summary,
+#ac-job,
+#ac-history {
+  background: var(--card);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  padding: 14px 18px;
+  margin: 18px 0;
+}
+#console .ac-tools {
+  margin: 22px 0;
+}
+#console .ac-tools .input,
+#ac-history .input {
+  width: auto;
+}
+#console #ac-search {
+  flex: 1;
+  min-width: min(180px, 100%);
+}
+#console .ac-tools label {
+  white-space: nowrap;
+}
+#console .ac-tab {
+  background: none;
+  color: var(--muted-fg);
+  border: 0;
+  border-radius: 7px;
+  cursor: pointer;
+  padding: 7px 10px;
+  font: inherit;
+}
+#console .ac-tab:hover {
+  background: var(--muted);
+  color: var(--fg);
+}
+#console .ac-tab[aria-pressed='true'],
+#console .ac-primary {
+  background: var(--sel-bg);
+  color: var(--sel-fg);
+  font-weight: 600;
+}
+#console .ac-group {
+  margin: 18px 0;
+}
+#console .ac-group > summary {
+  font-weight: 600;
+  color: var(--muted-fg);
+  margin-bottom: 9px;
+  letter-spacing: 0.02em;
+}
+#console .ac-op {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  margin: 6px 0;
+  scroll-margin-top: 58px;
+}
+#console .ac-op[open] {
+  border-color: var(--input);
+  box-shadow: var(--shadow-sm);
+}
+#console .ac-op > summary {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) minmax(130px, 22%) minmax(110px, 17%) 14px;
+  gap: 12px;
+  align-items: center;
+  list-style: none;
+  padding: 12px 15px;
+  min-height: 52px;
+}
+#console .ac-op > summary::-webkit-details-marker {
+  display: none;
+}
+#console .ac-op > summary:hover {
+  background: var(--muted);
+  border-radius: 10px;
+}
+#console .ac-op > summary:after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted-fg);
+  border-bottom: 1.5px solid var(--muted-fg);
+  transform: rotate(45deg);
+}
+#console .ac-op[open] > summary:after {
+  transform: rotate(225deg);
+}
+#console .ac-badge {
+  display: inline-block;
+  border-radius: 6px;
+  font:
+    600 12px/24px ui-monospace,
+    monospace;
+  text-align: center;
+  padding: 0 7px;
+  background: var(--running-bg);
+  color: var(--running-fg);
+}
+#console .ac-post,
+#console .ac-good {
+  background: var(--pass-bg);
+  color: var(--pass-fg);
+}
+#console .ac-warn {
+  background: var(--partial-bg);
+  color: var(--partial-fg);
+}
+#console .ac-bad,
+#ac-notice:not(:empty),
+#ac-auth-error:not(:empty) {
+  background: var(--fail-bg);
+  color: var(--fail-fg);
+  border-radius: 7px;
+  padding: 9px 12px;
+}
+#console .ac-content {
+  border-top: 1px solid var(--border);
+  padding: 18px;
+}
+#console .ac-pane {
+  background: var(--bg);
+  border-radius: 9px;
+  padding: 14px;
+}
+#console .ac-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+}
+#console .ac-field {
+  display: grid;
+  gap: 5px;
+  align-content: start;
+  font-weight: 500;
+}
+#console .ac-field .input,
+#ac-token {
+  width: 100%;
+}
+#console .ac-field small,
+#console .ac-muted {
+  color: var(--muted-fg);
+  font-weight: 400;
+  font-size: 12px;
+}
+#console .ac-field select:disabled {
+  opacity: 0.7;
+}
+#console :where(pre, code, textarea, .ac-mono) {
+  font:
+    12.5px/1.65 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+}
+#console pre,
+#console .ac-tree {
+  background: var(--muted);
+  padding: 12px;
+  border-radius: 7px;
+  overflow: auto;
+  max-height: 410px;
+  margin: 0;
+  color: var(--fg);
+  tab-size: 2;
+}
+#console pre.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#console .ac-tree details {
+  margin-left: 10px;
+  border-left: 1px solid var(--input);
+  padding-left: 8px;
+}
+#console .ac-tree summary {
+  color: var(--sel-fg);
+}
+#console .ac-tree {
+  line-height: 1.9;
+}
+#console .ac-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 10px 20px;
+}
+#console .ac-kv span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted-fg);
+  margin-bottom: 3px;
+}
+#console .ac-step {
+  border-left: 2px solid var(--input);
+  padding: 5px 0 5px 12px;
+  margin: 6px 0;
+}
+#console .ac-step > summary {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+#console .ac-response {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+#console .ac-response img {
+  max-width: 100%;
+  display: block;
+}
+#console .ac-scroll {
+  overflow: auto;
+}
+#console table {
+  width: 100%;
+  border-collapse: collapse;
+}
+#console :is(td, th) {
+  padding: 7px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+#console progress {
+  width: 100%;
+  accent-color: var(--link);
+}
+#ac-dialog {
+  width: min(450px, 94vw);
+  color: var(--fg);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 22px;
+  box-shadow: var(--shadow-lg);
+}
+#ac-dialog::backdrop {
+  background: var(--mask);
+}
+#ac-dialog > * + *,
+#ac-login > * + *,
+#ac-token {
+  margin-top: 14px;
+}
+#console .ac-actions {
+  padding-top: 4px;
+}
+#console .ac-hint {
+  color: var(--muted-fg);
+  line-height: 1.65;
+}
+#console .ac-url {
+  padding: 8px 12px;
+  background: var(--muted);
+  border-radius: 7px;
+}
+@media (min-width: 1250px) {
+  #console .ac-dual {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    align-items: start;
+  }
+}
+@media (max-width: 1000px) {
+  #console .ac-op > summary {
+    grid-template-columns: 50px minmax(0, 1fr) 12px;
+    gap: 6px 10px;
+    padding: 12px;
+  }
+  #console .ac-op > summary:after {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  #console .ac-op > summary .ac-title {
+    grid-column: 2/4;
+  }
+  #console .ac-op > summary .ac-perm {
+    grid-column: 2/4;
+  }
+}
+@media (max-width: 767px) {
+  #console .ac-content,
+  #console .ac-pane,
+  #console .ac-summary,
+  #ac-job,
+  #ac-history {
+    padding: 12px;
+  }
+  #console .ac-row {
+    gap: 7px;
+  }
+  #console .ac-tab {
+    padding: 8px;
+  }
+  #console .ac-end {
+    margin-left: 0;
+  }
+  #console .ac-tools #ac-search {
+    flex-basis: 100%;
+  }
+  #console .ac-tree details {
+    margin-left: 3px;
+    padding-left: 4px;
+  }
+  #console .ac-actions .btn {
+    min-height: 42px;
+  }
+  #console .ac-tree {
+    padding: 6px;
+  }
+  #console .ac-step {
+    padding-left: 7px;
+  }
+}
